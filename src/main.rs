@@ -3,7 +3,7 @@
 //!   tachyon build --dump <photon dump .jsonl or .jsonl.zst, or - for stdin> --out <dir> [--only at,de] [--world]
 //!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
-//!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads 4] [--stamp <text>]
+//!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads <cores - 2>] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
 //!                 [--txt-separator tab] [--txt-mapping map.json] [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
@@ -445,7 +445,10 @@ fn build(args: &[String]) {
     } else {
         None
     };
-    let threads: usize = arg(args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
+    // (by default all cores but two, which the builders and the thread handing them batches in order need)
+    let threads: usize = arg(args, "--threads")
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)));
     if let Some(pbf) = arg(args, "--pbf") {
         let cc = country_arg(args, "--pbf <extract.osm.pbf>");
         let t = Instant::now();

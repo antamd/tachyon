@@ -3,6 +3,7 @@
 ## Unreleased (format-v4)
 
 ### Changed
+- **`tachyon build` reads with all cores but two by default (`src/main.rs`, `docs/pipeline.md`):** `--threads` defaulted to `4`, so a build without it left most of a large machine idle. `--threads` still overrides it.
 - **Builder string table (`src/build.rs`):** Each country's builder takes every batch's texts over on one thread, so its string table bounds how fast the dump is read. The reading threads now hand each text's hash over with the batch, the builder moves the text in instead of copying it twice, and the table is one flat open-addressing array with a hash tag in each slot, looked up a few texts ahead with a prefetch. Numbering order and shards are unchanged.
 
 ## 0.2.0-rc.2 (2026-12-12) - Format v4 Pre-release
