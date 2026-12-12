@@ -1808,12 +1808,12 @@ fn run(
             cov = cov.max(0.8 * alt_any_mask.count_ones() as f32 / name_mask.count_ones() as f32);
         }
         let mut full_exact = unmatched == 0 && kind_swaps == 0 && exact & all_words == all_words;
-        // When a place (`kind == 0`) or named landmark/POI (`kind == 2`) matches its English or translated display
-        // name completely ("Rome" -> Roma, "Athens" -> Αθήνα, "Eiffel Tower" -> Tour Eiffel, "Colosseum" -> Colosseo,
-        // "Tokyo" -> 東京都, "San Sebastián" -> "Donostia / San Sebastián", "Dingle" -> "Dingle / Daingean Uí Chúis"),
-        // score it on par with an exact local-name match so major cities and landmarks do not lose to small namesakes
-        // or replicas. Places check translated display names even when `alt_mask == 0` because bilingual slash names
-        // keep their English/local words in the primary name (`j < nw`) and deduplicate them out of `alt` tokens (#38).
+        // When a place (`kind == 0`) or named landmark/POI (`kind == 2`) matches its English, built-in
+        // (`de`/`fr`/`it`), `--name-langs`, or promoted `--extra-names` display name completely ("Rome" -> Roma,
+        // "Athens" -> Αθήνα, "Eiffel Tower" -> Tour Eiffel, "Варшава" -> Warszawa, "Gerona" -> Girona,
+        // "Helsingfors" -> Helsinki), score it on par with an exact local-name match so importance decides between
+        // namesakes rather than match class (#38, #46). Places check translated display names even when
+        // `alt_mask == 0` because bilingual slash names keep their words in the primary name (`j < nw`).
         if ((e.kind == 0 && exact_name_mask != 0) || ((e.kind == 0 || e.kind == 2) && alt_mask != 0))
             && unmatched == 0
             && !full_exact
@@ -1822,15 +1822,21 @@ fn run(
                 if sid == NONE || sid == e.name {
                     return false;
                 }
-                let aw = text::words(s.strs().get(sid, buf), s.meta.langs);
+                let aw = text::words(s.strs().get(sid, buf), langs);
                 !aw.is_empty() && aw.len() <= nt && aw.iter().all(|w| words.iter().any(|qw| qw == w))
             };
             let mut alt_buf = String::new();
-            if matches_full(e.name_en, &mut alt_buf)
-                || s.lang_name(id, "de").is_some_and(|sid| matches_full(sid, &mut alt_buf))
-                || s.lang_name(id, "fr").is_some_and(|sid| matches_full(sid, &mut alt_buf))
-                || s.lang_name(id, "it").is_some_and(|sid| matches_full(sid, &mut alt_buf))
-            {
+            let mut matched_translated = matches_full(e.name_en, &mut alt_buf);
+            if !matched_translated {
+                s.for_each_lang_name(id, |_, sid| {
+                    if matches_full(sid, &mut alt_buf) {
+                        matched_translated = true;
+                        return false;
+                    }
+                    true
+                });
+            }
+            if matched_translated {
                 for (i, b) in best.iter_mut().enumerate().take(nt) {
                     if i < 32 && alt_mask & (1 << i) != 0 {
                         *b = b.max(1.0);
@@ -2148,7 +2154,7 @@ pub struct HitDebug {
     pub importance: f32,
     pub match_type: &'static str,
     pub max_edit_distance: u8,
-    pub matched_fields: Vec<&'static str>,
+    pub matched_fields: Vec<String>,
     pub postcode_match: Option<&'static str>,
     pub housenumber_match: Option<&'static str>,
     pub words: Vec<WordDebug>,
@@ -2298,10 +2304,10 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         word_dbg.push(d);
     }
 
-    let mut matched_fields: Vec<&'static str> = Vec::new();
-    let mut push_field = |f: &'static str| {
-        if !matched_fields.contains(&f) {
-            matched_fields.push(f);
+    let mut matched_fields: Vec<String> = Vec::new();
+    let mut push_field = |f: &str| {
+        if !matched_fields.iter().any(|x| x == f) {
+            matched_fields.push(f.to_string());
         }
     };
     let mut any_alt = false;
@@ -2320,11 +2326,11 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     if any_alt {
         let strs = s.strs();
         let mut lbuf = String::new();
-        let mut check_lang = |sid: u32, label: &'static str| {
+        let mut check_lang = |sid: u32, label: &str| {
             if sid == NONE {
                 return;
             }
-            let lw = text::words(strs.get(sid, &mut lbuf), s.meta.langs);
+            let lw = text::words(strs.get(sid, &mut lbuf), langs);
             if word_dbg
                 .iter()
                 .any(|w| w.field == "alt" && w.matched.as_deref().is_some_and(|m| lw.iter().any(|x| x == m)))
@@ -2333,15 +2339,13 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
             }
         };
         check_lang(e.name_en, "name:en");
-        if let Some(sid) = s.lang_name(hit.ent, "de") {
-            check_lang(sid, "name:de");
-        }
-        if let Some(sid) = s.lang_name(hit.ent, "fr") {
-            check_lang(sid, "name:fr");
-        }
-        if let Some(sid) = s.lang_name(hit.ent, "it") {
-            check_lang(sid, "name:it");
-        }
+        s.for_each_lang_name(hit.ent, |code, sid| {
+            if let Some(lbl) = s.lang_label(code) {
+                let tag = format!("name:{lbl}");
+                check_lang(sid, &tag);
+            }
+            true
+        });
     }
 
     let postcode = if e.postcode != NONE {

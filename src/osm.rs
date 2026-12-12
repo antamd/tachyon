@@ -696,7 +696,33 @@ fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &
             }
         }
     }
-    crate::dump::apply_extra_names(osm_type, id, &mut names);
+    let mut lang_names = Vec::new();
+    for (code, k) in [(1u8, "name:de"), (2u8, "name:fr"), (3u8, "name:it")] {
+        let v = tag(tags, k).trim();
+        if !v.is_empty() {
+            lang_names.push((code, v.to_string()));
+        }
+    }
+    if !langs.is_empty() {
+        for &(k, v) in tags {
+            if let Some(l) = k.strip_prefix("name:") {
+                if let Some(code) = crate::dump::lang_code_in(l, langs) {
+                    let v = v.trim();
+                    if !v.is_empty() && code >= 4 {
+                        let dup = if code == crate::dump::PROMOTED_LANG_CODE {
+                            lang_names.iter().any(|(c, x)| *c == code && x == v)
+                        } else {
+                            lang_names.iter().any(|(c, _)| *c == code)
+                        };
+                        if !dup {
+                            lang_names.push((code, v.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::dump::apply_extra_names(osm_type, id, &mut names, &mut lang_names);
     let f = areas.locate(x, y);
     let locality = match tag(tags, "addr:neighbourhood") {
         "" => tag(tags, "addr:quarter"),
@@ -742,13 +768,6 @@ fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &
         "" => f.postcode,
         p => p,
     };
-    let mut lang_names = Vec::new();
-    for (code, k) in [(1u8, "name:de"), (2u8, "name:fr"), (3u8, "name:it")] {
-        let v = tag(tags, k).trim();
-        if !v.is_empty() {
-            lang_names.push((code, v.to_string()));
-        }
-    }
     let mut adm_langs = Vec::new();
     if !city.is_empty() && city == f.city && !f.city_en.is_empty() && f.city_en != f.city {
         adm_langs.push((0, 0, f.city_en.to_string()));

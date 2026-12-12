@@ -292,10 +292,14 @@ fn build(args: &[String]) {
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
     let register_at = arg(args, "--register-at");
     let stamp = arg(args, "--stamp").unwrap_or_default();
-    if let Some(l) = arg(args, "--name-langs") {
-        let langs: Vec<String> = l.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect();
-        let _ = dump::NAME_LANGS.set(langs);
-    }
+    let name_langs: Vec<String> = if let Some(l) = arg(args, "--name-langs") {
+        let raw: Vec<String> = l.split(',').map(str::to_string).collect();
+        let langs = dump::normalize_name_langs(&raw);
+        let _ = dump::NAME_LANGS.set(langs.clone());
+        langs
+    } else {
+        Vec::new()
+    };
     let mut extra_loaded: Option<(usize, usize)> = None;
     if let Some(path) = arg(args, "--extra-names") {
         match dump::load_extra_names(Path::new(&path)) {
@@ -332,6 +336,7 @@ fn build(args: &[String]) {
         let cc = country_arg(args, "--pbf <extract.osm.pbf>");
         let t = Instant::now();
         let mut b = Builder::new(&cc, text::country_langs(&cc));
+        b.name_langs = name_langs.clone();
         if let Some(ref map) = street_synonyms {
             b.synonyms = text::synonyms_for_cc(map, &cc);
         }
@@ -396,6 +401,7 @@ fn build(args: &[String]) {
         let mapping = txt_mapping(args);
         let t = Instant::now();
         let mut b = Builder::new(&cc, text::country_langs(&cc));
+        b.name_langs = name_langs.clone();
         if let Some(ref map) = street_synonyms {
             b.synonyms = text::synonyms_for_cc(map, &cc);
         }
@@ -495,7 +501,11 @@ fn build(args: &[String]) {
     // one builder thread per shard, so a country finishes while the next is read
     let jobs = (threads / 2).clamp(2, 8);
     let with_world = flag(args, "--world");
-    let world = with_world.then(|| Worker::start(Builder::new("world", 0), |b| b));
+    let world = with_world.then(|| {
+        let mut wb = Builder::new("world", 0);
+        wb.name_langs = name_langs.clone();
+        Worker::start(wb, |b| b)
+    });
     // On the reading threads (DuckDB's morsels): everything about a place that needs no other place, numbering
     // included. Here, in the dump's order: the batches go to their shard's builder.
     let only = &only;
@@ -586,6 +596,7 @@ fn build(args: &[String]) {
                     eprintln!("the dump is not sorted by country: {cc} comes again and gets another shard");
                 }
                 let mut b = Builder::new(&cc, text::country_langs(&cc));
+                b.name_langs = name_langs.clone();
                 if let Some(ref map) = street_synonyms {
                     b.synonyms = text::synonyms_for_cc(map, &cc);
                 }

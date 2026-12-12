@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.30 (2026-12-12)
+
+Promoted `--name-langs` translations and `name`/`primary`/`name:<xx>` `--extra-names` entries to first-class primary ranking weight (on par with `name:en`/`de`/`fr`/`it`) without changing the `v3` binary shard format, plus localized `&lang=<xx>` display names and `&debug=1` field reporting (`#46`). Thanks to @KozinV for diagnosing the gap via `&debug=1`.
+
+### Fixed & Added
+- **First-class ranking weight for `--name-langs` (`#46`, `src/format.rs`, `src/dump.rs`, `src/osm.rs`, `src/build.rs`, `src/search.rs`, `src/main.rs`):** Stored custom `--name-langs` codes in `Meta.name_langs` and indexed them in `Sec::LangNames` using the existing 4-bit language slots (`4..=14` for up to 11 languages, `15` overflow) ahead of generic `alt_name`/`old_name` tags. `search::run` now scans `Sec::LangNames` in a single binary search (`Shard::for_each_lang_name`) instead of three separate lookups, giving full primary-class weight (`best = 1.0`, `cov = 1.0`, `full_exact = true`) so importance decides between translated major cities and small primary-name homonyms.
+- **Promoted `--extra-names` translations (`#46`, `src/dump.rs`, `src/osm.rs`):** 4-column `--extra-names` rows with `field` set to `name`, `primary`, or `name:<xx>` now receive the same primary-class weight via `Sec::LangNames` (`alt_name`/`old_name` and 3-column rows remain ordinary alternates).
+- **Localized display names & debug diagnostics (`src/world.rs`, `src/search.rs`):** `?lang=<xx>` now resolves localized display names for any language stored via `--name-langs` (not only `en`/`de`/`fr`/`it`), and `&debug=1` reports `"name:<xx>"` / `"name:extra"` in `matched_fields`.
+- **Format compatibility:** 100% backwards-compatible with existing `v3` shards (`Meta.name_langs` uses `skip_serializing_if = "Vec::is_empty"`). Rebuilding with `--name-langs` / `--extra-names` populates the new `Sec::LangNames` entries.
+
+### Verification
+- **Tests:** `105/105` tests passing on `main` (including `name_langs_and_promoted_extra_names_get_primary_ranking_weight`), Clippy clean (`-D warnings`).
+- **Sealed accuracy benchmarks (`idx-v3b/world`, 0 regressions):** `AT view-8` `1,358/1,437`, `DE view-8` `1,372/1,463`, `GR view-8` `1,150/1,232`.
+
 ## 0.1.29 (2026-12-12)
 
 Expanded built-in street-type abbreviation equivalence and soft street-kind matching to 32 languages across 80+ countries (Slavic, Turkic, Nordic, Baltic, Romance, Uralic, Greek, Arabic, Hebrew, and Southeast Asian), plus optional build-time custom synonyms via `--street-synonyms <file.tsv>` (`#45`). Works immediately on existing `v3` shards without rebuilding, with zero accuracy regressions and faster language-table dispatch (`O(popcount(langs))`). Thanks to @KozinV for the clear report.

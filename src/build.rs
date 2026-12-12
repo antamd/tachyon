@@ -191,6 +191,8 @@ pub struct Builder {
     pub countries: BTreeMap<String, BTreeMap<String, String>>,
     /// optional custom `(abbr, canonical)` street-type synonyms stored in `Meta.synonyms` and applied on build+query
     pub synonyms: Vec<(String, String)>,
+    /// optional extra `--name-langs` codes stored in `Meta.name_langs` (codes 4..=14 in `Sec::LangNames`)
+    pub name_langs: Vec<String>,
     pub stats: Stats,
     /// texts, keys, place tuples and classes, numbered in the order places come in
     n: Numbers,
@@ -704,6 +706,7 @@ impl Builder {
             data_date: String::new(),
             countries: BTreeMap::new(),
             synonyms: Vec::new(),
+            name_langs: Vec::new(),
             stats: Stats::default(),
             n: Numbers::new(langs),
             adm_seen: Vec::new(),
@@ -1325,6 +1328,7 @@ impl Builder {
             origin: [x0, y0],
             countries: self.countries.clone(),
             synonyms,
+            name_langs: self.name_langs.clone(),
         };
         let tmp = out.with_extension("part");
         let mut w = Writer::create(&tmp)?;
