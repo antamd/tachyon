@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-rc.2 (2026-12-12) - Format v4 Pre-release
+
+Adds first-class ranking weight for `--name-langs` and promoted `--extra-names` (`#46`) plus universal open official address register ingestion (`--register` / `--register-dir`, 7 pure-Rust CRS projections, Overture Maps & OpenAddresses).
+
+### Added & Fixed
+- **First-class ranking weight for `--name-langs` and promoted `--extra-names` (`#46`):** Custom `--name-langs` codes (`Meta.name_langs`, 4-bit slots `4..=14`, overflow `15`) and 4-column `--extra-names` rows with `field` = `name`/`primary`/`name:<xx>` now receive primary-class ranking weight via a single `Shard::for_each_lang_name` scan, localized `?lang=<xx>` display names, and `"name:<xx>"` diagnostics in `&debug=1`.
+- **Universal official open address registers (`--register`, `--register-dir`, `src/register.rs`, `docs/registers.md`, `scripts/fetch-registers.sh`):** Auto-detects Overture Maps Addresses (475M+ official addresses, 50+ countries), OpenAddresses, and direct national registers (AT BEV, FR BAN, CH swisstopo, NL BAG, DE state Hauskoordinaten, DK DAR, NO Kartverket, US NAD, CA StatCan, AU G-NAF, NZ LINZ, CZ RUIAN, PL PRG) with 7 pure-Rust CRS -> WGS84 transforms (MGI, LV95, RD New, Lambert-93, ETRS89 UTM 31N-35N, PUWG 1992, S-JTSK) and transparent `.gz`/`.zst` streaming.
+
+### Verification
+- **Tests & Clippy:** `125/125` tests passing (62 unit + 63 integration), Clippy `-D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`, 0 regressions):** `AT view-8` `1,358/1,437`, `DE view-8` `1,372/1,463`, `GR view-8` `1,150/1,232`.
+- **Live register verification:** Ingested all `3,187,025` official Swiss swisstopo LV95 addresses into a `31.2 MB` `ch.idx` shard.
+
 ## 0.2.0-rc.1 (2026-12-12) - Format v4 Pre-release
 
 Pre-release of Tachyon's next-generation `v4` shard format (`rev = 1`), embedded C-ABI library, compact mobile/desktop profiles, international postcodes, opt-in house-number interpolation, multilingual POI categories, and parallel CLI/HTTP batch geocoding. Fully backwards-compatible with existing `v3` shards (including prebuilt GHCR shards).
