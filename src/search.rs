@@ -1545,12 +1545,12 @@ fn run(
         if ci + 4 < ncands {
             let near_id = cands[ci + 4];
             let far_id = cands[(ci + 12).min(ncands - 1)];
-            match hot {
+            match &hot {
                 Some(h) => h.prefetch(near_id, far_id),
                 None => s.prefetch_ent(near_id, far_id),
             }
         }
-        let (mut e, n) = match hot {
+        let (mut e, n) = match &hot {
             Some(h) => h.ent_hot(id, Some(&mut toks)),
             None => s.ent_tokens(id, &mut toks, &mut cursor),
         };

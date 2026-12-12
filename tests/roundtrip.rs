@@ -31,6 +31,11 @@ fn world(name: &str) -> World {
 
 /// The dump built in shard format 3 or 4.
 fn world_in(name: &str, format: u8) -> World {
+    world_rev(name, format, tachyon::format::V4_REV)
+}
+
+/// The dump built in shard format 3 or 4, the latter in layout revision `rev`.
+fn world_rev(name: &str, format: u8, rev: u8) -> World {
     let dir = std::env::temp_dir().join(format!("tachyon-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut date = String::new();
@@ -43,6 +48,7 @@ fn world_in(name: &str, format: u8) -> World {
             if builders.last().is_none_or(|b| b.cc != p.cc) {
                 let mut b = Builder::new(&p.cc, text::country_langs(&p.cc));
                 b.format = format;
+                b.rev = rev;
                 b.countries.insert(p.cc.clone(), countries[&p.cc].clone());
                 builders.push(b);
             }
@@ -70,8 +76,14 @@ const WIEN: Option<(f64, f64)> = Some((16.37, 48.21));
 
 #[test]
 fn a_shard_of_the_format_before_holds_and_answers_the_same() {
+    for rev in tachyon::format::V4_REV_MIN..=tachyon::format::V4_REV {
+        format_3_and_4_hold_and_answer_the_same(rev);
+    }
+}
+fn format_3_and_4_hold_and_answer_the_same(rev: u8) {
     use tachyon::format::{Ent, Shard};
-    let (old, new) = (world_in("format-3", 3), world_in("format-4", 4));
+    let (old, new) = (world_in(&format!("format-3-{rev}"), 3), world_rev(&format!("format-4-{rev}"), 4, rev));
+    assert!(new.shards.iter().all(|s| s.meta.rev == rev));
     assert_eq!(old.shards.len(), new.shards.len());
     let nums = |s: &Shard, e: &Ent| {
         let mut v = Vec::new();
@@ -121,14 +133,20 @@ fn a_shard_of_the_format_before_holds_and_answers_the_same() {
     }
 }
 
-/// A file damaged on disk: the two offsets at the end of a hot row (its words, its cold record) point outside
-/// their sections. The shard still opens; reading such an entry and asking questions must not panic.
+/// A file damaged on disk: the two offsets at the end of a hot row (its words, its cold record) are all ones. In
+/// layout revision 1 (a `u16` each) they point outside their sections. The shard still opens; reading such an
+/// entry and asking questions must not panic.
 #[test]
 fn a_damaged_hot_row_reads_as_an_entry_without_words() {
+    for rev in tachyon::format::V4_REV_MIN..=tachyon::format::V4_REV {
+        a_damaged_hot_row_in(rev);
+    }
+}
+fn a_damaged_hot_row_in(rev: u8) {
     use tachyon::format::Sec;
-    let good = world_in("damaged-src", 4);
-    let src = std::env::temp_dir().join(format!("tachyon-test-{}-damaged-src", std::process::id()));
-    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-damaged", std::process::id()));
+    let good = world_rev(&format!("damaged-src-{rev}"), 4, rev);
+    let src = std::env::temp_dir().join(format!("tachyon-test-{}-damaged-src-{rev}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-damaged-{rev}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for s in &good.shards {
         let name = format!("{}.idx", s.meta.cc);
@@ -136,11 +154,12 @@ fn a_damaged_hot_row_reads_as_an_entry_without_words() {
         // the directory: after the magic and the number of sections, (id, offset, length) a section
         let word = |f: &[u8], at: usize| u64::from_le_bytes(f[at..at + 8].try_into().unwrap()) as usize;
         let hot = (0..word(&f, 8)).map(|k| 16 + 24 * k).find(|&at| word(&f, at) == Sec::EntHot as usize).map(|at| word(&f, at + 8)).unwrap();
-        // (the first block's rows begin the section)
-        let row = s.meta.hot.row();
+        // (the first block's rows begin the section; the two offsets are the last bits of a row)
+        let l = s.hot_layout();
         for i in 0..(s.n_ents as usize).min(16) {
-            let end = hot + (i + 1) * row;
-            f[end - 4..end].fill(0xff);
+            for bit in i * l.row + l.at[tachyon::format::hf::WORD_AT] as usize..(i + 1) * l.row {
+                f[hot + bit / 8] |= 1 << (bit % 8);
+            }
         }
         std::fs::write(dir.join(&name), f).unwrap();
     }
@@ -149,8 +168,10 @@ fn a_damaged_hot_row_reads_as_an_entry_without_words() {
     for s in &w.shards {
         for id in 0..s.n_ents.min(16) {
             let (e, mut toks, mut cur) = (s.ent(id), [0u32; 96], (usize::MAX, 0, 0));
-            assert_eq!(e.tokens(&mut toks), 0, "entry {id} of {}", s.meta.cc);
-            assert_eq!(s.ent_tokens(id, &mut toks, &mut cur).1, 0);
+            let (n, m) = (e.tokens(&mut toks), s.ent_tokens(id, &mut toks, &mut cur).1);
+            if rev == 1 {
+                assert_eq!((n, m), (0, 0), "entry {id} of {}", s.meta.cc);
+            }
             s.nums(&e, |_, _| true);
         }
     }
@@ -3874,12 +3895,15 @@ fn a_damaged_v4_layout_is_refused_or_read_as_nothing() {
 
     // a v4 shard of the layout before (no revision in its meta, or another one)
     let (_, meta, meta_len) = section_of(&good, Sec::Meta);
-    let at = meta + good[meta..meta + meta_len].windows(8).position(|w| w == b"\"rev\":1}").expect("rev in meta");
+    let at = meta + good[meta..meta + meta_len].windows(8).position(|w| w == b"\"rev\":2}").expect("rev in meta");
     let mut f = good.clone();
     f[at + 6] = b'0';
     refused("rev-0", &f, "layout revision 0");
-    f[at + 6] = b'2';
-    refused("rev-2", &f, "layout revision 2");
+    f[at + 6] = b'3';
+    refused("rev-3", &f, "layout revision 3");
+    // revision 1 widths are bytes: a revision 2 shard read as one is refused (its bit widths are over four)
+    f[at + 6] = b'1';
+    refused("rev-1", &f, "widths out of range");
 
     // the block index of the street lines
     let (geom_off_dir, geom_off, geom_off_len) = section_of(&good, Sec::GeomOff);

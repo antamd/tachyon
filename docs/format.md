@@ -28,13 +28,16 @@ takes milliseconds, and the operating system keeps in memory only the pages sear
 +-------------------------------------------------------------------+
 ```
 
-All numbers are little-endian. Every section starts on an 8-byte boundary. `Shard::open` validates section bounds, metadata lengths, and every offset table before a shard is accepted for serving.
+All numbers are little-endian. Every section starts on an 8-byte boundary. Sections are found through the
+directory and may come in any order: a format 4 shard writes `Meta` last, because the hot rows' offset widths
+are known only once the rows are built. `Shard::open` validates section bounds, metadata lengths, and every offset table before a shard is accepted for serving.
 
 Shards of the format before (`TACHYON\x03`, entries as one varint record each) are still read, and
 `tachyon build --format 3` still writes them for servers older than format 4.
 
 A format 4 shard says in `Meta` under `rev` which revision of the layout it has. This document describes
-revision 1, the only one that is read: a format 4 shard without `rev` (the first format 4 builds, which had a
+revision 2, which `tachyon build` writes. Revision 1 (v0.2.0-rc.1) is still read. It differs only in the hot
+rows: whole bytes per field, see below. `tachyon build --format 4.1` still writes it. A format 4 shard without `rev` (the first format 4 builds, which had a
 table of house OSM offsets, absolute house number offsets in the cold records and one street line offset a
 street) is refused when it is opened and has to be built again. Format 3 shards have no revision and are not
 affected.
@@ -68,7 +71,7 @@ affected.
 | Word lengths | per word, its length in characters | 1 byte a word |
 | Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order | count, then the gaps between entry numbers as varints |
 | Posting offsets | where each word's list begins | 4 bytes a word |
-| Entry hot rows | per place, street or named object, in rank order: what scoring, reverse and routing read | fixed-width rows in blocks of 16, each block followed by its entries' word numbers, see below |
+| Entry hot rows | per place, street or named object, in rank order: what scoring, reverse and routing read | bit-packed fixed-width rows in blocks of 16, each block followed by its entries' word numbers, see below |
 | Entry hot offsets | where each block of 16 rows begins | 8 bytes a block |
 | Entry cold records | per entry, what only an answer shows | varints, see below |
 | Entry cold offsets | where each block's cold records begin | 8 bytes a block |
@@ -96,26 +99,33 @@ and every grid cell is in entry order, the first entries of any list are its mos
 that cannot look at everything looks at the best first.
 
 An entry is split in two. Its **hot row** has what every candidate is judged by, at a fixed place: entry `i` is
-row `i % 16` of block `i / 16`, so nothing is walked or decoded to find it. The fields whose size depends on the
-shard (a small country needs fewer bytes for a coordinate than the United States) take the width `Meta` gives
-under `hot`.
+row `i % 16` of block `i / 16`, so nothing is walked or decoded to find it. A row is a fixed number of bits,
+its fields packed one after the other with no gaps, little-endian bit order: bit `k` of a block is bit `k % 8`
+of its byte `k / 8`, and a field's low bits come first. The fields whose size depends on the shard (a small
+country needs fewer bits for a coordinate than the United States) take as many bits as the shard's largest
+value of them needs, as `Meta` gives them under `hot`. A field is read with one 8-byte load, a shift and a
+mask.
 
-| Hot row field | Size |
+| Hot row field | Bits |
 | --- | --- |
-| flags: kind (place, street, object), has extent, has house numbers, has an OpenStreetMap id, has an English name, has an address of its own, joined name | 1 byte |
-| importance | 1 byte |
-| address type (bits 0..3), place size (bits 4..6), has postcode (bit 7) | 1 byte |
-| counts: display words, name words, extra words, street words | 4 bytes |
-| class | `hot.class` bytes |
-| place tuple (plus one, 0 for none) | `hot.adm` bytes |
-| x, y | `hot.x` and `hot.y` bytes |
-| where its words begin behind the block's rows, in bytes | 2 bytes |
-| where its cold record begins in the block's cold records, in bytes | 2 bytes |
+| flags: kind (place, street, object), has extent, has house numbers, has an OpenStreetMap id, has an English name, has an address of its own, joined name | 8 |
+| importance | 8 |
+| address type (bits 0..3), place size (bits 4..6), has postcode (bit 7) | 8 |
+| counts: display words, name words, extra words, street words | `hot.counts`, one width each |
+| class | `hot.class` |
+| place tuple (plus one, 0 for none) | `hot.adm` |
+| x, y | `hot.x` and `hot.y` |
+| where its words begin behind the block's rows, in bytes | `hot.word_at` |
+| where its cold record begins in the block's cold records, in bytes | `hot.cold_at` |
 
-Behind a block's rows come, per entry, its word numbers (names, then extras: joined and split forms,
-transliterations, then the street's words) at `hot.word` bytes each, and for a street its extent, which scoring
-measures the distance to the map's centre from. The section ends with 8 zero bytes, so a field can be loaded as
-four bytes.
+A block's rows end on a whole byte. Behind them come, per entry and starting on a whole byte, its word numbers
+(names, then extras: joined and split forms, transliterations, then the street's words) at `hot.word` bits each,
+and for a street its extent, which scoring measures the distance to the map's centre from. The section ends with
+8 zero bytes, so any field or word can be loaded as eight bytes.
+
+In revision 1 every field is whole bytes and `hot` gives bytes: each count 1 byte, `class`, `adm`, `x`, `y` and
+`word` the bytes `hot` gives (1 to 4), and the two offsets 2 bytes each (`hot.counts`, `hot.word_at` and
+`hot.cold_at` are absent). Read as bits, that is the same row, so one reader serves both revisions.
 
 The block tables are checked when a shard is opened; a row's two offsets are checked when it is read. A row
 of a damaged file that points outside its section reads as an entry without words, and its cold record as
