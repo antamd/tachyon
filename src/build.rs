@@ -101,24 +101,111 @@ pub struct RegisterStreet {
     pub numbers: Vec<(String, f64, f64)>,
 }
 
+/// Texts numbered in the order they are first seen. Each text is stored once: an open-addressing table of
+/// ids finds it by its hash, which is kept so a reading thread's batch can hand it over with the text.
 #[derive(Default)]
 struct Interner {
-    map: FxMap<Box<str>, u32>,
     list: Vec<Box<str>>,
+    hashes: Vec<u64>,
+    /// at each slot the high half of the text's hash and its id + 1 in the low half, 0 for an empty slot;
+    /// its length is a power of two, at most half full
+    table: Vec<u64>,
 }
+const TAG: u64 = 0xffff_ffff_0000_0000;
+
+/// The interner's hash of a text: 8 bytes a step.
+fn str_hash(s: &str) -> u64 {
+    const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+    let b = s.as_bytes();
+    let mut h = (b.len() as u64).wrapping_mul(K);
+    let (words, r) = b.as_chunks::<8>();
+    for w in words {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+    }
+    if !r.is_empty() {
+        let mut w = [0u8; 8];
+        w[..r.len()].copy_from_slice(r);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(K);
+    }
+    h ^ h >> 29
+}
+
 impl Interner {
     fn new() -> Interner {
         let mut i = Interner::default();
         i.id("");
         i
     }
+    /// The slot of `s`, or the empty slot where it would go.
+    fn slot(&self, s: &str, h: u64) -> usize {
+        let mask = self.table.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let t = self.table[at];
+            if t == 0 {
+                return at;
+            }
+            if t & TAG == h & TAG {
+                let i = (t as u32 - 1) as usize;
+                if self.hashes[i] == h && *self.list[i] == *s {
+                    return at;
+                }
+            }
+            at = (at + 1) & mask;
+        }
+    }
+    /// Asks for the slot of hash `h` to be in the cache when it is looked up.
+    fn prefetch(&self, h: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if !self.table.is_empty() {
+            let at = h as usize & (self.table.len() - 1);
+            // SAFETY: a prefetch of an address inside the table never faults and has no effect on memory
+            unsafe { std::arch::x86_64::_mm_prefetch(self.table.as_ptr().add(at) as *const i8, std::arch::x86_64::_MM_HINT_T0) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = h;
+    }
+    fn grow(&mut self) {
+        let len = (self.table.len() * 2).max(64);
+        let mut table = vec![0u64; len];
+        let mask = len - 1;
+        for (i, &h) in self.hashes.iter().enumerate() {
+            let mut at = h as usize & mask;
+            while table[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            table[at] = h & TAG | (i as u64 + 1);
+        }
+        self.table = table;
+    }
     fn id(&mut self, s: &str) -> u32 {
-        if let Some(&i) = self.map.get(s) {
-            return i;
+        let h = str_hash(s);
+        if (self.list.len() + 1) * 2 > self.table.len() {
+            self.grow();
+        }
+        let at = self.slot(s, h);
+        if self.table[at] != 0 {
+            return self.table[at] as u32 - 1;
         }
         let i = self.list.len() as u32;
         self.list.push(s.into());
-        self.map.insert(s.into(), i);
+        self.hashes.push(h);
+        self.table[at] = h & TAG | (i as u64 + 1);
+        i
+    }
+    /// The id of a text of another interner with its hash, taking the text over when it is new here.
+    fn take(&mut self, s: &mut Box<str>, h: u64) -> u32 {
+        if (self.list.len() + 1) * 2 > self.table.len() {
+            self.grow();
+        }
+        let at = self.slot(s, h);
+        if self.table[at] != 0 {
+            return self.table[at] as u32 - 1;
+        }
+        let i = self.list.len() as u32;
+        self.list.push(std::mem::take(s));
+        self.hashes.push(h);
+        self.table[at] = h & TAG | (i as u64 + 1);
         i
     }
     fn get(&self, id: u32) -> &str {
@@ -510,7 +597,7 @@ pub struct Builder {
     /// how many places each tuple has (to weigh the vote below)
     adm_seen: Vec<u32>,
     /// consensus tally per (adm, field, lang): (votes matching local name, candidate alt str_id, alt Boyer-Moore count)
-    adm_lang_votes: HashMap<(u32, u8, u8), (u32, u32, u32)>,
+    adm_lang_votes: FxMap<(u32, u8, u8), (u32, u32, u32)>,
     /// entries and houses (on the merging thread during `add_batch`)
     m: Merge,
     merging: Option<(std::sync::mpsc::SyncSender<Vec<Rec>>, std::thread::JoinHandle<Merge>)>,
@@ -945,7 +1032,9 @@ enum Item {
 /// Places numbered on a reading thread with numbers of their own (see `Numbers`).
 pub struct LocalBatch {
     strs: Vec<Box<str>>,
+    str_hashes: Vec<u64>,
     keys: Vec<Box<str>>,
+    key_hashes: Vec<u64>,
     adms: Vec<[u32; 6]>,
     classes: Vec<(u32, u32)>,
     items: Vec<Item>,
@@ -970,7 +1059,7 @@ pub fn number_batch(langs: u64, places: Vec<Place>) -> LocalBatch {
         let r = n.rec(&p, lines, opts);
         items.push(Item::Rec(r, n.marks()));
     }
-    LocalBatch { strs: n.strs.list, keys: n.keys.list, adms: n.adms, classes: n.classes, items }
+    LocalBatch { strs: n.strs.list, str_hashes: n.strs.hashes, keys: n.keys.list, key_hashes: n.keys.hashes, adms: n.adms, classes: n.classes, items }
 }
 
 /// A batch's numbers in the builder's: filled up to a place's marks just before that place.
@@ -982,12 +1071,21 @@ struct Remap {
     classes: Vec<u32>,
 }
 impl Remap {
-    fn advance(&mut self, n: &mut Numbers, lb: &LocalBatch, marks: [u32; 4]) {
-        for s in &lb.strs[self.strs.len()..marks[0] as usize] {
-            self.strs.push(n.strs.id(s));
+    /// Takes the batch's new texts over (what is left of them is empty).
+    fn advance(&mut self, n: &mut Numbers, lb: &mut LocalBatch, marks: [u32; 4]) {
+        // (the batch's next texts are looked up soon: their slots are fetched ahead)
+        const AHEAD: usize = 12;
+        for i in self.strs.len()..marks[0] as usize {
+            if let Some(&h) = lb.str_hashes.get(i + AHEAD) {
+                n.strs.prefetch(h);
+            }
+            self.strs.push(n.strs.take(&mut lb.strs[i], lb.str_hashes[i]));
         }
-        for k in &lb.keys[self.keys.len()..marks[1] as usize] {
-            self.keys.push(n.keys.id(k));
+        for i in self.keys.len()..marks[1] as usize {
+            if let Some(&h) = lb.key_hashes.get(i + AHEAD) {
+                n.keys.prefetch(h);
+            }
+            self.keys.push(n.keys.take(&mut lb.keys[i], lb.key_hashes[i]));
         }
         for a in &lb.adms[self.adms.len()..marks[2] as usize] {
             let k = a.map(|x| self.strs[x as usize]);
@@ -1048,7 +1146,7 @@ impl Builder {
             stats: Stats::default(),
             n: Numbers::new(langs),
             adm_seen: Vec::new(),
-            adm_lang_votes: HashMap::new(),
+            adm_lang_votes: FxMap::default(),
             m: Merge::default(),
             merging: None,
             queued: 0,

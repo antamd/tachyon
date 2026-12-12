@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (format-v4)
+
+### Changed
+- **Builder string table (`src/build.rs`):** Each country's builder takes every batch's texts over on one thread, so its string table bounds how fast the dump is read. The reading threads now hand each text's hash over with the batch, the builder moves the text in instead of copying it twice, and the table is one flat open-addressing array with a hash tag in each slot, looked up a few texts ahead with a prefetch. Numbering order and shards are unchanged.
+
 ## 0.2.0-rc.2 (2026-12-12) - Format v4 Pre-release
 
 Adds first-class ranking weight for `--name-langs` and promoted `--extra-names` (`#46`) plus universal open official address register ingestion (`--register` / `--register-dir`, 7 pure-Rust CRS projections, Overture Maps & OpenAddresses).
