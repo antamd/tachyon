@@ -1738,6 +1738,13 @@ pub fn mask(w: &str) -> u64 {
     m
 }
 
+/// `mask` folded onto 32 bits (a v4 shard of layout revision 2 stores this). Each folded bit stands for one or two
+/// letters, so a word passes the letter test folded whenever it passes it whole: the filter lets through as many
+/// words or more, never fewer.
+pub fn fold_mask(m: u64) -> u32 {
+    (m | m >> 32) as u32
+}
+
 /// The pairs of neighbouring letters a word has, hashed onto 64 bits. One typo destroys at most three pairs, so
 /// a word that lacks more of the query's pairs than that is no match; this sieve passes far fewer words than
 /// the letters alone.

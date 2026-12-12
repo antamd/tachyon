@@ -27,7 +27,8 @@ pub const GEOM_BLOCK: usize = 16;
 /// The layout of a v4 shard this build writes and reads (`Meta::rev`). 1: house OSM ids are found through the
 /// cold record (no `NumOsmOff`), house number offsets count from a base at the head of the cold block, and
 /// `GeomOff` has one entry a block of `GEOM_BLOCK` streets. 2: as 1, with every field of a hot row and every
-/// word number bit-packed at the bits this shard's largest value needs (`Hot` holds bits, not bytes).
+/// word number bit-packed at the bits this shard's largest value needs (`Hot` holds bits, not bytes), and the
+/// word masks folded onto 32 bits (`Masks::Folded`).
 pub const V4_REV: u8 = 2;
 /// The oldest layout of a v4 shard still read.
 pub const V4_REV_MIN: u8 = 1;
@@ -223,6 +224,13 @@ fn mask(bits: u8) -> u32 {
 fn load(b: &[u8], bit: usize) -> u64 {
     let at = bit >> 3;
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) >> (bit & 7)
+}
+
+/// The words' letter masks (`Shard::masks`).
+#[derive(Clone, Copy)]
+pub enum Masks<'a> {
+    Wide(&'a [u64]),
+    Folded(&'a [u32]),
 }
 
 /// Writes numbers at a given number of bits each, little-endian bit order (the hot rows and word numbers of a
@@ -1278,7 +1286,11 @@ impl Shard {
         let nw = self.n_words as usize;
         let ne = self.n_ents as usize;
         let pairs_len = cast::<u64>(self.s(Sec::DictPairs)).len();
-        if cast::<u64>(self.s(Sec::DictMask)).len() < nw
+        let masks_len = match self.masks() {
+            Masks::Wide(m) => m.len(),
+            Masks::Folded(m) => m.len(),
+        };
+        if masks_len < nw
             || (pairs_len != 0 && pairs_len < nw)
             || self.s(Sec::DictLen).len() < nw
         {
@@ -1411,8 +1423,14 @@ impl Shard {
     pub fn str(&self, id: u32) -> Option<String> {
         (id != NONE).then(|| self.strs().string(id))
     }
-    pub fn masks(&self) -> &[u64] {
-        cast(self.s(Sec::DictMask))
+    /// Per word, which letters it has (`text::mask`): 64 bits, or folded onto 32 (`text::fold_mask`) in a v4
+    /// shard of layout revision 2.
+    pub fn masks(&self) -> Masks<'_> {
+        if self.v4 && self.meta.rev >= 2 {
+            Masks::Folded(cast(self.s(Sec::DictMask)))
+        } else {
+            Masks::Wide(cast(self.s(Sec::DictMask)))
+        }
     }
     pub fn lens(&self) -> &[u8] {
         self.s(Sec::DictLen)

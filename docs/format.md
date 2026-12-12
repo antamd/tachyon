@@ -37,7 +37,7 @@ Shards of the format before (`TACHYON\x03`, entries as one varint record each) a
 
 A format 4 shard says in `Meta` under `rev` which revision of the layout it has. This document describes
 revision 2, which `tachyon build` writes. Revision 1 (v0.2.0-rc.1) is still read. It differs only in the hot
-rows: whole bytes per field, see below. `tachyon build --format 4.1` still writes it. A format 4 shard without `rev` (the first format 4 builds, which had a
+rows (whole bytes per field, see below) and in the word masks (64 bits a word, not folded onto 32). `tachyon build --format 4.1` still writes it. A format 4 shard without `rev` (the first format 4 builds, which had a
 table of house OSM offsets, absolute house number offsets in the cold records and one street line offset a
 street) is refused when it is opened and has to be built again. Format 3 shards have no revision and are not
 affected.
@@ -66,7 +66,7 @@ affected.
 | Meta | country, languages, sources, dates, counts, bounding box, origin, country names | JSON |
 | Strings | every name, place name, postcode and tag value once, sorted | front-coded |
 | Words | the dictionary: every word of every name, sorted, so the words a prefix begins are one range | front-coded |
-| Word masks | per word, which letters it has, one bit each | 8 bytes a word |
+| Word masks | per word, which letters it has, one bit each; revision 2 folds the 64 bits onto 32 (`m \| m >> 32`), so a bit stands for one or two letters and the typo filter can only let more words through, never fewer | 4 bytes a word (revision 1: 8), padded to a whole 8 bytes |
 | Word pairs | per word, which pairs of neighbouring letters it has, hashed onto 64 bits | 8 bytes a word |
 | Word lengths | per word, its length in characters | 1 byte a word |
 | Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order | count, then the gaps between entry numbers as varints |

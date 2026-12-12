@@ -1772,9 +1772,17 @@ impl Builder {
                 let blocks = format::write_front_coded(&mut w, &dict)?;
                 w.end();
                 w.section_u32(Sec::DictBlocks, &blocks)?;
-                let masks: Vec<u64> = dict.iter().map(|d| text::mask(d)).collect();
-                w.section_u64(Sec::DictMask, &masks)?;
-                drop(masks);
+                // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes)
+                if v4 && rev >= 2 {
+                    let mut masks: Vec<u32> = dict.iter().map(|d| text::fold_mask(text::mask(d))).collect();
+                    if masks.len() % 2 == 1 {
+                        masks.push(0);
+                    }
+                    w.section_u32(Sec::DictMask, &masks)?;
+                } else {
+                    let masks: Vec<u64> = dict.iter().map(|d| text::mask(d)).collect();
+                    w.section_u64(Sec::DictMask, &masks)?;
+                }
                 if opts.word_pairs {
                     let pairs: Vec<u64> = dict.iter().map(|d| text::pairs(d)).collect();
                     w.section_u64(Sec::DictPairs, &pairs)?;

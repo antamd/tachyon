@@ -11,7 +11,7 @@
 //! word numbers alone, never by its text; entries are numbered by rank, so a word too common to gather in full
 //! gives its most important entries first, and the entries around the map's centre cell by cell.
 use crate::build::norm_num;
-use crate::format::{Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
+use crate::format::{Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
 use crate::memo::{Key, Memo};
 use crate::scan;
 use crate::stage::{self, Stage};
@@ -385,6 +385,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
     if typos && nchars >= 4 && !first.is_numeric() && !common {
         let maxd = if nchars <= 7 { 1 } else { 2 };
         let qm = text::mask(w);
+        let qm_folded = text::fold_mask(qm) as u64;
         let qp = text::pairs(w);
         let (masks, lens, pairs) = (s.masks(), s.lens(), s.pairs());
         let (lo, hi) = dict.prefix_range(&w[..first.len_utf8()]);
@@ -394,7 +395,10 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
         // pairs: a word of the same letters in another order passes the letters, the pairs and the distance decide)
         let (lo_len, hi_len) = (nchars.saturating_sub(maxd) as u8, (nchars + maxd).min(255) as u8);
         let mut passed: Vec<u32> = Vec::new();
-        scan::typo(lens, masks, pairs, lo as usize, hi as usize, lo_len, hi_len, qm, qp, maxd, &mut passed);
+        match masks {
+            Masks::Wide(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm, qp, maxd, &mut passed),
+            Masks::Folded(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm_folded, qp, maxd, &mut passed),
+        }
         dict.walk(&passed, &mut buf, |i, word| {
             if let Some(d) = text::word_distance(w, word, maxd) {
                 if d > 0 {
@@ -411,7 +415,10 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
             if hi - lo <= 200_000 {
                 let longer = nchars.min(254) as u8;
                 passed.clear();
-                scan::prefix(lens, masks, pairs, lo as usize, hi as usize, longer, qm, qp, &mut passed);
+                match masks {
+                    Masks::Wide(m) => scan::prefix(lens, m, pairs, lo as usize, hi as usize, longer, qm, qp, &mut passed),
+                    Masks::Folded(m) => scan::prefix(lens, m, pairs, lo as usize, hi as usize, longer, qm_folded, qp, &mut passed),
+                }
                 dict.walk(&passed, &mut buf, |i, word| {
                     let cut = word.char_indices().nth(nchars).map_or(word.len(), |c| c.0);
                     let head = &word[..cut];
