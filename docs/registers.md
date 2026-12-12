@@ -1,0 +1,99 @@
+# Official Open Address Registers
+
+Tachyon can enrich OpenStreetMap shards with authoritative open government address registers during `tachyon build`. Register streets and house numbers are loaded before OSM (`--dump`, `--pbf`, or `--txt`) so OSM merges names, importance, polylines, and any OSM-only house numbers onto the official coordinates while filling every OSM address gap.
+
+Every loaded register records its attribution string automatically in the shard's `Meta.sources` (`tachyon info`).
+
+## Usage
+
+Pass one or more `--register [cc:]<path>` flags, or point `--register-dir <dir>` at a directory of per-country files:
+
+```sh
+# Single country with PBF + official register (plain, .gz, or .zst)
+tachyon build --pbf france-latest.osm.pbf --cc fr \
+  --register fr:adresses-france.csv.gz --out shards
+
+# Full planet dump enriched with a folder of national registers and/or Overture Maps
+tachyon build --dump planet.pz.zst --register-dir ./registers --out world --world --threads 8
+
+# Backwards-compatible Austrian BEV flag (equivalent to --register at:/path/to/bev)
+tachyon build --pbf austria-latest.osm.pbf --cc at --register-at ./bev-at --out shards
+```
+
+Inside `--register-dir`, Tachyon automatically matches:
+- `at/` (BEV directory containing `GEMEINDE.csv`, `STRASSE.csv`, `ADRESSE.csv`)
+- Per-country files named `<cc>.csv[.gz|.zst]`, `<cc>_*.csv`, `<cc>.geojson[.gz|.zst]`, `<cc>.ndjson.zst`
+- Per-country subdirectories (for example `registers/de/by.csv.gz`, `registers/de/nw.csv.gz`)
+- Multi-country feeds without a country prefix (for example `overture.ndjson.zst`), filtered per record by `properties.country`
+
+## Built-in Coordinate Reference Systems (no external GDAL/PROJ needed)
+
+Tachyon converts national projected coordinates straight to WGS 84 in pure Rust:
+
+| CRS | EPSG | Countries |
+| --- | --- | --- |
+| WGS 84 / ETRS89 / NZGD2000 / GDA94 | `4326`, `4258`, `4167`, `4283` | Global |
+| Austria MGI Gauss-Krueger | `31254`, `31255`, `31256` | Austria (`at`) |
+| Switzerland LV95 / CH1903+ | `2056` | Switzerland (`ch`), Liechtenstein (`li`) |
+| Netherlands Amersfoort / RD New | `28992` | Netherlands (`nl`) |
+| France RGF93 / Lambert-93 | `2154` | France (`fr`) |
+| ETRS89 / WGS84 UTM Zones 31N-35N | `25831`-`25835`, `32601`-`32660` | Germany (`de`), Denmark (`dk`), Norway (`no`), Sweden (`se`), Finland (`fi`) |
+| Poland PUWG 1992 | `2180` | Poland (`pl`) |
+| Czechia / Slovakia S-JTSK Krovak | `5514` | Czechia (`cz`), Slovakia (`sk`) |
+
+## Supported Open National & Global Registers
+
+### 1. Global Aggregators (50+ countries, 475M+ official addresses)
+
+| Source | Coverage | Format | License | Portal |
+| --- | --- | --- | --- | --- |
+| **Overture Maps Addresses** | 475M+ addresses across 50+ countries (AT, AU, BE, BR, CA, CH, CZ, DE, DK, EE, ES, FI, FR, IT, NL, NO, NZ, PL, US, ...) | GeoJSONSeq / NDJSON (`.ndjson.zst` via `duckdb` or `overturemaps` CLI from public S3 GeoParquet) | Upstream per-country open licenses (`CC0`, `CC BY 4.0`, `OGL`, `Etalab 2.0`), preserved in `sources` | https://overturemaps.org |
+| **OpenAddresses** | 50+ countries (national + municipal open registers) | CSV / GeoJSON (`.csv.gz`, `.geojson.gz`) | Upstream per-source open licenses | https://batch.openaddresses.io |
+
+Exporting one or all countries from Overture Maps public S3 into Tachyon-ready `.ndjson.zst` with DuckDB:
+
+```sh
+duckdb -c "
+  INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';
+  COPY (
+    SELECT json_object(
+      'type', 'Feature',
+      'geometry', json_object('type', 'Point', 'coordinates', [ST_X(geometry), ST_Y(geometry)]),
+      'properties', json_object(
+        'country', country,
+        'street', street,
+        'number', number,
+        'postcode', postcode,
+        'address_levels', address_levels,
+        'sources', sources
+      )
+    ) AS line
+    FROM read_parquet('s3://overturemaps-us-west-2/release/<RELEASE>/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
+    WHERE country IN ('FR','CH','NL','DK','NO','CA','AU','NZ','BE','ES','IT','PL','CZ','BR')
+  ) TO '/dev/stdout' (FORMAT CSV, HEADER false, QUOTE '')
+" | zstd -T4 -3 -o registers/overture.ndjson.zst
+```
+
+### 2. Direct Official National Registers (auto-detected)
+
+| Country | Official Register | Approx. Addresses | Native Format & CRS | License | Portal |
+| --- | --- | ---: | --- | --- | --- |
+| **AT** | BEV Adressregister (`Adresse Relationale Tabellen`) | 2.6M | 4-CSV directory, MGI `EPSG:31254`-`31256` | CC BY 4.0 | https://www.bev.gv.at |
+| **FR** | IGN / Etalab Base Adresse Nationale (BAN) | 26M | `adresses-france.csv.gz` (`;`), WGS84 / Lambert-93 | Licence Ouverte / Etalab 2.0 | https://adresse.data.gouv.fr |
+| **CH** | swisstopo Amtliches Gebaeudeadressverzeichnis | 3.3M | `amtliches-gebaeudeadressverzeichnis_ch_2056.csv` (`;`), LV95 `EPSG:2056` | swisstopo Open Data | https://www.swisstopo.admin.ch |
+| **NL** | Kadaster BAG (Basisregistratie Adressen en Gebouwen) | 9.8M | CSV / GeoJSON, WGS84 / RD New `EPSG:28992` | CC0 | https://www.pdok.nl |
+| **DE** | Open-Data Bundeslaender Hauskoordinaten (BE, BB, BY, HH, HE, MV, NI, NW, RP, SH, SN, ST, TH, ...) | 20M+ | CSV (`;`/`,`), ETRS89 UTM32N/33N (`EPSG:25832`/`25833`) or WGS84 | DL-DE-BY-2.0 / CC BY 4.0 | State geoportals / OpenAddresses |
+| **DK** | Klimadatastyrelsen DAR / DAWA Adgangsadresser | 2.5M | CSV, WGS84 / UTM32N | CC BY 4.0 | https://datafordeler.dk |
+| **NO** | Kartverket Matrikkelen Adresse | 2.4M | CSV, WGS84 / UTM33N | CC BY 4.0 | https://www.geonorge.no |
+| **US** | USDOT National Address Database (NAD) | 75M+ | CSV, WGS84 | Public Domain / CC0 | https://www.transportation.gov/gis/national-address-database |
+| **CA** | Statistics Canada ODA / National Address Register | 16M | CSV, WGS84 | Open Government Licence Canada | https://www.statcan.gc.ca |
+| **AU** | Geoscape G-NAF | 15.5M | PSV/CSV (`\|`/`,`), GDA94/WGS84 | Open EULA | https://data.gov.au |
+| **NZ** | Toitu Te Whenua LINZ NZ Street Addresses | 2.3M | CSV (WGS84 or WKT `POINT`), NZGD2000 | CC BY 4.0 | https://data.linz.govt.nz |
+| **CZ** | CUZK RUIAN Adresni mista | 2.9M | CSV, S-JTSK `EPSG:5514` / WGS84 | Open Data | https://vdp.cuzk.cz |
+| **PL** | GUGiK PRG (Panstwowy Rejestr Granic) | 8.5M | CSV / GeoJSON, PUWG 1992 `EPSG:2180` / WGS84 | Open Data | https://www.geoportal.gov.pl |
+| **BE** | BeST Address (Flanders / Wallonia / Brussels) | 4.8M | OpenAddresses / Overture CSV / GeoJSON | Open Data / CC0 | https://opendata.bosa.be |
+| **LU** | ACT Registre National des Localites et des Rues (CACLR) | 0.2M | CSV / GeoJSON, WGS84 | CC0 | https://data.public.lu |
+| **EE / LV / LT / FI / SE** | National Cadastral Address Registers (Maa-amet ADS, VZD, RC, MML, Lantmateriet) | 12M+ | CSV / GeoJSON via national portals or Overture Maps | CC0 / CC BY 4.0 | National Open Data Portals |
+| **ES / IT / BR / PT** | CartoCiudad (IGN), ANNCSU, IBGE CNEFE, DGT | 120M+ | CSV / GeoJSON via national portals or Overture Maps | CC BY 4.0 / Open Data | National Open Data Portals |
+
+See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download commands for registries with stable public flat-file URLs.

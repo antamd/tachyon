@@ -13,6 +13,7 @@ pub mod format;
 pub mod load;
 pub mod memo;
 pub mod osm;
+pub mod register;
 pub mod register_at;
 pub mod scan;
 pub mod search;

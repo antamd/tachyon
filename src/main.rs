@@ -1,10 +1,11 @@
 //! tachyon: a geocoder for the whole world that runs on a small server.
 //!
 //!   tachyon build --dump <photon dump .jsonl or .jsonl.zst, or - for stdin> --out <dir> [--only at,de] [--world]
+//!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
-//!                 [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads 4] [--stamp <text>]
+//!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads 4] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
-//!                 [--txt-separator tab] [--txt-mapping map.json] [--register-at <dir>]
+//!                 [--txt-separator tab] [--txt-mapping map.json] [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
 //!                 [--warm at,de | --no-warm] [--queue-ms 250] [--answer-cache-mb 0]
 //!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--interpolate] [--repeat 5] <words...>
@@ -21,7 +22,7 @@
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tachyon::build::{number_batch, Builder, Kind, LocalBatch, Place};
-use tachyon::{batch, dump, format, load, osm, register_at, search, serve, text, txt, world};
+use tachyon::{batch, dump, format, load, osm, register, register_at, search, serve, text, txt, world};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -31,6 +32,21 @@ static FRESH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new())
 
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned())
+}
+fn args_all(args: &[String], k: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == k {
+            if let Some(v) = args.get(i + 1) {
+                out.push(v.clone());
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 fn flag(args: &[String], k: &str) -> bool {
     args.iter().any(|a| a == k)
@@ -211,18 +227,32 @@ fn country_arg(args: &[String], source: &str) -> String {
     cc
 }
 
-/// Reads the Austrian address register into the builder when `--register-at` is given; no other country
-/// has a register here.
-fn add_register(b: &mut Builder, dir: Option<&String>) {
-    let Some(dir) = dir.filter(|_| b.cc == "at") else { return };
-    match register_at::read(Path::new(dir), |s| b.add_register_street(s)) {
-        Ok(d) => {
-            b.sources.push(format!("Österreichisches Adressregister, BEV (CC BY 4.0), {d}"));
-            eprintln!("at: register of {d}: {} streets, {} house numbers", b.stats.register_streets, b.stats.register_numbers);
+/// Reads any configured official address registers matching `b.cc` into the builder.
+fn add_registers(b: &mut Builder, regs: &[register::RegisterSpec]) {
+    let cc = b.cc.clone();
+    for spec in regs {
+        if !spec.matches_cc(&cc) {
+            continue;
         }
-        Err(e) => {
-            eprintln!("at: the register: {e}");
-            std::process::exit(1)
+        match register::read(&spec.path, &cc, |s| b.add_register_street(s)) {
+            Ok(info) => {
+                if info.numbers > 0 {
+                    if !b.sources.iter().any(|s| s == &info.source_label) {
+                        b.sources.push(info.source_label.clone());
+                    }
+                    eprintln!(
+                        "{}: register {}: {} streets, {} house numbers",
+                        b.cc,
+                        spec.path.display(),
+                        info.streets,
+                        info.numbers
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("{}: register {}: {e}", b.cc, spec.path.display());
+                std::process::exit(1)
+            }
         }
     }
 }
@@ -356,7 +386,25 @@ fn build(args: &[String]) {
     };
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
-    let register_at = arg(args, "--register-at");
+    let mut registers: Vec<register::RegisterSpec> = Vec::new();
+    if let Some(dir) = arg(args, "--register-at") {
+        registers.push(register::RegisterSpec { cc: Some("at".into()), path: PathBuf::from(dir) });
+    }
+    for raw in args_all(args, "--register") {
+        registers.push(register::RegisterSpec::parse(&raw));
+    }
+    if let Some(dir) = arg(args, "--register-dir") {
+        match register::scan_dir(Path::new(&dir)) {
+            Ok(found) => registers.extend(found),
+            Err(e) => {
+                eprintln!("--register-dir {dir}: {e}");
+                std::process::exit(1)
+            }
+        }
+    } else if flag(args, "--register-dir") {
+        eprintln!("--register-dir needs a directory path");
+        std::process::exit(2)
+    }
     let stamp = arg(args, "--stamp").unwrap_or_default();
     if let Some(l) = arg(args, "--name-langs") {
         let langs: Vec<String> = l.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect();
@@ -403,7 +451,7 @@ fn build(args: &[String]) {
         }
         b.sources.push("OpenStreetMap (ODbL), read from the raw extract".into());
         b.data_date = stamp.clone();
-        add_register(&mut b, register_at.as_ref());
+        add_registers(&mut b, &registers);
         let langs = dump::NAME_LANGS.get().cloned().unwrap_or_default();
         let st = osm::read(
             Path::new(&pbf),
@@ -473,7 +521,7 @@ fn build(args: &[String]) {
         let label = if table == "-" { "stdin" } else { table.as_str() };
         b.sources.push(format!("delimited text table {label} (the table's own licence)"));
         b.data_date = stamp.clone();
-        add_register(&mut b, register_at.as_ref());
+        add_registers(&mut b, &registers);
         // An explicit separator wins; otherwise the extension picks tab for .tsv/.tab and the first line is sniffed.
         let delimiter = separator.or_else(|| match Path::new(&table).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
             Some("tsv" | "tab") => Some(b'\t'),
@@ -678,7 +726,7 @@ fn build(args: &[String]) {
                 if let Some(c) = countries.get(&cc) {
                     b.countries.insert(cc.clone(), c.clone());
                 }
-                add_register(&mut b, register_at.as_ref());
+                add_registers(&mut b, &registers);
                 let (out, stamp, ended) = (out.clone(), stamp.clone(), Ended(ended_tx.clone()));
                 cur = Some((
                     cc.clone(),

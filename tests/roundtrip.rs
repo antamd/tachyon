@@ -3510,7 +3510,6 @@ fn http_server_hardening_rejects_smuggling_oversized_and_malformed_requests() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn v4_multi_block_roundtrip_matches_v3_across_hot_block_boundaries() {
     use tachyon::format::{Ent, HOT_BLOCK};
@@ -4868,5 +4867,156 @@ fn batch_cli_and_http_end_to_end() {
 
     let _ = child.kill();
     let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_official_address_registers_end_to_end() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use tachyon::build::{Kind, Place};
+
+    let dir = std::env::temp_dir().join(format!("tachyon-global-regs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg_dir = dir.join("registers");
+    let shard_dir = dir.join("shards");
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    std::fs::create_dir_all(&shard_dir).unwrap();
+
+    // 1. France BAN (.csv.gz, semicolon, rep="bis")
+    {
+        let mut gz = GzEncoder::new(std::fs::File::create(reg_dir.join("fr.csv.gz")).unwrap(), Compression::fast());
+        writeln!(gz, "id;id_fantoir;numero;rep;nom_voie;code_postal;code_insee;nom_commune;lon;lat").unwrap();
+        writeln!(gz, "75101_8235_00010_bis;75101_8235;10;bis;Rue de Rivoli;75001;75101;Paris;2.3522;48.8566").unwrap();
+        gz.finish().unwrap();
+    }
+
+    // 2. Switzerland swisstopo (semicolon, LV95 EPSG:2056, ZIP_LABEL, ADR_STATUS filter)
+    std::fs::write(
+        reg_dir.join("ch_2056.csv"),
+        "ADR_EGAID;STN_LABEL;ADR_NUMBER;ZIP_LABEL;COM_NAME;ADR_STATUS;ADR_EASTING;ADR_NORTHING\n\
+         1;Bahnhofstrasse;10;8001 Zürich;Zürich;real;2683063.0;1247113.0\n\
+         2;Bahnhofstrasse;999;8001 Zürich;Zürich;planned;2683099.0;1247199.0\n",
+    )
+    .unwrap();
+
+    // 3. Netherlands Kadaster BAG (RD New EPSG:28992)
+    std::fs::write(
+        reg_dir.join("nl.csv"),
+        "openbareruimtenaam,huisnummer,huisletter,huisnummertoevoeging,postcode,woonplaatsnaam,x,y\n\
+         Damrak,12,a,,1012 LG,Amsterdam,121313.0,487360.0\n",
+    )
+    .unwrap();
+
+    // 4. Germany state Hauskoordinaten (8-digit UTM33N)
+    std::fs::write(
+        reg_dir.join("de.csv"),
+        "strassenname;hnr;adz;plz;ort;ostwert;nordwert\n\
+         Unter den Linden;77;;10117;Berlin;33389922.0;5819696.0\n",
+    )
+    .unwrap();
+
+    // 5. USA USDOT NAD (component street columns)
+    std::fs::write(
+        reg_dir.join("us.csv"),
+        "Add_Number,St_PreDir,St_Name,St_PosTyp,Post_Comm,Post_Code,Longitude,Latitude\n\
+         350,N,State,St,Chicago,60654,-87.6281,41.8885\n",
+    )
+    .unwrap();
+
+    // 6. New Zealand LINZ (WKT POINT geometry)
+    std::fs::write(
+        reg_dir.join("nz.csv"),
+        "full_address_number,full_road_name,suburb_locality,town_city,geometry_wkt\n\
+         25,Lambton Quay,Pipitea,Wellington,\"POINT (174.7762 -41.2865)\"\n",
+    )
+    .unwrap();
+
+    // 7. Overture Maps Addresses (.ndjson.zst, multi-country CA + AU)
+    {
+        let mut enc = zstd::stream::write::Encoder::new(std::fs::File::create(reg_dir.join("overture.ndjson.zst")).unwrap(), 1).unwrap();
+        enc.write_all(
+            br#"{"type":"Feature","geometry":{"type":"Point","coordinates":[-75.694,45.444]},"properties":{"country":"CA","street":"Sussex Drive","number":"24","postcode":"K1M 1M4","address_levels":["ON","Ottawa"],"sources":[{"dataset":"StatCan NAR"}]}}
+{"type":"Feature","geometry":{"type":"Point","coordinates":[151.2153,-33.8568]},"properties":{"country":"AU","street":"Bennelong Point","number":"2","postcode":"2000","address_levels":["NSW","Sydney"],"sources":[{"dataset":"Geoscape G-NAF"}]}}
+"#,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Verify scan_dir discovers every file and matches per-country cleanly
+    let specs = tachyon::register::scan_dir(&reg_dir).unwrap();
+    assert_eq!(specs.len(), 7, "specs={specs:?}");
+
+    let build_cc = |cc: &str, city: &str, lon: f64, lat: f64| {
+        let mut b = Builder::new(cc, tachyon::text::country_langs(cc));
+        for spec in &specs {
+            if spec.matches_cc(cc) {
+                let info = tachyon::register::read(&spec.path, cc, |s| b.add_register_street(s)).unwrap();
+                if info.numbers > 0 {
+                    b.sources.push(info.source_label);
+                }
+            }
+        }
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 1,
+            kind: Kind::Place,
+            names: vec![city.into()],
+            lon,
+            lat,
+            importance: 0.8,
+            key: "place".into(),
+            value: "city".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+        b.finish(&shard_dir.join(format!("{cc}.idx")), "test").unwrap();
+    };
+
+    build_cc("fr", "Paris", 2.3522, 48.8566);
+    build_cc("ch", "Zürich", 8.5389, 47.3697);
+    build_cc("nl", "Amsterdam", 4.8926, 52.3731);
+    build_cc("de", "Berlin", 13.3777, 52.5163);
+    build_cc("us", "Chicago", -87.6281, 41.8885);
+    build_cc("nz", "Wellington", 174.7762, -41.2865);
+    build_cc("ca", "Ottawa", -75.694, 45.444);
+    build_cc("au", "Sydney", 151.2153, -33.8568);
+
+    let w = World::open(&shard_dir).unwrap();
+    let check = |q: &str, want_cc: &str, want_hnr: &str, want_lon: f64, want_lat: f64| {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let json = w.photon_json(&hits, "");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let p = &v["features"][0]["properties"];
+        let c = v["features"][0]["geometry"]["coordinates"].as_array().unwrap();
+        assert_eq!(p["countrycode"].as_str(), Some(want_cc), "query {q:?} -> {json}");
+        assert_eq!(p["housenumber"].as_str(), Some(want_hnr), "query {q:?} -> {json}");
+        assert!((c[0].as_f64().unwrap() - want_lon).abs() < 0.01, "lon mismatch for {q:?}: {c:?}");
+        assert!((c[1].as_f64().unwrap() - want_lat).abs() < 0.01, "lat mismatch for {q:?}: {c:?}");
+    };
+
+    check("10 bis Rue de Rivoli, 75001 Paris", "FR", "10 bis", 2.3522, 48.8566);
+    check("Bahnhofstrasse 10, 8001 Zürich", "CH", "10", 8.5389, 47.3697);
+    check("Damrak 12a, 1012 LG Amsterdam", "NL", "12a", 4.8926, 52.3731);
+    check("Unter den Linden 77, 10117 Berlin", "DE", "77", 13.3777, 52.5163);
+    check("350 N State St, Chicago 60654", "US", "350", -87.6281, 41.8885);
+    check("25 Lambton Quay, Wellington", "NZ", "25", 174.7762, -41.2865);
+    check("24 Sussex Dr, Ottawa K1M 1M4", "CA", "24", -75.694, 45.444);
+    check("2 Bennelong Point, Sydney 2000", "AU", "2", 151.2153, -33.8568);
+
+    // Verify planned swisstopo address 999 was skipped
+    let planned = w.search(&Query { q: "Bahnhofstrasse 999, 8001 Zürich".into(), limit: 1, typos: true, ..Default::default() });
+    let v_pl: serde_json::Value = serde_json::from_str(&w.photon_json(&planned, "")).unwrap();
+    assert_ne!(v_pl["features"][0]["properties"]["housenumber"].as_str(), Some("999"));
+
+    // Verify official source attribution was persisted into shard Meta.sources
+    let ch_shard = w.shards.iter().find(|s| s.meta.cc == "ch").unwrap();
+    assert!(ch_shard.meta.sources.iter().any(|s| s.contains("swisstopo")), "sources={:?}", ch_shard.meta.sources);
+    let ca_shard = w.shards.iter().find(|s| s.meta.cc == "ca").unwrap();
+    assert!(ca_shard.meta.sources.iter().any(|s| s.contains("StatCan NAR")), "sources={:?}", ca_shard.meta.sources);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
