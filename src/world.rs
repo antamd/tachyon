@@ -1174,9 +1174,10 @@ impl World {
             let e = s.ent(h.ent);
             let strs = s.strs();
             let name = match lang {
+                "" => e.name,
                 "en" if e.name_en != NONE => e.name_en,
-                "de" | "fr" | "it" => s.lang_name(h.ent, lang).unwrap_or(e.name),
-                _ => e.name,
+                "en" => e.name,
+                other => s.lang_name(h.ent, other).unwrap_or(e.name),
             };
             let class = s.class(e.class);
             let adm = (e.adm != NONE).then(|| s.adm(e.adm));
@@ -1400,9 +1401,10 @@ impl World {
                 }
             };
             let name = match lang {
+                "" => s.str(e.name),
                 "en" if e.name_en != NONE => s.str(e.name_en),
-                "de" | "fr" | "it" => s.lang_name(h.ent, lang).and_then(|id| s.str(id)).or_else(|| s.str(e.name)),
-                _ => s.str(e.name),
+                "en" => s.str(e.name),
+                other => s.lang_name(h.ent, other).and_then(|id| s.str(id)).or_else(|| s.str(e.name)),
             };
             let class = s.class(e.class);
             if h.is_street_house() {

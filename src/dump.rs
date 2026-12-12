@@ -11,11 +11,58 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-/// Languages whose `name:xx` is indexed besides the local name and the English one.
+/// Overflow/promoted `Sec::LangNames` 4-bit code for `--name-langs` beyond 11 custom languages and
+/// promoted `--extra-names` entries (`field` = `name`, `primary`, or `name:<xx>`).
+pub const PROMOTED_LANG_CODE: u8 = 15;
+
+/// Languages whose `name:xx` is indexed besides the local name and the English one (normalized, excluding built-in en/de/fr/it).
 pub static NAME_LANGS: OnceLock<Vec<String>> = OnceLock::new();
 
+/// Normalizes a `--name-langs` list: lowercases, trims, deduplicates in order, and drops built-in display languages
+/// (`en`, `de`, `fr`, `it`) which already have dedicated storage slots.
+pub fn normalize_name_langs(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in raw {
+        let code = l.trim().to_ascii_lowercase();
+        if code.is_empty() || matches!(code.as_str(), "en" | "de" | "fr" | "it") {
+            continue;
+        }
+        if !out.iter().any(|x| x == &code) {
+            out.push(code);
+        }
+    }
+    out
+}
+
+/// Maps a language tag (e.g. `"de"`, `"ru"`, `"es"`) to its 4-bit `Sec::LangNames` code (`1..=15`) when enabled.
+/// Returns `None` if the language is neither built-in (`de`/`fr`/`it`) nor listed in `langs`.
+pub fn lang_code_in(lang: &str, langs: &[String]) -> Option<u8> {
+    if lang.eq_ignore_ascii_case("de") {
+        return Some(1);
+    }
+    if lang.eq_ignore_ascii_case("fr") {
+        return Some(2);
+    }
+    if lang.eq_ignore_ascii_case("it") {
+        return Some(3);
+    }
+    langs
+        .iter()
+        .position(|x| x.eq_ignore_ascii_case(lang))
+        .map(|i| if i < 11 { (4 + i) as u8 } else { PROMOTED_LANG_CODE })
+}
+
+/// One extra name entry loaded from `--extra-names`.
+/// `promoted`: `Some(code)` when the 4-column `field` is `name`, `primary`, or `name:<xx>`, giving it
+/// first-class translated/primary ranking weight via `Sec::LangNames`; `None` for ordinary `alt` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraName {
+    pub promoted: Option<u8>,
+    pub value: String,
+}
+
 /// Extra names keyed by `(osm_type, osm_id)` loaded from `--extra-names <file>`.
-pub type ExtraNamesMap = HashMap<(u8, u64), Vec<String>>;
+pub type ExtraNamesMap = HashMap<(u8, u64), Vec<ExtraName>>;
 
 /// Extra names keyed by `(osm_type, osm_id)` loaded from `--extra-names <file>`.
 pub static EXTRA_NAMES: OnceLock<ExtraNamesMap> = OnceLock::new();
@@ -26,14 +73,25 @@ pub fn extra_names_applied() -> u64 {
     EXTRA_NAMES_APPLIED.load(Ordering::Relaxed)
 }
 
-/// Appends any configured `--extra-names` entries for `(osm_type, osm_id)` into `names` (deduplicated).
-pub fn apply_extra_names(osm_type: u8, osm_id: u64, names: &mut Vec<String>) {
+/// Appends any configured `--extra-names` entries for `(osm_type, osm_id)` into `names` (and into `lang_names`
+/// when promoted via `name`, `primary`, or `name:<xx>`).
+pub fn apply_extra_names(osm_type: u8, osm_id: u64, names: &mut Vec<String>, lang_names: &mut Vec<(u8, String)>) {
     let Some(extra) = EXTRA_NAMES.get() else { return };
     if let Some(vals) = extra.get(&(osm_type, osm_id)) {
         EXTRA_NAMES_APPLIED.fetch_add(1, Ordering::Relaxed);
-        for v in vals {
-            if !names.iter().any(|n| n == v) && names.len() < 16 {
-                names.push(v.clone());
+        for item in vals {
+            if !names.iter().any(|n| n == &item.value) && names.len() < 16 {
+                names.push(item.value.clone());
+            }
+            if let Some(code) = item.promoted {
+                let dup = if code == PROMOTED_LANG_CODE {
+                    lang_names.iter().any(|(c, v)| *c == code && v == &item.value)
+                } else {
+                    lang_names.iter().any(|(c, _)| *c == code)
+                };
+                if !dup {
+                    lang_names.push((code, item.value.clone()));
+                }
             }
         }
     }
@@ -51,7 +109,8 @@ pub fn load_extra_names(path: &Path) -> std::io::Result<(ExtraNamesMap, usize)> 
 
 pub fn parse_extra_names(raw: &str) -> Result<(ExtraNamesMap, usize), String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut map: HashMap<(u8, u64), Vec<String>> = HashMap::new();
+    let mut map: ExtraNamesMap = HashMap::new();
+    let custom_langs = NAME_LANGS.get().map(Vec::as_slice).unwrap_or(&[]);
     let mut rows = 0usize;
     let mut delim: Option<char> = None;
     let mut saw_data = false;
@@ -95,12 +154,27 @@ pub fn parse_extra_names(raw: &str) -> Result<(ExtraNamesMap, usize), String> {
         if oid == 0 {
             return Err(format!("line {}: osm_id must be positive", idx + 1));
         }
-        let val_raw = if cols.len() == 4 { cols[3].trim() } else { cols[2].trim() };
+        let (field_raw, val_raw) = if cols.len() == 4 { (cols[2].trim(), cols[3].trim()) } else { ("", cols[2].trim()) };
+        let promoted = if field_raw.eq_ignore_ascii_case("name") || field_raw.eq_ignore_ascii_case("primary") {
+            Some(PROMOTED_LANG_CODE)
+        } else {
+            field_raw
+                .strip_prefix("name:")
+                .or_else(|| field_raw.strip_prefix("NAME:"))
+                .map(|lang| lang_code_in(lang.trim(), custom_langs).unwrap_or(PROMOTED_LANG_CODE))
+        };
         let entry = map.entry((ot, oid)).or_default();
         for part in val_raw.split(';') {
             let v = part.trim();
-            if !v.is_empty() && !entry.iter().any(|x| x == v) {
-                entry.push(v.to_string());
+            if v.is_empty() {
+                continue;
+            }
+            if let Some(existing) = entry.iter_mut().find(|x| x.value == v) {
+                if existing.promoted.is_none() && promoted.is_some() {
+                    existing.promoted = promoted;
+                }
+            } else {
+                entry.push(ExtraName { promoted, value: v.to_string() });
                 rows += 1;
             }
         }
@@ -233,7 +307,9 @@ const NAME_EN: u8 = 2;
 const NAME_DE: u8 = 3;
 const NAME_FR: u8 = 4;
 const NAME_IT: u8 = 5;
-const NAME_OTHER: u8 = 6;
+// Slots 6..=17 map directly to `Sec::LangNames` codes 4..=15 (`code = slot - 2`) so `--name-langs`
+// translations sort ahead of generic `alt_name`/`old_name` (`NAME_OTHER`) and never get truncated.
+const NAME_OTHER: u8 = 20;
 fn name_slot(k: &str) -> u8 {
     match k {
         "name" => NAME,
@@ -244,10 +320,12 @@ fn name_slot(k: &str) -> u8 {
         "alt_name" | "old_name" | "loc_name" | "short_name" | "official_name" | "int_name" | "reg_name" => NAME_OTHER,
         _ => {
             if let Some(l) = k.strip_prefix("name:") {
-                if l.ends_with("-Latn")
-                    || l.ends_with("_rm")
-                    || NAME_LANGS.get().is_some_and(|v| v.iter().any(|x| x.eq_ignore_ascii_case(l)))
-                {
+                if let Some(langs) = NAME_LANGS.get() {
+                    if let Some(code) = lang_code_in(l, langs) {
+                        return code + 2;
+                    }
+                }
+                if l.ends_with("-Latn") || l.ends_with("_rm") {
                     return NAME_OTHER;
                 }
             }
@@ -558,15 +636,18 @@ fn place(mut p: RawPlace) -> Option<Place> {
     for (slot, v) in p.name.0 {
         if slot == NAME_EN {
             name_en = v.clone();
-        } else if let Some(code) = match slot {
-            NAME_DE => Some(1u8),
-            NAME_FR => Some(2u8),
-            NAME_IT => Some(3u8),
-            _ => None,
-        } {
+        } else if (NAME_DE..=PROMOTED_LANG_CODE + 2).contains(&slot) {
+            let code = slot - 2;
             let trimmed = v.trim();
-            if !trimmed.is_empty() && !lang_names.iter().any(|x| x.0 == code) {
-                lang_names.push((code, trimmed.to_string()));
+            if !trimmed.is_empty() {
+                let dup = if code == PROMOTED_LANG_CODE {
+                    lang_names.iter().any(|(c, x)| *c == code && x == trimmed)
+                } else {
+                    lang_names.iter().any(|(c, _)| *c == code)
+                };
+                if !dup {
+                    lang_names.push((code, trimmed.to_string()));
+                }
             }
         }
         // keep a semicolon-joined primary name whole as display name (as Photon does), and index its parts too
@@ -585,7 +666,7 @@ fn place(mut p: RawPlace) -> Option<Place> {
     }
     let osm_type = p.object_type.as_deref().and_then(|t| t.bytes().next()).unwrap_or(b'N');
     let osm_id = p.object_id.unwrap_or(0);
-    apply_extra_names(osm_type, osm_id, &mut names);
+    apply_extra_names(osm_type, osm_id, &mut names, &mut lang_names);
     let atype = p.address_type.unwrap_or_default();
     let mut street = p.address.take(STREET);
     let housenumber_set = p.housenumber.as_deref().is_some_and(|h| !h.is_empty());
@@ -1074,14 +1155,29 @@ mod tests {
         let tsv = "\u{feff}# comment line\nosm_type\tosm_id\tfield\tvalue\nrelation\t340850\talt_name\tGerona;Girona Old\nR\t340850\tname\tGerona\nway\t42\told_name\tAlte Gasse\nN\t7\tCustom Node\n";
         let (map, rows) = parse_extra_names(tsv).unwrap();
         assert_eq!(rows, 4);
-        assert_eq!(map.get(&(b'R', 340850)).unwrap(), &vec!["Gerona".to_string(), "Girona Old".to_string()]);
-        assert_eq!(map.get(&(b'W', 42)).unwrap(), &vec!["Alte Gasse".to_string()]);
-        assert_eq!(map.get(&(b'N', 7)).unwrap(), &vec!["Custom Node".to_string()]);
+        assert_eq!(
+            map.get(&(b'R', 340850)).unwrap(),
+            &vec![
+                ExtraName { promoted: Some(PROMOTED_LANG_CODE), value: "Gerona".to_string() },
+                ExtraName { promoted: None, value: "Girona Old".to_string() },
+            ]
+        );
+        assert_eq!(
+            map.get(&(b'W', 42)).unwrap(),
+            &vec![ExtraName { promoted: None, value: "Alte Gasse".to_string() }]
+        );
+        assert_eq!(
+            map.get(&(b'N', 7)).unwrap(),
+            &vec![ExtraName { promoted: None, value: "Custom Node".to_string() }]
+        );
 
         let csv = "osm_type,osm_id,value\nrelation,99,\"Name, With Comma\"\n";
         let (map2, rows2) = parse_extra_names(csv).unwrap();
         assert_eq!(rows2, 1);
-        assert_eq!(map2.get(&(b'R', 99)).unwrap(), &vec!["Name, With Comma".to_string()]);
+        assert_eq!(
+            map2.get(&(b'R', 99)).unwrap(),
+            &vec![ExtraName { promoted: None, value: "Name, With Comma".to_string() }]
+        );
 
         assert!(parse_extra_names("bogus\t1\tName\n").is_err());
         assert!(parse_extra_names("relation\t0\tName\n").is_err());

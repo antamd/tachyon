@@ -5020,3 +5020,87 @@ fn global_official_address_registers_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn name_langs_and_promoted_extra_names_get_primary_ranking_weight() {
+    // Regression test for #46:
+    // A major city whose `--name-langs ru` translation matches the query ("Варшава" -> Warszawa) must receive
+    // primary-class ranking weight so importance decides over a tiny rural hamlet whose primary local `name`
+    // equals "Варшава", and `&lang=ru` / `&debug=1` must resolve localized display name + `name:ru` field.
+    // Likewise, 4-column `--extra-names` with `name:<xx>` or `primary` promotes injected translations,
+    // while `alt_name` stays second-class.
+    let dir = std::env::temp_dir().join(format!("tachyon-issue46-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dump_path = dir.join("dump.jsonl");
+    let extra_path = dir.join("extra.tsv");
+    let shard_dir = dir.join("shards");
+
+    let dump_lines = concat!(
+        r#"{"type":"CountryInfo","content":{"pl":{"name":"Polska","name:ru":"Польша"},"ru":{"name":"Россия","name:ru":"Россия"},"es":{"name":"España"}}}"#, "\n",
+        // Major Polish capital: local name Warszawa, name:ru = Варшава, high importance
+        r#"{"type":"Place","content":{"object_type":"R","object_id":336074,"osm_key":"place","osm_value":"city","country_code":"pl","importance":0.78,"centroid":[21.0122,52.2297],"name":{"name":"Warszawa","name:en":"Warsaw","name:ru":"Варшава"}}}"#, "\n",
+        // Small rural Russian hamlet whose primary `name` is literally "Варшава", low importance
+        r#"{"type":"Place","content":{"object_type":"N","object_id":999001,"osm_key":"place","osm_value":"hamlet","country_code":"ru","importance":0.22,"centroid":[60.5000,53.1000],"name":{"name":"Варшава"}}}"#, "\n",
+        // Spanish city Girona without name:es in dump (promoted via --extra-names `name:es`) vs tiny namesake hamlet "Gerona"
+        r#"{"type":"Place","content":{"object_type":"R","object_id":340850,"osm_key":"place","osm_value":"city","country_code":"es","importance":0.68,"centroid":[2.8214,41.9794],"name":{"name":"Girona"}}}"#, "\n",
+        r#"{"type":"Place","content":{"object_type":"N","object_id":999002,"osm_key":"place","osm_value":"hamlet","country_code":"es","importance":0.20,"centroid":[-4.5000,40.1000],"name":{"name":"Gerona"}}}"#, "\n"
+    );
+    std::fs::write(&dump_path, dump_lines).unwrap();
+    std::fs::write(
+        &extra_path,
+        "osm_type\tosm_id\tfield\tvalue\nrelation\t340850\tname:es\tGerona\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tachyon");
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--dump",
+            dump_path.to_str().unwrap(),
+            "--out",
+            shard_dir.to_str().unwrap(),
+            "--world",
+            "--name-langs",
+            "ru,es",
+            "--extra-names",
+            extra_path.to_str().unwrap(),
+            "--threads",
+            "2",
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "tachyon build failed");
+
+    let w = World::open(&shard_dir).unwrap();
+
+    // 1. "Варшава": Warsaw (PL, imp 0.78 via name:ru) must beat rural hamlet Варшава (RU, imp 0.22)
+    let q_ru = Query { q: "Варшава".into(), limit: 5, typos: true, ..Default::default() };
+    let hits_ru = w.search(&q_ru);
+    assert!(hits_ru.len() >= 2, "expected both Warsaw and hamlet, got {}", hits_ru.len());
+    let json_ru = w.photon_json_debug(&hits_ru, "ru", &q_ru);
+    let v_ru: serde_json::Value = serde_json::from_str(&json_ru).unwrap();
+    assert_eq!(v_ru["features"][0]["properties"]["countrycode"].as_str(), Some("PL"), "Warsaw must rank #1: {json_ru}");
+    assert_eq!(v_ru["features"][0]["properties"]["name"].as_str(), Some("Варшава"), "lang=ru must return localized name: {json_ru}");
+    let mf = v_ru["features"][0]["properties"]["debug"]["matched_fields"].as_array().unwrap();
+    assert!(mf.iter().any(|x| x.as_str() == Some("name:ru")), "debug must report name:ru: {json_ru}");
+    assert_eq!(v_ru["features"][1]["properties"]["countrycode"].as_str(), Some("RU"));
+
+    // 2. "Gerona": Girona (ES, imp 0.68 promoted via --extra-names `name:es`) must beat hamlet Gerona (imp 0.20)
+    let q_es = Query { q: "Gerona".into(), limit: 5, typos: true, ..Default::default() };
+    let hits_es = w.search(&q_es);
+    assert!(hits_es.len() >= 2, "expected both Girona and hamlet, got {}", hits_es.len());
+    let json_es = w.photon_json_debug(&hits_es, "es", &q_es);
+    let v_es: serde_json::Value = serde_json::from_str(&json_es).unwrap();
+    assert_eq!(v_es["features"][0]["properties"]["osm_id"].as_u64(), Some(340850), "Girona must rank #1: {json_es}");
+    assert_eq!(v_es["features"][0]["properties"]["name"].as_str(), Some("Gerona"), "lang=es must return promoted name: {json_es}");
+    let mf_es = v_es["features"][0]["properties"]["debug"]["matched_fields"].as_array().unwrap();
+    assert!(mf_es.iter().any(|x| x.as_str() == Some("name:es")), "debug must report name:es: {json_es}");
+
+    // 3. Verify photon_json and photon_json_tree stay byte-identical with custom lang=ru
+    assert_eq!(w.photon_json(&hits_ru, "ru"), w.photon_json_tree(&hits_ru, "ru"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

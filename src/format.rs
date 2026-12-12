@@ -136,6 +136,9 @@ pub struct Meta {
     /// optional custom `(abbr, canonical)` street-type synonyms loaded via `--street-synonyms` at build time
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub synonyms: Vec<(String, String)>,
+    /// optional extra `--name-langs` language codes stored in `Sec::LangNames` at codes `4..=14` (beyond built-in de=1, fr=2, it=3)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_langs: Vec<String>,
 }
 
 /* ------------------------------------------------------------------------------------------------ varints */
@@ -1863,13 +1866,23 @@ impl Shard {
     pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, each: impl FnMut(&[(i32, i32)])) -> bool {
         self.geom_view().geom(id, ex, ey, pts, each)
     }
-    /// Translated display name string id for `lang` (`de`, `fr`, `it`), if stored.
+    /// Translated display name string id for `lang` (`de`, `fr`, `it`, or any code in `Meta.name_langs`), if stored.
     pub fn lang_name(&self, id: u32, lang: &str) -> Option<u32> {
         let code: u64 = match lang {
             "de" => 1,
             "fr" => 2,
             "it" => 3,
-            _ => return None,
+            other => {
+                if other.is_empty() {
+                    return None;
+                }
+                self.meta
+                    .name_langs
+                    .iter()
+                    .take(11)
+                    .position(|l| l.eq_ignore_ascii_case(other))
+                    .map(|i| 4 + i as u64)?
+            }
         };
         let v: &[u64] = cast(self.s(Sec::LangNames));
         let key = (id as u64) << 32 | (code << 28);
@@ -1879,6 +1892,39 @@ impl Shard {
             Some((entry & 0x0FFF_FFFF) as u32)
         } else {
             None
+        }
+    }
+    /// Visits every translated/promoted name `(code, str_id)` stored in `Sec::LangNames` for entry `id` with a single
+    /// binary search. Return `false` from `f` to stop early.
+    #[inline]
+    pub fn for_each_lang_name(&self, id: u32, mut f: impl FnMut(u8, u32) -> bool) {
+        let v: &[u64] = cast(self.s(Sec::LangNames));
+        if v.is_empty() {
+            return;
+        }
+        let start = (id as u64) << 32;
+        let mut pos = v.partition_point(|&x| x < start);
+        while let Some(&entry) = v.get(pos) {
+            if (entry >> 32) != id as u64 {
+                break;
+            }
+            let code = ((entry >> 28) & 0xF) as u8;
+            let sid = (entry & 0x0FFF_FFFF) as u32;
+            if !f(code, sid) {
+                break;
+            }
+            pos += 1;
+        }
+    }
+    /// Language label for a `Sec::LangNames` 4-bit code (`1..=15`), used by `&debug=1`.
+    pub fn lang_label(&self, code: u8) -> Option<&str> {
+        match code {
+            1 => Some("de"),
+            2 => Some("fr"),
+            3 => Some("it"),
+            4..=14 => self.meta.name_langs.get((code - 4) as usize).map(String::as_str),
+            15 => Some("extra"),
+            _ => None,
         }
     }
     /// Translated administrative field string id for `adm` tuple, `field` (`0=city, 1=district, 2=county,
