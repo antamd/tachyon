@@ -348,6 +348,16 @@ impl std::ops::Deref for Ex {
     }
 }
 
+/// Score of a prefix of `typed` characters on a word of `len`: by coverage up to 5 characters, close to exact
+/// (below 0.999) from 10, blended between.
+fn prefix_score(typed: f32, len: f32) -> f32 {
+    let r = typed / len;
+    let short = 0.55 + 0.4 * r;
+    let long = 0.85 + 0.12 * r;
+    let t = ((typed - 5.0) / 5.0).clamp(0.0, 1.0);
+    short + t * (long - short)
+}
+
 /// `strict`: in a query of several words, a word that is in use as typed is left as typed.
 fn expand(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> Expansion {
     let t_all = std::time::Instant::now();
@@ -1304,7 +1314,7 @@ fn run(
     let pchars = exp[nt - 1].chars;
     let begins = |t: u32| -> f32 {
         if t >= plo && t < phi && lens[t as usize] as f32 > pchars {
-            0.55 + 0.4 * pchars / lens[t as usize] as f32
+            prefix_score(pchars, lens[t as usize] as f32)
         } else {
             0.0
         }
