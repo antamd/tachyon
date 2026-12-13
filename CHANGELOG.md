@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (format-v4)
+
+### Changed
+- **Bit-packed `EntHot` rows and word numbers, format `v4` rev-2 (`src/format.rs`, `src/build.rs`, `docs/format.md`):** Every hot-row field (the four word counts, class, place tuple, x, y and the two in-block offsets) and every word number now takes as many bits as the shard's largest value needs instead of whole bytes. Each field is still one load, a shift and a mask, found by position. `EntHot` on Austria: `32.70` -> `25.90` bytes per entry (`-20.8 %`), whole shard `110.4` -> `104.3 MB` (`-5.5 %`); every other section byte-identical. Planet from one dump (220 shards and `world.idx`, with the folded word masks below): `10.97` -> `10.20 GB` (`-7.0 %`), `de.idx` `662.7` -> `620.6 MB`. Rev-1 shards (`v0.2.0-rc.1`) are still read by the same code path (a rev-1 row is the whole-byte case of a rev-2 row), and `tachyon build --format 4.1` still writes them. A v4 shard now writes `Meta` last (the offsets' bit widths are known only once the rows are built). Against the `v0.2.0-rc.1` binary on its rev-1 shard (Austria, one worker, 43,020 forward keystrokes and 1,736 reverse points, 5 alternating rounds, `0` answers differ): forward score `91.2` -> `81.0` µs per request (`-11.2 %`), forward shard search `-8.2 %`, reverse unchanged (`82.2` -> `82.4` µs).
+- **Word masks folded onto 32 bits, format `v4` rev-2 (`src/text.rs`, `src/scan.rs`, `src/search.rs`):** `DictMask` stores `m | m >> 32` (4 bytes a word instead of 8); the query's mask is folded the same way. A folded bit stands for one or two letters, so the typo prefilter can only let more words through, never fewer, and the edit distance after it decides as before. Austria: `104.3` -> `102.2 MB` (`-2.0 %`), `0` of `44,756` answers differ, typo expansion not slower. Rev-1 shards keep 64-bit masks.
+
 ## 0.2.0-rc.2 (2026-12-12) - Format v4 Pre-release
 
 Adds first-class ranking weight for `--name-langs` and promoted `--extra-names` (`#46`) plus universal open official address register ingestion (`--register` / `--register-dir`, 7 pure-Rust CRS projections, Overture Maps & OpenAddresses).

@@ -185,6 +185,8 @@ pub struct Stats {
 
 /// The shard format a new `Builder` writes: 4, or 3 for the one before (`tachyon build --format 3`).
 pub static FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
+/// The layout revision of format 4 a new `Builder` writes (`tachyon build --format 4.1` for revision 1).
+pub static REV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(format::V4_REV);
 
 /// Which named POIs (`Kind::Poi`) a build profile keeps (places, streets, and house numbers are controlled separately).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -495,6 +497,8 @@ pub struct Builder {
     pub langs: u64,
     /// 4: hot rows and cold records; 3: one varint record an entry
     pub format: u8,
+    /// the layout revision of format 4 (`format::V4_REV_MIN..=format::V4_REV`)
+    pub rev: u8,
     /// Optional section/content knobs (default: `BuildOptions::full()`).
     pub options: BuildOptions,
     pub sources: Vec<String>,
@@ -1039,6 +1043,7 @@ impl Builder {
             cc: cc.to_string(),
             langs,
             format: FORMAT.load(std::sync::atomic::Ordering::Relaxed),
+            rev: REV.load(std::sync::atomic::Ordering::Relaxed),
             options: default_options(),
             sources: Vec::new(),
             data_date: String::new(),
@@ -1652,18 +1657,27 @@ impl Builder {
             (x0, y0, x1, y1) = (0, 0, 0, 0);
         }
         let house_numbers: u64 = drafts.iter().map(|d| d.nums.len() as u64).sum();
-        // (v4: a hot row gives each field as many bytes as this shard's largest value needs)
+        // (v4: a hot row gives each field as many bits (revision 1: bytes) as this shard's largest value needs;
+        // where words and cold records begin in their block is known once the blocks are written)
         let v4 = self.format != 3;
-        let hot = if v4 {
-            Hot {
-                class: Hot::width(drafts.iter().map(|d| d.class as u64).max().unwrap_or(0)),
-                adm: Hot::width(drafts.iter().map(|d| d.adm.wrapping_add(1) as u64).max().unwrap_or(0)),
-                x: Hot::width((x1 - x0) as u64),
-                y: Hot::width((y1 - y0) as u64),
-                word: Hot::width(tok.iter().map(|&t| t as u64).max().unwrap_or(0)),
-            }
-        } else {
+        let rev = self.rev;
+        assert!(!v4 || (format::V4_REV_MIN..=format::V4_REV).contains(&rev), "format 4 layout revision {rev}");
+        let maxima = [
+            drafts.iter().map(|d| d.class as u64).max().unwrap_or(0),
+            drafts.iter().map(|d| d.adm.wrapping_add(1) as u64).max().unwrap_or(0),
+            (x1 - x0) as u64,
+            (y1 - y0) as u64,
+            tok.iter().map(|&t| t as u64).max().unwrap_or(0),
+        ];
+        let hot = if !v4 {
             Hot::default()
+        } else if rev == 1 {
+            let [class, adm, x, y, word] = maxima.map(Hot::width);
+            Hot { class, adm, x, y, word, ..Default::default() }
+        } else {
+            let [class, adm, x, y, word] = maxima.map(Hot::bits);
+            let count = |k: usize| Hot::bits(counts.iter().map(|c| c[k] as u64).max().unwrap_or(0));
+            Hot { class, adm, x, y, word: word.max(1), counts: [count(0), count(1), count(2), count(3)], ..Default::default() }
         };
         let meta = Meta {
             cc: self.cc.clone(),
@@ -1679,7 +1693,7 @@ impl Builder {
             origin: [x0, y0],
             countries: self.countries.clone(),
             hot,
-            rev: if v4 { format::V4_REV } else { 0 },
+            rev: if v4 { rev } else { 0 },
             synonyms,
             name_langs: self.name_langs.clone(),
         };
@@ -1688,7 +1702,13 @@ impl Builder {
         if !v4 {
             w = w.v3();
         }
-        w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
+        // (a v4 shard's meta is written last: it holds widths found while writing the hot rows)
+        let mut meta = meta;
+        if !v4 {
+            w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
+        }
+        let hot_tails = std::sync::Mutex::new((0u8, 0u8));
+        let hot_tails = &hot_tails;
 
         let opts = self.options;
         // per-house-number OpenStreetMap (osm_type, osm_id), per-type zigzag delta-coded, only for streets that
@@ -1752,9 +1772,17 @@ impl Builder {
                 let blocks = format::write_front_coded(&mut w, &dict)?;
                 w.end();
                 w.section_u32(Sec::DictBlocks, &blocks)?;
-                let masks: Vec<u64> = dict.iter().map(|d| text::mask(d)).collect();
-                w.section_u64(Sec::DictMask, &masks)?;
-                drop(masks);
+                // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes)
+                if v4 && rev >= 2 {
+                    let mut masks: Vec<u32> = dict.iter().map(|d| text::fold_mask(text::mask(d))).collect();
+                    if masks.len() % 2 == 1 {
+                        masks.push(0);
+                    }
+                    w.section_u32(Sec::DictMask, &masks)?;
+                } else {
+                    let masks: Vec<u64> = dict.iter().map(|d| text::mask(d)).collect();
+                    w.section_u64(Sec::DictMask, &masks)?;
+                }
                 if opts.word_pairs {
                     let pairs: Vec<u64> = dict.iter().map(|d| text::pairs(d)).collect();
                     w.section_u64(Sec::DictPairs, &pairs)?;
@@ -1837,11 +1865,10 @@ impl Builder {
                 // the entries, v4: a fixed-width row each (what scoring, reverse and routing read), in blocks of
                 // `HOT_BLOCK` with those entries' word numbers behind; what only an answer shows in a cold record
                 if v4 {
-                    let le = |v: u32, width: u8, out: &mut Vec<u8>| out.extend_from_slice(&v.to_le_bytes()[..width as usize]);
                     let mut hot_off: Vec<u64> = Vec::with_capacity(n / HOT_BLOCK + 1);
                     let mut cold_off: Vec<u64> = Vec::with_capacity(n / HOT_BLOCK + 1);
                     let mut cold: Vec<u8> = Vec::new();
-                    let (mut rows, mut area): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+                    let mut cold_at: Vec<u32> = Vec::with_capacity(n);
                     let put_ext = |e: [i32; 4], x: i32, y: i32, out: &mut Vec<u8>| {
                         let rest = [(e[1] - y).max(0) as u64, (e[2] - x).max(0) as u64, (y - e[3]).max(0) as u64];
                         let any = rest.iter().any(|&v| v != 0);
@@ -1850,14 +1877,56 @@ impl Builder {
                             rest.iter().for_each(|&v| put(v, out));
                         }
                     };
-                    w.begin(Sec::EntHot)?;
+                    let flags_of = |i: usize| {
+                        let d = &drafts[i];
+                        let mut flags = d.kind;
+                        if d.ext != [0; 4] {
+                            flags |= format::F_EXT;
+                        }
+                        if !d.nums.is_empty() {
+                            flags |= format::F_NUM;
+                        }
+                        if d.osm_id != 0 {
+                            flags |= format::F_OSM;
+                        }
+                        if d.name_en != 0 && d.name_en != d.names[0] {
+                            flags |= format::F_EN;
+                        }
+                        if d.street != 0 || d.hnr != 0 {
+                            flags |= format::F_ADDR;
+                        }
+                        if joined[i] {
+                            flags |= format::F_JOINED;
+                        }
+                        flags
+                    };
+                    // the words of a block's entries, each from a whole byte on, a street's extent behind its
+                    // words; `at`: where each entry's begin
+                    let word_bits = if rev == 1 { 8 * hot.word } else { hot.word };
+                    let area_of = |first: usize, last: usize, area: &mut format::BitWriter, at: &mut Vec<u32>| {
+                        area.out.clear();
+                        at.clear();
+                        for i in first..last {
+                            at.push(area.out.len() as u32);
+                            for &t in &tok[tok_at[i] as usize..tok_at[i + 1] as usize] {
+                                area.push(t, word_bits);
+                            }
+                            area.align();
+                            let d = &drafts[i];
+                            if flags_of(i) & format::F_EXT != 0 && d.kind == 1 {
+                                put_ext(d.ext.map(unit), unit(d.x), unit(d.y), &mut area.out);
+                            }
+                        }
+                    };
+                    let (mut area, mut word_at) = (format::BitWriter::default(), Vec::new());
+                    let (mut max_word_at, mut max_cold_at) = (0u32, 0u32);
+                    // the cold records, and how far into their blocks words and cold records reach
                     for first in (0..n).step_by(HOT_BLOCK) {
-                        hot_off.push(w.len());
                         cold_off.push(cold.len() as u64);
                         let cold_base = cold.len();
-                        rows.clear();
-                        area.clear();
                         let last = (first + HOT_BLOCK).min(n);
+                        area_of(first, last, &mut area, &mut word_at);
+                        max_word_at = max_word_at.max(word_at.iter().copied().max().unwrap_or(0));
                         // (a block with house numbers begins with where its first street's numbers and its first
                         // OSM ids are: its streets count from there, in one or two bytes instead of four)
                         let (mut num_base, mut osm_base) = (0, 0);
@@ -1870,46 +1939,14 @@ impl Builder {
                         for i in first..last {
                             let d = &drafts[i];
                             let has_addr = d.street != 0 || d.hnr != 0;
-                            let mut flags = d.kind;
-                            if d.ext != [0; 4] {
-                                flags |= format::F_EXT;
-                            }
-                            if !d.nums.is_empty() {
-                                flags |= format::F_NUM;
-                            }
-                            if d.osm_id != 0 {
-                                flags |= format::F_OSM;
-                            }
-                            if d.name_en != 0 && d.name_en != d.names[0] {
-                                flags |= format::F_EN;
-                            }
-                            if has_addr {
-                                flags |= format::F_ADDR;
-                            }
-                            if joined[i] {
-                                flags |= format::F_JOINED;
-                            }
+                            let flags = flags_of(i);
                             let (x, y) = (unit(d.x), unit(d.y));
-                            rows.push(flags);
-                            rows.push((d.imp.clamp(0.0, 1.0) * 255.0).round() as u8);
-                            rows.push(d.rank | if d.postcode != 0 { format::R_POSTCODE } else { 0 });
-                            rows.extend_from_slice(&counts[i]);
-                            le(d.class, hot.class, &mut rows);
-                            le(d.adm.wrapping_add(1), hot.adm, &mut rows);
-                            le((x - x0) as u32, hot.x, &mut rows);
-                            le((y - y0) as u32, hot.y, &mut rows);
-                            let at_cold = cold.len() - cold_base;
-                            assert!(area.len() <= u16::MAX as usize && at_cold <= u16::MAX as usize, "a block of entries too large");
-                            rows.extend_from_slice(&(area.len() as u16).to_le_bytes());
-                            rows.extend_from_slice(&(at_cold as u16).to_le_bytes());
-                            for &t in &tok[tok_at[i] as usize..tok_at[i + 1] as usize] {
-                                le(t, hot.word, &mut area);
-                            }
-                            // (a street's extent with its words: scoring reads it; any other's in the cold record)
+                            let at = cold.len() - cold_base;
+                            assert!(at <= u32::MAX as usize, "a block of entries too large");
+                            cold_at.push(at as u32);
+                            max_cold_at = max_cold_at.max(at as u32);
+                            // (a street's extent is with its words: scoring reads it; any other's in the cold record)
                             let ext_hot = flags & format::F_EXT != 0 && d.kind == 1;
-                            if ext_hot {
-                                put_ext(d.ext.map(unit), x, y, &mut area);
-                            }
                             put(sid[d.names[0] as usize] as u64, &mut cold);
                             if d.postcode != 0 {
                                 put(sid[d.postcode as usize] as u64, &mut cold);
@@ -1944,10 +1981,51 @@ impl Builder {
                                 put(if num_osm_at[i] == format::NONE_OFF { 0 } else { num_osm_at[i] - osm_base + 1 }, &mut cold);
                             }
                         }
-                        w.write(&rows)?;
-                        w.write(&area)?;
                     }
-                    // (the last field is loaded as four bytes)
+                    // the rows: where words and cold records begin get the bits (revision 1: a u16 each) the
+                    // farthest needs
+                    let mut h = hot;
+                    if rev == 1 {
+                        assert!(max_word_at <= u16::MAX as u32 && max_cold_at <= u16::MAX as u32, "a block of entries too large");
+                    } else {
+                        (h.word_at, h.cold_at) = (Hot::bits(max_word_at as u64), Hot::bits(max_cold_at as u64));
+                        *hot_tails.lock().unwrap() = (h.word_at, h.cold_at);
+                    }
+                    let l = format::Layout::of(&h, rev).expect("hot row widths");
+                    let mut rows = format::BitWriter::default();
+                    w.begin(Sec::EntHot)?;
+                    for first in (0..n).step_by(HOT_BLOCK) {
+                        hot_off.push(w.len());
+                        let last = (first + HOT_BLOCK).min(n);
+                        area_of(first, last, &mut area, &mut word_at);
+                        rows.out.clear();
+                        for i in first..last {
+                            let d = &drafts[i];
+                            let c = counts[i];
+                            let fields = [
+                                flags_of(i) as u32,
+                                (d.imp.clamp(0.0, 1.0) * 255.0).round() as u32,
+                                (d.rank | if d.postcode != 0 { format::R_POSTCODE } else { 0 }) as u32,
+                                c[0] as u32,
+                                c[1] as u32,
+                                c[2] as u32,
+                                c[3] as u32,
+                                d.class,
+                                d.adm.wrapping_add(1),
+                                (unit(d.x) - x0) as u32,
+                                (unit(d.y) - y0) as u32,
+                                word_at[i - first],
+                                cold_at[i],
+                            ];
+                            for (v, &bits) in fields.into_iter().zip(&l.width) {
+                                rows.push(v, bits);
+                            }
+                        }
+                        rows.align();
+                        w.write(&rows.out)?;
+                        w.write(&area.out)?;
+                    }
+                    // (the last field and word are loaded as eight bytes)
                     w.write(&[0u8; 8])?;
                     w.end();
                     w.section_u64(Sec::EntHotOff, &hot_off)?;
@@ -2456,6 +2534,12 @@ impl Builder {
         });
         for s in made {
             w.append(s?)?;
+        }
+        if v4 {
+            if rev >= 2 {
+                (meta.hot.word_at, meta.hot.cold_at) = *hot_tails.lock().unwrap();
+            }
+            w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
         }
 
         let bytes = w.finish()?;

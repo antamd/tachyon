@@ -1016,7 +1016,7 @@ impl World {
                                 if !seen_ent.insert((i as u16, id)) {
                                     return;
                                 }
-                                let e = match hot {
+                                let e = match &hot {
                                     Some(h) => h.ent_hot(id, None).0,
                                     None => s.ent_cursor(id, &mut ent_cur),
                                 };

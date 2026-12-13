@@ -328,6 +328,8 @@ fn build(args: &[String]) {
         }
         None | Some("4") => {}
         Some("3") => tachyon::build::FORMAT.store(3, std::sync::atomic::Ordering::Relaxed),
+        // (format 4 in its first layout, before its hot rows were bit-packed: what v0.2.0-rc.1 writes)
+        Some("4.1") => tachyon::build::REV.store(1, std::sync::atomic::Ordering::Relaxed),
         Some(v) => {
             eprintln!("--format {v}: expected 3 or 4");
             std::process::exit(2)

@@ -26,8 +26,12 @@ pub const HOT_BLOCK: usize = 16;
 pub const GEOM_BLOCK: usize = 16;
 /// The layout of a v4 shard this build writes and reads (`Meta::rev`). 1: house OSM ids are found through the
 /// cold record (no `NumOsmOff`), house number offsets count from a base at the head of the cold block, and
-/// `GeomOff` has one entry a block of `GEOM_BLOCK` streets.
-pub const V4_REV: u8 = 1;
+/// `GeomOff` has one entry a block of `GEOM_BLOCK` streets. 2: as 1, with every field of a hot row and every
+/// word number bit-packed at the bits this shard's largest value needs (`Hot` holds bits, not bytes), and the
+/// word masks folded onto 32 bits (`Masks::Folded`).
+pub const V4_REV: u8 = 2;
+/// The oldest layout of a v4 shard still read.
+pub const V4_REV_MIN: u8 = 1;
 /// No offset: an entry without house OSM ids (`Ent::num_osm_off`).
 pub const NONE_OFF: u64 = u64::MAX;
 /// Coordinates are kept in units of 1e-5 degrees (about a metre).
@@ -84,7 +88,8 @@ pub enum Sec {
 }
 const N_SEC: usize = 39;
 
-/// How many bytes a hot row (v4) gives each field whose width depends on the shard; 0 in a v3 shard.
+/// How wide a hot row's (v4) fields are where that depends on the shard; all 0 in a v3 shard. Layout revision 1:
+/// `class`, `adm`, `x`, `y` and `word` in bytes, the rest unused. Revision 2: every field in bits.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hot {
     pub class: u8,
@@ -92,13 +97,29 @@ pub struct Hot {
     pub x: u8,
     pub y: u8,
     pub word: u8,
+    /// the word counts `nw`, `nn`, `nx`, `nc` (revision 2)
+    #[serde(default, skip_serializing_if = "is_zero4")]
+    pub counts: [u8; 4],
+    /// where the entry's words begin behind its block's rows, and its cold record in the block's, in bytes
+    /// (revision 2; a `u16` each in revision 1)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub word_at: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cold_at: u8,
+}
+fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero4(v: &[u8; 4]) -> bool {
+    *v == [0; 4]
 }
 impl Hot {
-    /// The fixed part of a row: flags, importance, rank, the four word counts.
+    /// The fixed part of a row: flags, importance, rank, the four word counts (revision 1).
     pub const FIXED: usize = 7;
     /// After the fields: where the entry's words begin behind its block's rows, and its cold record in the
-    /// block's (a `u16` each, in bytes).
+    /// block's (a `u16` each, in bytes; revision 1).
     pub const TAIL: usize = 4;
+    /// A row's length in bytes (revision 1).
     pub fn row(&self) -> usize {
         Hot::FIXED + self.class as usize + self.adm as usize + self.x as usize + self.y as usize + Hot::TAIL
     }
@@ -106,6 +127,138 @@ impl Hot {
     pub fn width(max: u64) -> u8 {
         assert!(max <= u32::MAX as u64, "a hot field over 32 bits");
         (1 + (max >= 1 << 8) as u8) + (max >= 1 << 16) as u8 + (max >= 1 << 24) as u8
+    }
+    /// The fewest bits that hold `max` (0 for 0).
+    pub fn bits(max: u64) -> u8 {
+        assert!(max <= u32::MAX as u64, "a hot field over 32 bits");
+        (64 - max.leading_zeros()) as u8
+    }
+}
+
+/// The fields of a hot row, in the order they are stored.
+pub mod hf {
+    pub const FLAGS: usize = 0;
+    pub const IMP: usize = 1;
+    pub const RANK: usize = 2;
+    pub const NW: usize = 3;
+    pub const NN: usize = 4;
+    pub const NX: usize = 5;
+    pub const NC: usize = 6;
+    pub const CLASS: usize = 7;
+    pub const ADM: usize = 8;
+    pub const X: usize = 9;
+    pub const Y: usize = 10;
+    pub const WORD_AT: usize = 11;
+    pub const COLD_AT: usize = 12;
+    pub const N: usize = 13;
+}
+
+/// A v4 shard's hot rows as bit positions, for either layout revision: a revision-1 row is the case of every
+/// field a whole number of bytes. Little-endian bit order: field `k` of row `i` of a block starting at byte `b`
+/// is the `width[k]` bits from bit `8 * b + i * row + at[k]`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub width: [u8; hf::N],
+    pub at: [u16; hf::N],
+    mask: [u32; hf::N],
+    /// a row's length in bits
+    pub row: usize,
+    /// the bits of a word number
+    pub word: u32,
+    word_mask: u32,
+}
+impl Layout {
+    pub fn new(width: [u8; hf::N], word: u8) -> Layout {
+        let mut l = Layout { width, word: word as u32, word_mask: mask(word), ..Default::default() };
+        // (a row is at most 3 * 8 + 4 * 8 + 6 * 32 bits)
+        let mut at = 0;
+        for (k, &w) in width.iter().enumerate() {
+            l.at[k] = at;
+            l.mask[k] = mask(w);
+            at += w as u16;
+        }
+        l.row = at as usize;
+        l
+    }
+    /// The layout `meta.hot` describes in layout revision `rev`.
+    pub fn of(h: &Hot, rev: u8) -> Result<Layout, String> {
+        match rev {
+            1 => {
+                if [h.class, h.adm, h.x, h.y, h.word].iter().any(|w| !(1..=4).contains(w)) {
+                    return Err(format!("hot row field widths out of range ({h:?})"));
+                }
+                let b = |w: u8| 8 * w;
+                Ok(Layout::new([8, 8, 8, 8, 8, 8, 8, b(h.class), b(h.adm), b(h.x), b(h.y), 16, 16], b(h.word)))
+            }
+            2 => {
+                let w = [8, 8, 8, h.counts[0], h.counts[1], h.counts[2], h.counts[3], h.class, h.adm, h.x, h.y, h.word_at, h.cold_at];
+                if h.counts.iter().any(|&c| c > 8) || w.iter().any(|&b| b > 32) || !(1..=32).contains(&h.word) {
+                    return Err(format!("hot row field widths out of range ({h:?})"));
+                }
+                Ok(Layout::new(w, h.word))
+            }
+            _ => Err(format!("layout revision {rev}")),
+        }
+    }
+    /// Bytes the rows of a block of `rows` entries take (its words begin behind them).
+    #[inline(always)]
+    pub fn rows_len(&self, rows: usize) -> usize {
+        (rows * self.row).div_ceil(8)
+    }
+    /// Bytes `n` word numbers take.
+    #[inline(always)]
+    pub fn words_len(&self, n: usize) -> usize {
+        (n * self.word as usize).div_ceil(8)
+    }
+}
+#[inline(always)]
+fn mask(bits: u8) -> u32 {
+    if bits == 0 {
+        0
+    } else {
+        u32::MAX >> (32 - bits as u32)
+    }
+}
+/// The 64 bits from bit `bit` of `b` on, of which the low 57 are whole (eight bytes must be readable).
+#[inline(always)]
+fn load(b: &[u8], bit: usize) -> u64 {
+    let at = bit >> 3;
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) >> (bit & 7)
+}
+
+/// The words' letter masks (`Shard::masks`).
+#[derive(Clone, Copy)]
+pub enum Masks<'a> {
+    Wide(&'a [u64]),
+    Folded(&'a [u32]),
+}
+
+/// Writes numbers at a given number of bits each, little-endian bit order (the hot rows and word numbers of a
+/// v4 shard).
+#[derive(Default)]
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+impl BitWriter {
+    #[inline]
+    pub fn push(&mut self, v: u32, bits: u8) {
+        assert!(v as u64 <= mask(bits) as u64, "{v} does not fit in {bits} bits");
+        self.acc |= (v as u64) << self.n;
+        self.n += bits as u32;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+    /// Fills the last byte with zeros.
+    pub fn align(&mut self) {
+        if self.n > 0 {
+            self.out.push(self.acc as u8);
+            (self.acc, self.n) = (0, 0);
+        }
     }
 }
 
@@ -759,13 +912,13 @@ pub struct Ent<'a> {
     /// words of the street a named object stands on
     pub nc: u8,
     toks: &'a [u8],
-    /// bytes a word number takes in `toks` (v4), 0 for varints (v3)
+    /// bits a word number takes in `toks` (v4), 0 for varints (v3)
     tw: u8,
     flags: u8,
     /// whether the fields of the cold record are filled (always in v3)
     cold: bool,
     /// where its cold record begins in its block (v4)
-    cold_rel: u16,
+    cold_rel: u32,
     /// byte offset of a street's extent inside `EntHot` (v4, 0 if none)
     ext_off: usize,
     id: u32,
@@ -822,36 +975,18 @@ pub const F_JOINED: u8 = 128;
 /// High bit of the stored `rank` byte in v4: whether the cold record carries a postcode.
 pub const R_POSTCODE: u8 = 0x80;
 
+/// Word numbers of `bits` bits each (v4; `toks` holds eight readable bytes past the last one's first).
 #[inline(always)]
-fn copy_tokens(toks: &[u8], ww: usize, out: &mut [u32]) {
+fn copy_tokens(toks: &[u8], bits: u32, out: &mut [u32]) {
     let n = out.len();
     if n == 0 {
         return;
     }
-    match ww {
-        1 => {
-            for (slot, &v) in out.iter_mut().zip(&toks[..n]) {
-                *slot = v as u32;
-            }
-        }
-        2 => {
-            let (chunks, _) = toks[..n * 2].as_chunks::<2>();
-            for (slot, &[a, b]) in out.iter_mut().zip(chunks) {
-                *slot = u16::from_le_bytes([a, b]) as u32;
-            }
-        }
-        3 => {
-            let (chunks, _) = toks[..n * 3].as_chunks::<3>();
-            for (slot, &[a, b, c]) in out.iter_mut().zip(chunks) {
-                *slot = u32::from_le_bytes([a, b, c, 0]);
-            }
-        }
-        _ => {
-            let (chunks, _) = toks[..n * 4].as_chunks::<4>();
-            for (slot, &c) in out.iter_mut().zip(chunks) {
-                *slot = u32::from_le_bytes(c);
-            }
-        }
+    let m = mask(bits as u8);
+    // (one bounds check for all of them)
+    let toks = &toks[..(((n - 1) * bits as usize) >> 3) + 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = load(toks, i * bits as usize) as u32 & m;
     }
 }
 
@@ -871,7 +1006,7 @@ impl Ent<'_> {
     pub fn tokens(&self, out: &mut [u32; 96]) -> usize {
         let n = (self.nn as usize + self.nx as usize + self.nc as usize).min(96);
         if self.tw != 0 {
-            copy_tokens(self.toks, self.tw as usize, &mut out[..n]);
+            copy_tokens(self.toks, self.tw as u32, &mut out[..n]);
             return n;
         }
         let mut p = 0;
@@ -959,8 +1094,8 @@ pub struct Shard {
     pub n_words: u32,
     /// entries as hot rows and cold records (`TACHYON\x04`), not as one record each
     pub v4: bool,
-    /// a hot row: the field widths, where `adm`, `x`, `y` and the tail begin, and its length
-    hot: [usize; 9],
+    /// where a hot row's fields are (v4)
+    hot: Layout,
     /// the file it was opened from: path, inode, size, modification time (seconds and nanoseconds)
     pub ident: (std::path::PathBuf, u64, u64, i64, i64),
 }
@@ -1115,20 +1250,14 @@ impl Shard {
             meta.synonyms.dedup_by(|a, b| a.0 == b.0);
         }
         let (n_ents, n_words) = (meta.entries as u32, meta.words as u32);
-        let h = meta.hot;
-        if v4 && [h.class, h.adm, h.x, h.y, h.word].iter().any(|w| !(1..=4).contains(w)) {
-            return Err(format!("{}: hot row field widths out of range ({h:?})", path.display()));
-        }
-        if v4 && meta.rev != V4_REV {
+        if v4 && !(V4_REV_MIN..=V4_REV).contains(&meta.rev) {
             return Err(format!(
-                "{}: a format 4 shard of layout revision {}, this version reads revision {V4_REV}: build it again",
+                "{}: a format 4 shard of layout revision {}, this version reads revisions {V4_REV_MIN} to {V4_REV}: build it again",
                 path.display(),
                 meta.rev
             ));
         }
-        let (wc, wa, wx, wy) = (h.class as usize, h.adm as usize, h.x as usize, h.y as usize);
-        let o_adm = Hot::FIXED + wc;
-        let hot = [wc, wa, wx, wy, h.word as usize, o_adm, o_adm + wa, o_adm + wa + wx, h.row()];
+        let hot = if v4 { Layout::of(&meta.hot, meta.rev).map_err(|e| format!("{}: {e}", path.display()))? } else { Layout::default() };
         let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident };
         shard.validate_tables(path)?;
         Ok(shard)
@@ -1157,7 +1286,11 @@ impl Shard {
         let nw = self.n_words as usize;
         let ne = self.n_ents as usize;
         let pairs_len = cast::<u64>(self.s(Sec::DictPairs)).len();
-        if cast::<u64>(self.s(Sec::DictMask)).len() < nw
+        let masks_len = match self.masks() {
+            Masks::Wide(m) => m.len(),
+            Masks::Folded(m) => m.len(),
+        };
+        if masks_len < nw
             || (pairs_len != 0 && pairs_len < nw)
             || self.s(Sec::DictLen).len() < nw
         {
@@ -1190,11 +1323,11 @@ impl Shard {
             let need = ne.div_ceil(HOT_BLOCK);
             check_u64("EntHotOff", Sec::EntHotOff, Sec::EntHot, need, 0)?;
             check_u64("EntColdOff", Sec::EntColdOff, Sec::EntCold, need, 0)?;
-            // (every block's rows lie inside the section, with four more bytes for the last field's load)
+            // (every block's rows lie inside the section, with eight more bytes for the last field's load)
             let hot_len = self.s(Sec::EntHot).len();
             for (blk, &at) in cast::<u64>(self.s(Sec::EntHotOff)).iter().take(need).enumerate() {
                 let rows = (ne - blk * HOT_BLOCK).min(HOT_BLOCK);
-                if at as usize + rows * self.hot[8] + 4 > hot_len {
+                if at as usize + self.hot.rows_len(rows) + 8 > hot_len {
                     return Err(format!("{}: EntHot truncated in block {blk}", path.display()));
                 }
             }
@@ -1290,8 +1423,14 @@ impl Shard {
     pub fn str(&self, id: u32) -> Option<String> {
         (id != NONE).then(|| self.strs().string(id))
     }
-    pub fn masks(&self) -> &[u64] {
-        cast(self.s(Sec::DictMask))
+    /// Per word, which letters it has (`text::mask`): 64 bits, or folded onto 32 (`text::fold_mask`) in a v4
+    /// shard of layout revision 2.
+    pub fn masks(&self) -> Masks<'_> {
+        if self.v4 && self.meta.rev >= 2 {
+            Masks::Folded(cast(self.s(Sec::DictMask)))
+        } else {
+            Masks::Wide(cast(self.s(Sec::DictMask)))
+        }
     }
     pub fn lens(&self) -> &[u8] {
         self.s(Sec::DictLen)
@@ -1390,24 +1529,17 @@ impl Shard {
         if !self.v4 {
             return None;
         }
-        let [wc, wa, wx, wy, ww, o_adm, o_x, o_y, row] = self.hot;
-        let mask = |w: usize| u32::MAX >> (32 - 8 * w as u32);
         Some(HotView {
             offs: cast(self.s(Sec::EntHotOff)),
             data: self.s(Sec::EntHot),
             n_ents: self.n_ents as usize,
             origin: self.meta.origin,
-            o_adm,
-            o_x,
-            o_y,
-            o_tail: o_y + wy,
-            row,
-            ww,
-            m_class: mask(wc),
-            m_adm: mask(wa),
-            m_x: mask(wx),
-            m_y: mask(wy),
+            l: self.hot,
         })
+    }
+    /// Where a v4 shard's hot row fields are (all 0 in a v3 shard).
+    pub fn hot_layout(&self) -> &Layout {
+        &self.hot
     }
     /// Decodes a street's extent lazily (already present in v3; read from `EntHot` on demand in v4).
     #[inline]
@@ -1431,8 +1563,9 @@ impl Shard {
         let hot_offs: &[u64] = cast(self.s(Sec::EntHotOff));
         let hot_data = self.s(Sec::EntHot);
         let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
-        let at = hot_offs[blk] as usize + idx * self.hot[8] + self.hot[7] + self.hot[3] + 2;
-        let cold_rel = u16::from_le_bytes([hot_data[at], hot_data[at + 1]]) as usize;
+        let l = &self.hot;
+        let bit = hot_offs[blk] as usize * 8 + idx * l.row + l.at[hf::COLD_AT] as usize;
+        let cold_rel = (load(hot_data, bit) as u32 & l.mask[hf::COLD_AT]) as usize;
         let cold_offs: &[u64] = cast(self.s(Sec::EntColdOff));
         let cold_data = self.s(Sec::EntCold);
         let mut p = cold_offs[blk] as usize + cold_rel;
@@ -1997,80 +2130,72 @@ pub struct HotView<'a> {
     data: &'a [u8],
     n_ents: usize,
     origin: [i32; 2],
-    o_adm: usize,
-    o_x: usize,
-    o_y: usize,
-    o_tail: usize,
-    row: usize,
-    ww: usize,
-    m_class: u32,
-    m_adm: u32,
-    m_x: u32,
-    m_y: u32,
+    l: Layout,
 }
 impl<'a> HotView<'a> {
-    #[inline(always)]
-    fn rd_mask(b: &[u8], at: usize, mask: u32) -> u32 {
-        u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) & mask
-    }
-    /// A v4 entry's hot row and its words: found by position, every field one masked load.
+    /// A v4 entry's hot row and its words: found by position, every field one load, shift and mask.
     #[inline(always)]
     pub fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'a>, usize) {
         let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
         let base = self.offs[blk] as usize;
         let rows = (self.n_ents - blk * HOT_BLOCK).min(HOT_BLOCK);
-        let r = &self.data[base + idx * self.row..base + idx * self.row + self.row + 4];
-        let flags = r[0];
-        let rank_byte = r[2];
-        let word_rel = u16::from_le_bytes([r[self.o_tail], r[self.o_tail + 1]]) as usize;
-        let cold_rel = u16::from_le_bytes([r[self.o_tail + 2], r[self.o_tail + 3]]);
+        let l = &self.l;
+        let row = base * 8 + idx * l.row;
+        // (flags, importance, rank and the four counts are the first 56 bits at most: one load)
+        let head = load(self.data, row);
+        let h = |k: usize| (head >> l.at[k]) as u32 & l.mask[k];
+        let f = |k: usize| load(self.data, row + l.at[k] as usize) as u32 & l.mask[k];
+        let flags = head as u8;
+        let rank_byte = (head >> 16) as u8;
+        let word_rel = f(hf::WORD_AT) as usize;
         let mut e = Ent {
             kind: flags & 3,
             joined: flags & F_JOINED != 0,
-            imp: r[1],
+            imp: (head >> 8) as u8,
             rank: rank_byte & !R_POSTCODE,
             has_pc: rank_byte & R_POSTCODE != 0,
-            nw: r[3],
-            nn: r[4],
-            nx: r[5],
-            nc: r[6],
-            class: Self::rd_mask(r, Hot::FIXED, self.m_class),
-            adm: Self::rd_mask(r, self.o_adm, self.m_adm).wrapping_sub(1),
-            x: Self::rd_mask(r, self.o_x, self.m_x) as i32 + self.origin[0],
-            y: Self::rd_mask(r, self.o_y, self.m_y) as i32 + self.origin[1],
+            nw: h(hf::NW) as u8,
+            nn: h(hf::NN) as u8,
+            nx: h(hf::NX) as u8,
+            nc: h(hf::NC) as u8,
+            class: f(hf::CLASS),
+            adm: f(hf::ADM).wrapping_sub(1),
+            x: f(hf::X) as i32 + self.origin[0],
+            y: f(hf::Y) as i32 + self.origin[1],
             name_en: NONE,
             postcode: NONE,
             street: NONE,
             hnr: NONE,
             nnum: u32::from(flags & F_NUM != 0),
-            tw: self.ww as u8,
+            tw: l.word as u8,
             flags,
-            cold_rel,
+            cold_rel: f(hf::COLD_AT),
             ext_off: 0,
             id,
             num_osm_off: NONE_OFF,
             ..Default::default()
         };
         let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
-        let start = base + rows * self.row + word_rel;
+        let start = base + l.rows_len(rows) + word_rel;
+        let len = l.words_len(total);
         // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
         // the section, and such an entry has no words)
-        e.toks = match self.data.get(start..start + total * self.ww + 4) {
+        e.toks = match self.data.get(start..start + len + 8) {
             Some(t) => {
                 if flags & F_EXT != 0 && e.kind == 1 {
-                    e.ext_off = start + total * self.ww;
+                    e.ext_off = start + len;
                 }
                 t
             }
             None => {
                 (e.nw, e.nn, e.nx, e.nc, total) = (0, 0, 0, 0, 0);
-                &r[..4]
+                &[]
             }
         };
         let mut ntok = 0;
         if let Some(out) = out_toks {
             ntok = total.min(96);
-            copy_tokens(e.toks, self.ww, &mut out[..ntok]);
+            copy_tokens(e.toks, l.word, &mut out[..ntok]);
         }
         (e, ntok)
     }
@@ -2100,8 +2225,8 @@ impl<'a> HotView<'a> {
             if nblk < self.offs.len() {
                 let base = self.offs[nblk] as usize;
                 let rows = (self.n_ents - nblk * HOT_BLOCK).min(HOT_BLOCK);
-                let at = base + idx * self.row;
-                let words = base + rows * self.row;
+                let at = base + ((idx * self.l.row) >> 3);
+                let words = base + self.l.rows_len(rows);
                 if at < self.data.len() {
                     unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
                 }
@@ -2266,7 +2391,62 @@ mod tests {
         }
         let b = [0x11, 0x22, 0x33, 0x44, 0x55];
         assert_eq!([rd(&b, 0, 1), rd(&b, 0, 2), rd(&b, 1, 3), rd(&b, 1, 4)], [0x11, 0x2211, 0x44_3322, 0x5544_3322]);
-        assert_eq!(Hot { class: 2, adm: 2, x: 3, y: 3, word: 3 }.row(), 21);
+        let h = Hot { class: 2, adm: 2, x: 3, y: 3, word: 3, ..Default::default() };
+        assert_eq!(h.row(), 21);
+        // revision 1 as bits: every field where its bytes were
+        let l = Layout::of(&h, 1).unwrap();
+        assert_eq!((l.row, l.word), (8 * 21, 24));
+        assert_eq!(l.at.map(|a| a / 8), [0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 14, 17, 19]);
+        assert!(Layout::of(&Hot { class: 5, ..h }, 1).is_err());
+        assert!(Layout::of(&h, 3).is_err());
+        for (max, b) in [(0, 0), (1, 1), (2, 2), (255, 8), (256, 9), (u32::MAX as u64, 32)] {
+            assert_eq!(Hot::bits(max), b, "{max}");
+        }
+    }
+
+    #[test]
+    fn bit_packed_rows_and_words_read_back() {
+        let h = Hot { class: 11, adm: 16, x: 20, y: 19, word: 19, counts: [3, 5, 4, 2], word_at: 9, cold_at: 10 };
+        let l = Layout::of(&h, 2).unwrap();
+        assert_eq!(l.row, 24 + 14 + 11 + 16 + 20 + 19 + 19);
+        assert!(Layout::of(&Hot { counts: [9, 0, 0, 0], ..h }, 2).is_err());
+        assert!(Layout::of(&Hot { word: 0, ..h }, 2).is_err());
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        // rows of random fields, each at its full width somewhere, read back in place
+        let rows: Vec<[u32; hf::N]> =
+            (0..37).map(|r| std::array::from_fn(|k| if r == k { mask(l.width[k]) } else { next() as u32 & mask(l.width[k]) })).collect();
+        let mut w = BitWriter::default();
+        for r in &rows {
+            for (&v, &bits) in r.iter().zip(&l.width) {
+                w.push(v, bits);
+            }
+        }
+        w.align();
+        assert_eq!(w.out.len(), l.rows_len(rows.len()));
+        w.out.extend([0; 8]);
+        for (i, r) in rows.iter().enumerate() {
+            for (k, &v) in r.iter().enumerate() {
+                assert_eq!(load(&w.out, i * l.row + l.at[k] as usize) as u32 & l.mask[k], v, "row {i} field {k}");
+            }
+        }
+        // word numbers of every width
+        for bits in 1..=32u8 {
+            let vals: Vec<u32> = (0..50).map(|_| next() as u32 & mask(bits)).collect();
+            let mut w = BitWriter::default();
+            vals.iter().for_each(|&v| w.push(v, bits));
+            w.align();
+            assert_eq!(w.out.len(), (50 * bits as usize).div_ceil(8));
+            w.out.extend([0; 8]);
+            let mut out = [0u32; 50];
+            copy_tokens(&w.out, bits as u32, &mut out);
+            assert_eq!(&out[..], &vals[..], "{bits} bits");
+        }
     }
 
     #[test]
