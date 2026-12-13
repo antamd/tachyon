@@ -2296,8 +2296,11 @@ fn run(
     let mut push_dedup = |slice: &[(Hit, u32, u8, i8)]| {
         for &(h, name, kind, tier) in slice {
             let full = out.len() >= p.limit;
-            // (sorted: nothing further can replace)
-            if full && out.iter().map(|o| o.score).fold(f32::MAX, f32::min) - h.score > REPRESENT {
+            // (sorted: when full, stop immediately if no kept entry is an accessory or nothing further can replace)
+            if full
+                && (!kept.iter().any(|k| k.5 < 0)
+                    || out.iter().map(|o| o.score).fold(f32::MAX, f32::min) - h.score > REPRESENT)
+            {
                 break;
             }
             let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };

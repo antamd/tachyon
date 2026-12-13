@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1 (2026-12-13)
+
+Improves POI and landmark ranking for long prefixes, multilingual/Wikidata landmarks, and same-name accessories (`#51`, thanks @weiserhase). 100% compatible with existing `v3` and `v4` shards; search-side improvements take effect immediately and build-side `landmark_importance` applies on the next shard build.
+
+### Improved
+- **Long-prefix POI scoring (`#51`, `src/search.rs`):** Prefixes of 10+ typed characters now score close to an exact word (staying below `0.999`), blended smoothly from 5 characters so well-known POIs are not outranked by shorter namesakes during autocomplete.
+- **Landmark importance floor (`#51`, `src/build.rs`, `src/dump.rs`, `src/osm.rs`):** POIs with 3+ distinct translated `name:xx` tags receive an importance floor of `0.21..=0.30` (and `>= 0.11` with `wikidata`), staying below the `0.38` world-shard cut-off.
+- **Accessory deprioritization & 400 m representative upgrade (`#51`, `src/category.rs`, `src/format.rs`, `src/search.rs`):** Added `category::tier` (cached lazily per shard via `OnceLock<Vec<i8>>`). Stops, platforms, information boards, parking, benches, ATMs, and `emergency=*` accessories lose `0.2` unless the query names that category or uses an `osm_tag`/`layer` filter; ties sort by tier then importance; and same-name groups within 400 m led by an accessory are upgraded to a higher-tier landmark within `0.5` score, with fast early-exit when no kept hit is an accessory.
+
+### Verification
+- **Tests & Clippy:** `129/129` tests passing (`64` unit + `65` integration, including `poi_landmark_importance_long_prefix_and_accessory_replacement`), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`, existing `v3` shards):** `AT view-8` MRR `0.9543 -> 0.9545`, `GR view-8` `1,146 -> 1,147 / 1,232` (`half typed` `185 -> 186 / 220`, MRR `0.9495 -> 0.9503`), `DE view-8` `1,376/1,463`.
+- **Interleaved A/B throughput (`DE view-8`, 6 rounds):** Neutral (`3,145.7 -> 3,137.9` RPS, p50 `0.141 -> 0.140 ms`, p99 `1.700 -> 1.678 ms`).
+
 ## 0.2.0 (2026-12-13)
 
 Stable release of Tachyon's next-generation `v4` shard format (`rev 2`), bit-packed hot/cold entry layout, 32-bit folded typo masks, faster multi-core builds, embedded C-ABI library, compact offline profiles, 40-language street abbreviation & live-prefix support, international postcodes, opt-in house-number interpolation (`?interpolate=1`), multilingual POI categories, parallel CLI/HTTP batch geocoding, first-class `--name-langs` ranking, and universal open official address register ingestion (`--register` / `--register-dir`).

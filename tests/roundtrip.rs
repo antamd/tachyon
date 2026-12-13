@@ -5321,3 +5321,109 @@ fn trailing_prefix_not_hijacked_by_short_street_abbreviations() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn poi_landmark_importance_long_prefix_and_accessory_replacement() {
+    use tachyon::build::{landmark_importance, Kind, Place};
+    use tachyon::category;
+    use tachyon::world::Filter;
+
+    // 1. Unit assertions for landmark_importance and category::tier
+    assert_eq!(landmark_importance(0, false), 0.0);
+    assert_eq!(landmark_importance(2, false), 0.0);
+    assert!((landmark_importance(0, true) - 0.11).abs() < 1e-6);
+    assert!((landmark_importance(3, false) - 0.21).abs() < 1e-6);
+    assert!((landmark_importance(10, true) - 0.30).abs() < 1e-6);
+    assert!(landmark_importance(50, true) < 0.38, "must stay below world-shard cut-off");
+    assert_eq!(category::tier("tourism", "museum"), 1);
+    assert_eq!(category::tier("historic", "castle"), 1);
+    assert_eq!(category::tier("historic", "boundary_stone"), 0);
+    assert_eq!(category::tier("highway", "bus_stop"), -1);
+    assert_eq!(category::tier("amenity", "parking"), -1);
+    assert_eq!(category::tier("tourism", "information"), -1);
+
+    // 2. End-to-end shard test: accessory penalty, 400m same-name replacement, tag-filter exemption, long prefix
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-pr51", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("at", text::country_langs("at"));
+    // Same-name bus stop (accessory) with artificially slightly higher importance right next to the real palace
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 1001,
+        kind: Kind::Poi,
+        names: vec!["Schloss Schönbrunn".into()],
+        city: "Wien".into(),
+        postcode: "1130".into(),
+        lon: 16.3122,
+        lat: 48.1858,
+        importance: 0.45,
+        key: "highway".into(),
+        value: "bus_stop".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    // Real palace 100m away with slightly lower importance (within REPRESENT=0.5)
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 1002,
+        kind: Kind::Poi,
+        names: vec!["Schloss Schönbrunn".into()],
+        city: "Wien".into(),
+        postcode: "1130".into(),
+        lon: 16.3120,
+        lat: 48.1848,
+        importance: 0.35,
+        key: "historic".into(),
+        value: "castle".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    // Long-word landmark vs short exact namesake for long-prefix scoring (>= 10 typed chars)
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 2001,
+        kind: Kind::Poi,
+        names: vec!["Kunsthistorisches Museum".into()],
+        city: "Wien".into(),
+        postcode: "1010".into(),
+        lon: 16.3618,
+        lat: 48.2038,
+        importance: 0.55,
+        key: "tourism".into(),
+        value: "museum".into(),
+        cc: "at".into(),
+        ..Default::default()
+    });
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+
+    // Searching "Schloss Schönbrunn" must return the castle (osm_id 1002), not the bus_stop (1001), deduplicated to 1
+    let hits = w.search(&Query { q: "Schloss Schönbrunn".into(), limit: 5, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+    let feats = v["features"].as_array().unwrap();
+    assert_eq!(feats.len(), 1, "same-name accessory within 400m must collapse to landmark: {v}");
+    assert_eq!(feats[0]["properties"]["osm_id"].as_u64(), Some(1002), "expected castle over bus_stop: {v}");
+    assert_eq!(feats[0]["properties"]["osm_value"].as_str(), Some("castle"));
+
+    // Explicit osm_tag=highway:bus_stop filter must still return the bus stop cleanly
+    let bus_hits = w.search(&Query {
+        q: "Schloss Schönbrunn".into(),
+        limit: 5,
+        typos: true,
+        filter: Some(Filter::parse(&["highway:bus_stop"], &[]).into()),
+        ..Default::default()
+    });
+    let vb: serde_json::Value = serde_json::from_str(&w.photon_json(&bus_hits, "de")).unwrap();
+    assert_eq!(vb["features"][0]["properties"]["osm_id"].as_u64(), Some(1001), "tag filter must return bus_stop: {vb}");
+
+    // Long prefix (>= 10 chars) must score strongly and return the landmark
+    let pfx_hits = w.search(&Query { q: "Kunsthistoris".into(), limit: 3, typos: true, ..Default::default() });
+    assert!(!pfx_hits.is_empty());
+    let vp: serde_json::Value = serde_json::from_str(&w.photon_json(&pfx_hits, "de")).unwrap();
+    assert_eq!(vp["features"][0]["properties"]["osm_id"].as_u64(), Some(2001));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
