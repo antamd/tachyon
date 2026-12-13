@@ -30,6 +30,7 @@ env:
   PLANET_URL: "https://download1.graphhopper.com/public/photon-dump-planet-1.0-latest.jsonl.zst"
   AT_URL: "https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst"
   BEV_URL: "https://data.bev.gv.at/download/Adressregister/Adresse_Relationale_Tabellen_Stichtagsdaten.zip"
+  NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
   UA: "tachyon-shards-builder/1.0 (+https://github.com/marselnenaj/tachyon)"
 
 jobs:
@@ -127,34 +128,34 @@ jobs:
             echo "Downloading Austria extract..."
             download_resumable "$AT_URL" at.jsonl.zst
             if [ -n "$BEV_DIR" ]; then
-              tachyon build --dump at.jsonl.zst --only at --register-at "$BEV_DIR" --out shards
+              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --register-at "$BEV_DIR" --out shards
             else
-              tachyon build --dump at.jsonl.zst --only at --out shards
+              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --out shards
             fi
             rm -f at.jsonl.zst
           elif [ -n "$COUNTRIES" ]; then
             echo "Downloading planet dump for countries: $COUNTRIES..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
-            tachyon build --dump planet.jsonl.zst --only "$COUNTRIES" --out shards
+            tachyon build --dump planet.jsonl.zst --only "$COUNTRIES" --name-langs "$NAME_LANGS" --out shards
             rm -f planet.jsonl.zst
             if [ "$WANTS_AT" = "1" ] && [ -n "$BEV_DIR" ]; then
               echo "Rebuilding at.idx with Austrian BEV register..."
               rm -f shards/at.idx shards/at.*.idx
               download_resumable "$AT_URL" at.jsonl.zst
-              tachyon build --dump at.jsonl.zst --only at --register-at "$BEV_DIR" --out shards
+              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --register-at "$BEV_DIR" --out shards
               rm -f at.jsonl.zst
             fi
           else
             echo "Downloading full planet dump..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
             echo "Building full planet shards + world.idx..."
-            tachyon build --dump planet.jsonl.zst --out shards --world
+            tachyon build --dump planet.jsonl.zst --name-langs "$NAME_LANGS" --out shards --world
             rm -f planet.jsonl.zst
             if [ -n "$BEV_DIR" ]; then
               echo "Rebuilding at.idx with Austrian BEV register..."
               rm -f shards/at.idx shards/at.*.idx
               download_resumable "$AT_URL" at.jsonl.zst
-              tachyon build --dump at.jsonl.zst --only at --register-at "$BEV_DIR" --out shards
+              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --register-at "$BEV_DIR" --out shards
               rm -f at.jsonl.zst
             fi
           fi
@@ -191,7 +192,7 @@ jobs:
           printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
           cat <<'EOF' > shards/ATTRIBUTION.txt
-          Tachyon prebuilt geocoding shard (format v3)
+          Tachyon prebuilt geocoding shard (format v4)
           Source: https://github.com/marselnenaj/tachyon
 
           Data attribution:
@@ -210,18 +211,18 @@ jobs:
             files=("$@")
             args=()
             for f in "${files[@]}"; do
-              args+=("${f}:application/vnd.tachyon.idx.v3")
+              args+=("${f}:application/vnd.tachyon.idx.v4")
             done
             args+=("ATTRIBUTION.txt:text/plain")
             for attempt in 1 2 3; do
               if oras push \
-                --artifact-type "application/vnd.tachyon.shard.v3" \
+                --artifact-type "application/vnd.tachyon.shard.v4" \
                 --annotation "org.opencontainers.image.source=https://github.com/${REPO}" \
                 --annotation "org.opencontainers.image.licenses=ODbL-1.0" \
                 --annotation "org.opencontainers.image.version=${TACHYON_TAG}" \
                 --annotation "org.opencontainers.image.created=${CREATED}" \
-                --annotation "org.opencontainers.image.description=Prebuilt Tachyon v3 geocoding shard (${cc})" \
-                "${REGISTRY}:${cc},v3-${cc}" \
+                --annotation "org.opencontainers.image.description=Prebuilt Tachyon v4 geocoding shard (${cc})" \
+                "${REGISTRY}:${cc},v4-${cc}" \
                 "${args[@]}" >/dev/null; then
                 echo "Pushed ${cc} (${#files[@]} file(s))"
                 return 0
@@ -259,14 +260,14 @@ jobs:
             exit 1
           fi
 
-          # Update catalog index (merging with previous index when doing a partial build)
+          # Update catalog index (merging with previous v4 index when doing a partial build)
           mkdir -p prev-index
-          oras pull "${REGISTRY}:index" -o prev-index >/dev/null 2>&1 || true
+          oras pull "${REGISTRY}:v4-index" -o prev-index >/dev/null 2>&1 || true
           python3 - "$PWD/shards" "$PWD/prev-index/shards.json" "$REGISTRY" "$TACHYON_TAG" "$CREATED" <<'PY'
           import hashlib, json, os, re, subprocess, sys
 
           shards_dir, prev_path, registry, tachyon_tag, created = sys.argv[1:6]
-          catalog = {"format": "v3", "registry": registry, "tachyon_version": tachyon_tag, "updated_at": created, "shards": {}}
+          catalog = {"format": "v4", "registry": registry, "tachyon_version": tachyon_tag, "updated_at": created, "shards": {}}
           if os.path.isfile(prev_path):
               try:
                   old = json.load(open(prev_path))
@@ -304,7 +305,7 @@ jobs:
                   pass
               catalog["shards"][cc] = {
                   "tag": cc,
-                  "format_tag": f"v3-{cc}",
+                  "format_tag": f"v4-{cc}",
                   "bytes": total_bytes,
                   "data_date": data_date,
                   "updated_at": created,
@@ -320,12 +321,12 @@ jobs:
           (
             cd shards
             oras push \
-              --artifact-type "application/vnd.tachyon.index.v3" \
+              --artifact-type "application/vnd.tachyon.index.v4" \
               --annotation "org.opencontainers.image.source=https://github.com/${REPO}" \
               --annotation "org.opencontainers.image.licenses=ODbL-1.0" \
               --annotation "org.opencontainers.image.created=${CREATED}" \
-              --annotation "org.opencontainers.image.description=Catalog of prebuilt Tachyon v3 geocoding shards" \
-              "${REGISTRY}:index,v3-index" \
+              --annotation "org.opencontainers.image.description=Catalog of prebuilt Tachyon v4 geocoding shards" \
+              "${REGISTRY}:index,v4-index" \
               "shards.json:application/json" \
               "ATTRIBUTION.txt:text/plain"
           )
