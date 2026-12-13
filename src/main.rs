@@ -323,7 +323,7 @@ fn build(args: &[String]) {
     // (--format 3: shards a server before format 4 can read)
     match arg(args, "--format").as_deref() {
         None if flag(args, "--format") => {
-            eprintln!("--format needs a value (3 or 4)");
+            eprintln!("--format needs a value (3, 4, or 4.1)");
             std::process::exit(2)
         }
         None | Some("4") => {}
@@ -331,7 +331,7 @@ fn build(args: &[String]) {
         // (format 4 in its first layout, before its hot rows were bit-packed: what v0.2.0-rc.1 writes)
         Some("4.1") => tachyon::build::REV.store(1, std::sync::atomic::Ordering::Relaxed),
         Some(v) => {
-            eprintln!("--format {v}: expected 3 or 4");
+            eprintln!("--format {v}: expected 3, 4, or 4.1");
             std::process::exit(2)
         }
     }
@@ -450,6 +450,7 @@ fn build(args: &[String]) {
     // (by default all cores but two, which the builders and the thread handing them batches in order need)
     let threads: usize = arg(args, "--threads")
         .and_then(|t| t.parse().ok())
+        .filter(|&n| n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)));
     if let Some(pbf) = arg(args, "--pbf") {
         let cc = country_arg(args, "--pbf <extract.osm.pbf>");

@@ -1564,8 +1564,9 @@ impl Shard {
         let hot_data = self.s(Sec::EntHot);
         let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
         let l = &self.hot;
-        let bit = hot_offs[blk] as usize * 8 + idx * l.row + l.at[hf::COLD_AT] as usize;
-        let cold_rel = (load(hot_data, bit) as u32 & l.mask[hf::COLD_AT]) as usize;
+        let base = hot_offs[blk] as usize;
+        let bit = idx * l.row + l.at[hf::COLD_AT] as usize;
+        let cold_rel = (load(&hot_data[base..], bit) as u32 & l.mask[hf::COLD_AT]) as usize;
         let cold_offs: &[u64] = cast(self.s(Sec::EntColdOff));
         let cold_data = self.s(Sec::EntCold);
         let mut p = cold_offs[blk] as usize + cold_rel;
@@ -2140,11 +2141,12 @@ impl<'a> HotView<'a> {
         let base = self.offs[blk] as usize;
         let rows = (self.n_ents - blk * HOT_BLOCK).min(HOT_BLOCK);
         let l = &self.l;
-        let row = base * 8 + idx * l.row;
+        let blk_data = &self.data[base..];
+        let row = idx * l.row;
         // (flags, importance, rank and the four counts are the first 56 bits at most: one load)
-        let head = load(self.data, row);
+        let head = load(blk_data, row);
         let h = |k: usize| (head >> l.at[k]) as u32 & l.mask[k];
-        let f = |k: usize| load(self.data, row + l.at[k] as usize) as u32 & l.mask[k];
+        let f = |k: usize| load(blk_data, row + l.at[k] as usize) as u32 & l.mask[k];
         let flags = head as u8;
         let rank_byte = (head >> 16) as u8;
         let word_rel = f(hf::WORD_AT) as usize;
@@ -2176,12 +2178,15 @@ impl<'a> HotView<'a> {
             ..Default::default()
         };
         let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
-        let start = base + l.rows_len(rows) + word_rel;
         let len = l.words_len(total);
         // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
         // the section, and such an entry has no words)
-        e.toks = match self.data.get(start..start + len + 8) {
-            Some(t) => {
+        let toks = base
+            .checked_add(l.rows_len(rows))
+            .and_then(|s| s.checked_add(word_rel))
+            .and_then(|start| start.checked_add(len + 8).and_then(|end| self.data.get(start..end)).map(|t| (start, t)));
+        e.toks = match toks {
+            Some((start, t)) => {
                 if flags & F_EXT != 0 && e.kind == 1 {
                     e.ext_off = start + len;
                 }
