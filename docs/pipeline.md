@@ -22,7 +22,7 @@ postcode) and Nominatim's importance from Wikipedia.
 tachyon build --dump photon-dump-planet-1.0-latest.jsonl.zst --out shards --world --threads 30
 ```
 
-`--dump` takes a plain or zstd-compressed dump, or `-` for stdin. The reading threads (`--threads`, default 4)
+`--dump` takes a plain or zstd-compressed dump, or `-` for stdin. The reading threads (`--threads`, by default all cores but two)
 parse the dump in blocks and number each block's texts, place tuples and classes themselves; each country's
 builder then takes the blocks in dump order, so a shard is the same whatever the thread count. Each country is
 built on a thread of its own and written while the next ones are read, a few at a time.
