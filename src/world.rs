@@ -610,15 +610,21 @@ impl World {
             }
             let langs = s.effective_langs();
             let mode = crate::text::PostcodeMode::from_cc(&s.meta.cc);
+            let ends_dot = p.q.trim_end().ends_with('.');
             let raw_words = if mode != crate::text::PostcodeMode::Default {
                 let parsed = search::parse_of(&p.q, mode);
-                let w = search::words_of(&parsed.text, langs);
-                if w.is_empty() { search::words_of(&p.q, langs) } else { w }
+                let w = search::words_query_of(&parsed.text, langs, !ends_dot);
+                if w.is_empty() { search::words_query_of(&p.q, langs, !ends_dot) } else { w }
             } else {
-                search::words_of(&p.q, langs)
+                search::words_query_of(&p.q, langs, !ends_dot)
             };
             let syn = &s.meta.synonyms;
-            let words: Vec<&str> = raw_words.iter().map(|w| crate::text::synonym_of(w.as_str(), syn)).collect();
+            let n_raw = raw_words.len();
+            let words: Vec<&str> = raw_words
+                .iter()
+                .enumerate()
+                .map(|(k, w)| if !ends_dot && k + 1 == n_raw { w.as_str() } else { crate::text::synonym_of(w.as_str(), syn) })
+                .collect();
             let n = words.len();
             // Skip house numbers when the query also has text words; for numeric-only queries (e.g. postcode
             // prefixes like "949" or "800"), check the shard's dictionary so only shards that index them are asked.
@@ -638,6 +644,12 @@ impl World {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
                     || crate::text::directional_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
+                    || (k + 1 == n
+                        && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt))
+                            || {
+                                let st = crate::text::synonym_of(w, syn);
+                                st != *w && s.may_have_word(st)
+                            }))
             });
             if !may_have {
                 continue;
@@ -690,6 +702,19 @@ impl World {
                 if let Some(alt_id) = crate::text::directional_alt(w, langs).and_then(|alt| dict.find(alt)) {
                     score_range(alt_id, alt_id + 1);
                     continue;
+                }
+                if k + 1 == n {
+                    if let Some(alt_id) = crate::text::short_abbr_expansion(w, langs).and_then(|alt| dict.find(&alt)) {
+                        score_range(alt_id, alt_id + 1);
+                        continue;
+                    }
+                    let st = crate::text::synonym_of(w, syn);
+                    if st != *w {
+                        if let Some(alt_id) = dict.find(st) {
+                            score_range(alt_id, alt_id + 1);
+                            continue;
+                        }
+                    }
                 }
                 if skip_kind && is_kind(w) {
                     continue;

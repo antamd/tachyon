@@ -377,6 +377,22 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
                 x.ids.push((i, 0.9));
             }
         }
+        // Keep literal prefix matching intact when a live trailing token is also a short->long street abbreviation
+        // (e.g. `7000 Ch` -> `Chur`, `01067 Dr` -> `Dresden`), while still matching non-prefix expansions (`Wien Hbf`
+        // -> `Hauptbahnhof`, `3100 St` -> `Sankt Pölten`) and multi-word street kinds (`Mariahilfer Str`).
+        if let Some(long) = text::short_abbr_expansion(w, langs) {
+            if !long.starts_with(w) || strict {
+                if let Some(i) = dict.find(&long) {
+                    x.ids.push((i, 0.95));
+                }
+            }
+        }
+        let syn_target = text::synonym_of(w, &s.meta.synonyms);
+        if syn_target != w && (!syn_target.starts_with(w) || strict) {
+            if let Some(i) = dict.find(syn_target) {
+                x.ids.push((i, 0.95));
+            }
+        }
     }
     // (a common word typed in full, "Straße", "Wien": its typos would add only other common words, and the scan
     // costs the most of all; a rarer word, even one that exists, "Stefansplatz", still gets them)
@@ -618,6 +634,7 @@ type WordsEntry = (u64, std::rc::Rc<Vec<String>>, Option<usize>);
 struct WordsSlot {
     q: String,
     comma_at: Option<usize>,
+    preserve_last: bool,
     entries: Vec<WordsEntry>,
 }
 struct WordsCache {
@@ -651,23 +668,23 @@ pub fn parse_of(q: &str, mode: text::PostcodeMode) -> std::rc::Rc<text::Parsed> 
     })
 }
 
-fn words_cached(q: &str, comma_at: Option<usize>, langs: u64) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
+fn words_cached(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: bool) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
     const CAP: usize = 4;
     WORDS.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(slot) = c.slots.iter_mut().find(|s| s.q == q && s.comma_at == comma_at) {
+        if let Some(slot) = c.slots.iter_mut().find(|s| s.q == q && s.comma_at == comma_at && s.preserve_last == preserve_last) {
             if let Some((_, w, cw)) = slot.entries.iter().find(|x| x.0 == langs) {
                 return (w.clone(), *cw);
             }
-            let (w, cw) = split_words_at(q, comma_at, langs);
+            let (w, cw) = split_words_at(q, comma_at, langs, preserve_last);
             let w = std::rc::Rc::new(w);
             slot.entries.push((langs, w.clone(), cw));
             return (w, cw);
         }
-        let (w, cw) = split_words_at(q, comma_at, langs);
+        let (w, cw) = split_words_at(q, comma_at, langs, preserve_last);
         let w = std::rc::Rc::new(w);
         if c.slots.len() < CAP {
-            c.slots.push(WordsSlot { q: q.to_string(), comma_at, entries: vec![(langs, w.clone(), cw)] });
+            c.slots.push(WordsSlot { q: q.to_string(), comma_at, preserve_last, entries: vec![(langs, w.clone(), cw)] });
         } else {
             let idx = c.next % CAP;
             c.next = (idx + 1) % CAP;
@@ -675,6 +692,7 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u64) -> (std::rc::Rc<Ve
             slot.q.clear();
             slot.q.push_str(q);
             slot.comma_at = comma_at;
+            slot.preserve_last = preserve_last;
             slot.entries.clear();
             slot.entries.push((langs, w.clone(), cw));
         }
@@ -682,21 +700,27 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u64) -> (std::rc::Rc<Ve
     })
 }
 
-fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64) -> (Vec<String>, Option<usize>) {
+fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: bool) -> (Vec<String>, Option<usize>) {
     match comma_at {
         Some(at) => {
-            let mut w = text::words(&q[..at], langs);
+            let tail = text::words_query(&q[at..], langs, preserve_last);
+            let mut w = text::words_query(&q[..at], langs, preserve_last && tail.is_empty());
             let cw = w.len();
-            w.extend(text::words(&q[at..], langs));
+            w.extend(tail);
             (w, Some(cw))
         }
-        None => (text::words(q, langs), None),
+        None => (text::words_query(q, langs, preserve_last), None),
     }
 }
 
 /// `text::words`, remembered for the current query of this thread.
 pub fn words_of(q: &str, langs: u64) -> std::rc::Rc<Vec<String>> {
-    words_cached(q, None, langs).0
+    words_cached(q, None, langs, false).0
+}
+
+/// Like `words_of`, keeping a live trailing prefix unexpanded across short->long abbreviations when `preserve_last` is true.
+pub fn words_query_of(q: &str, langs: u64, preserve_last: bool) -> std::rc::Rc<Vec<String>> {
+    words_cached(q, None, langs, preserve_last).0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -933,9 +957,16 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // word of the text like any other.
     let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
-    let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs);
+    let preserve_last = last_text && !p.q.trim_end().ends_with('.');
+    let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
     let syn = &s.meta.synonyms;
-    let mut words: Vec<&str> = text.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+    let n_text = text.len().min(MAX_WORDS);
+    let mut words: Vec<&str> = text
+        .iter()
+        .take(n_text)
+        .enumerate()
+        .map(|(i, w)| if preserve_last && i + 1 == n_text { w.as_str() } else { text::synonym_of(w.as_str(), syn) })
+        .collect();
     let mut after_comma_mask: u32 = 0;
     if words.is_empty() {
         // only numbers: a postcode, or a name that is a number; allow prefix autocomplete on the last token
@@ -2297,9 +2328,16 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
     let parsed = parse_of(q_str, text::PostcodeMode::from_cc(&s.meta.cc));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
-    let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs);
+    let preserve_last = last_text && !q_str.trim_end().ends_with('.');
+    let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
     let syn = &s.meta.synonyms;
-    let mut words: Vec<&str> = text_words.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+    let n_text = text_words.len().min(MAX_WORDS);
+    let mut words: Vec<&str> = text_words
+        .iter()
+        .take(n_text)
+        .enumerate()
+        .map(|(i, w)| if preserve_last && i + 1 == n_text { w.as_str() } else { text::synonym_of(w.as_str(), syn) })
+        .collect();
     let mut after_comma_mask: u32 = 0;
     if words.is_empty() {
         words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
@@ -2588,7 +2626,7 @@ mod tests {
     #[test]
     fn after_comma_mask_is_positional_when_words_repeat() {
         let p = text::parse("Am Graben 5, Wesel am Rhein");
-        let (ws, cw) = words_cached(&p.text, p.comma_at, text::DE);
+        let (ws, cw) = words_cached(&p.text, p.comma_at, text::DE, false);
         assert_eq!(ws.as_slice(), &["am", "graben", "wesel", "am", "rhein"]);
         assert_eq!(cw, Some(2));
         let mut mask = 0u32;

@@ -628,11 +628,21 @@ fn umlaut(w: &str) -> String {
 
 /// A folded word as the index keeps it.
 pub fn canon(w: &str, langs: u64) -> String {
+    canon_inner(w, langs, true)
+}
+
+/// Canonicalizes `w` for `langs`. When `expand_short` is false, short->long abbreviation rules (`from.len() < to.len()`,
+/// e.g. `ch -> chemin`, `str -> strasse`, `ul -> ulica`) are skipped so a live autocomplete prefix at the end of a
+/// query keeps matching literal words (`7000 Ch` -> `Chur`, `01067 Dr` -> `Dresden`), while long->short canonical
+/// forms (`avenue -> av`, `street -> st`) and German umlaut folding still apply.
+fn canon_inner(w: &str, langs: u64, expand_short: bool) -> String {
     if langs != 0 {
         let mut hit: Option<&'static str> = None;
         for_each_abbr_table(langs, |t| {
-            if let Some((_, to)) = t.iter().find(|(from, _)| *from == w) {
-                hit = Some(*to);
+            if let Some(&(from, to)) = t.iter().find(|(from, _)| *from == w) {
+                if expand_short || from.len() >= to.len() {
+                    hit = Some(to);
+                }
                 return false;
             }
             true
@@ -649,6 +659,26 @@ pub fn canon(w: &str, langs: u64) -> String {
         }
     }
     w.to_string()
+}
+
+/// If `w` is a short->long abbreviation (`from.len() < to.len()`, e.g. `hbf -> hauptbahnhof`, `ch -> chemin`,
+/// `str -> strasse`) in `langs`, returns its canonical expanded form. Used on live prefix tokens so abbreviations
+/// remain searchable alongside literal prefix matches.
+pub fn short_abbr_expansion(w: &str, langs: u64) -> Option<String> {
+    if langs == 0 || w.len() > 12 {
+        return None;
+    }
+    let mut hit: Option<&'static str> = None;
+    for_each_abbr_table(langs, |t| {
+        if let Some(&(from, to)) = t.iter().find(|(from, _)| *from == w) {
+            if from.len() < to.len() {
+                hit = Some(to);
+            }
+            return false;
+        }
+        true
+    });
+    hit.map(|to| if langs & DE != 0 { umlaut(to) } else { to.to_string() })
 }
 
 /// While a word is still being typed: the canonical words whose written form it begins ("stree" begins
@@ -703,6 +733,12 @@ fn normalize_cyrillic_hyphen_abbr(t: &str) -> String {
 
 /// The words of a name or a query, in the index's form.
 pub fn words(t: &str, langs: u64) -> Vec<String> {
+    words_query(t, langs, false)
+}
+
+/// Like `words`, optionally keeping the last word unexpanded across short->long abbreviation rules
+/// (`preserve_last_short`) so live autocomplete prefixes (`7000 Ch` -> `Chur`) are not rewritten into street types.
+pub fn words_query(t: &str, langs: u64, preserve_last_short: bool) -> Vec<String> {
     // (full-width digits, dashes between digits, and Japanese block numbers written in kanji)
     let folded = if t.is_ascii() {
         fold(t)
@@ -712,9 +748,11 @@ pub fn words(t: &str, langs: u64) -> Vec<String> {
         fold(&normalize_numbers(t))
     };
     let mut out = Vec::new();
-    for w in folded.split(' ').filter(|w| !w.is_empty()) {
+    let mut parts = folded.split(' ').filter(|w| !w.is_empty()).peekable();
+    while let Some(w) = parts.next() {
+        let expand_short = !(preserve_last_short && parts.peek().is_none());
         if w.is_ascii() || !w.chars().any(is_ngram_script) {
-            out.push(canon(w, langs));
+            out.push(canon_inner(w, langs, expand_short));
             continue;
         }
         // runs of a script without spaces become overlapping pairs; the rest stay words
@@ -728,9 +766,10 @@ pub fn words(t: &str, langs: u64) -> Vec<String> {
             }
             let run = &chars[i..j];
             if !ng {
-                out.push(canon(&run.iter().collect::<String>(), langs));
+                let run_expand = expand_short || j < chars.len();
+                out.push(canon_inner(&run.iter().collect::<String>(), langs, run_expand));
             } else if run.len() == 1 {
-                if langs & TH != 0 {
+                if langs & TH != 0 && expand_short {
                     match run[0] {
                         'ถ' => {
                             out.push("ถน".to_string());

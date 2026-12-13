@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0-rc.4 (2026-12-13) - Format v4 Pre-release
+
+Fixes live autocomplete prefix hijacking by short->long street abbreviations across all 40 languages (`#49`, zero shard rebuild required). Thanks to @heldchen for the clear Switzerland reproduction (`7000 Ch` / `6330 Ch` / `1660 Ch`).
+
+### Fixed
+- **Preserve live autocomplete prefixes before short->long street abbreviations (`#49`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** When the trailing query token is still being typed (`last_text` without an explicit trailing period `.`), `text::words_query` no longer destructively rewrites short->long abbreviations (`ch -> chemin`, `str -> strasse`, `dr -> doktor`, `st -> sankt`, `ul -> ulica`, `os -> osiedle`, etc.). Instead, `expand_inner` and `World::guess` preserve `dict.prefix_range(w)` for literal prefix matches (`7000 Ch -> Chur`, `6330 Ch -> Cham`, `1660 Ch -> Château-d'Oex`, `01067 Dr -> Dresden`, `70173 St -> Stuttgart`, `18439 Str -> Stralsund`) while adding `text::short_abbr_expansion` (and custom `--street-synonyms`) alongside for non-prefix abbreviations (`Berlin Hbf -> Hauptbahnhof`, `3100 St -> Sankt Pölten`) and multi-word street kinds (`Mariahilfer Str -> Straße`). Non-last abbreviations (`Ch du Bisse`, `Novosibirsk, ul. Lenina, 12`) and explicit dots (`7000 Ch.`) expand unchanged.
+
+### Verification
+- **Tests & Clippy:** `128/128` tests passing (`64` unit + `64` integration, including `trailing_prefix_not_hijacked_by_short_street_abbreviations`), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`):** `DE view-8` improved `1,374 -> 1,376 / 1,463` (`half typed` `198 -> 200 / 220`, MRR `0.9482 -> 0.9496`); `AT view-8` `1,354/1,437` (`+0`); `GR view-8` `1,146/1,232` (`+0`).
+- **Interleaved A/B throughput (`DE view-8`, 6 rounds):** Neutral within noise (`3,121.7 -> 3,105.0` RPS, `p99 1.670 -> 1.658 ms`, `expand -1.41 %`).
+
 ## 0.2.0-rc.3 (2026-12-13) - Format v4 Pre-release
 
 Ships format `v4` layout revision 2 (bit-packed `EntHot` rows + 32-bit folded `DictMask`, `#47`, resolving `#32`) and faster multi-core builds with a flat open-addressing builder string table (`#48`). Full backwards compatibility with `v3` and `v4` rev-1 shards.
