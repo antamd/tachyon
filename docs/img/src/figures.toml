@@ -1,0 +1,208 @@
+# Every number drawn into the README graphics (docs/img/*.webp).
+#
+# For a new release: rerun the benchmarks (docs/benchmark.md, bench/README.md), change the values here, then run
+#   python scripts/render-graphics.py
+# Ratios ("10x smaller", "65x faster", "15x to 120x faster", "2x capacity") are computed from these values, and the
+# banner takes its numbers from [planet]. Values are drawn as given; only the bar lengths are scaled.
+
+[planet]
+# what the figures were measured on; printed in the footer
+measured = "format v3, 2026-12-08"
+shards = 220
+cpus = "0-7"
+connections = 256
+p99_limit_ms = 50
+
+# sustained capacity: highest open-loop rate with p99 <= p99_limit_ms and no errors
+[planet.cap_8gb]
+rps = 3250
+p50_ms = 1.54
+p99_ms = 10.18
+cores = 5.44
+
+[planet.cap_2gb]
+rps = 625
+p50_ms = 1.67
+cores = 1.08
+ooms = 0
+
+[planet.photon]
+version = "1.3.0"
+# Photon does not reach the lowest step with p99 <= 50 ms; drawn as "< rps_below"
+rps_below = 50
+note = "breaks at 100/s: 67% errors, 15.9 s p50"
+
+[planet.disk]
+tachyon_gib = 9.57
+photon_gb = 98.3
+
+[planet.at_1000]
+p50_ms = 0.95
+p99_ms = 7.20
+cores = 1.35
+heap_mb = 181
+
+[planet.burst]
+rps = 6500
+p50_ms = 1.86
+p99_ms = 13.31
+recovery_s = 1
+before_stall_ms = 3100
+# a shorter burst both engines got
+small_rps = 2000
+small_answered_pct = 100
+small_photon_answered_pct = 2.5
+
+[planet.cold_start]
+rps = 200
+ready_s_8gb = 9
+p50_ms_2gb = 4.20
+
+[accuracy]
+measured = "format v3, 2026-12-08"
+sealed_queries = 20292
+# columns start at this share, so the gaps stay readable
+axis_from = 65.0
+
+[[accuracy.countries]]
+name = "Austria"
+queries = 5216
+tachyon = 92.9
+photon = 85.4
+# found first with all 220 shards in one server; leave out to print "Behind in NONE"
+planet = 92.6
+
+[[accuracy.countries]]
+name = "Germany"
+queries = 5210
+tachyon = 92.5
+photon = 84.4
+planet = 92.4
+
+[[accuracy.countries]]
+name = "Greece"
+queries = 4575
+tachyon = 93.6
+photon = 90.2
+
+[[accuracy.countries]]
+name = "Japan"
+queries = 5291
+tachyon = 92.7
+photon = 79.9
+highlight = true
+
+[accuracy.engines_setup]
+region = "Germany / Bavaria"
+cap = "8 GB cap"
+cpus = "0-7"
+
+# rps is used for the "Nx faster" ratio (Tachyon's rps over each engine's); label is what is printed
+[[accuracy.engines]]
+name = "Tachyon"
+found = 92.5
+rps = 3000
+label = "≥ 3,000 req/s"
+
+[[accuracy.engines]]
+name = "Photon 1.3.0"
+found = 84.4
+rps = 100
+label = "50-100 req/s"
+
+[[accuracy.engines]]
+name = "Nominatim 5.3.3"
+found = 64.2
+rps = 200
+label = "200 req/s"
+
+[[accuracy.engines]]
+name = "Pelias"
+found = 63.6
+rps = 200
+label = "200 req/s"
+
+[[accuracy.engines]]
+name = "Typesense 30.2"
+found = 61.2
+rps = 25
+label = "< 25 req/s"
+
+[[accuracy.reverse]]
+name = "Austria"
+points = 434
+tachyon = 75.8
+photon = 56.9
+ms = 0.6
+
+[[accuracy.reverse]]
+name = "Greece"
+points = 440
+tachyon = 74.5
+photon = 60.2
+ms = 0.3
+
+[accuracy.neighbours]
+countries = 9
+queries = "AT + DE, 10,426"
+tachyon = 92.6
+photon = 84.6
+
+[architecture]
+format = "v3"
+mask_bits = 64
+bloom_bytes_per_word = 1.25
+example_input = "Hauptstr 12\nHanau"
+example_normalized = "hauptstrasse\nhanau [12]"
+example_answer = "Hauptstraße 12,\n63457 Hanau"
+# entries gathered for the example (rarest word first)
+example_gathered = 5236
+
+# `tachyon info --data de.idx --sections`, grouped
+[architecture.shard]
+country = "Germany"
+entries = 5387075
+house_numbers = 20263462
+
+[[architecture.shard.sections]]
+name = "Entries"
+# "{entries}" and "{house_numbers}" are replaced with the counts above
+note = "{entries} places, streets & POIs"
+# entry blocks, entries
+mb = 275.70
+
+[[architecture.shard.sections]]
+name = "House numbers"
+note = "{house_numbers} with OSM IDs"
+# house numbers, house osm offsets, house osm ids
+mb = 74.29
+
+[[architecture.shard.sections]]
+name = "Dict & strings"
+note = "front-coded blocks"
+# string blocks, strings, word blocks, words, word lengths, sounds
+mb = 78.55
+
+[[architecture.shard.sections]]
+name = "Postings"
+note = "rank-ordered lists"
+# posting offsets, postings, prefix keys, prefix entries
+mb = 59.25
+
+[[architecture.shard.sections]]
+name = "Polylines"
+note = "reverse & grid"
+# grid keys, grid offsets, grid, geom offsets, street lines
+mb = 59.15
+
+[[architecture.shard.sections]]
+name = "Bloom & masks"
+note = "SIMD + 2 GB RAM"
+# word masks, word pairs, word bloom
+mb = 46.40
+
+[[architecture.shard.sections]]
+name = "Places"
+note = "towns & members"
+# place offsets, places, classes, place words, place members, lang names, coverage
+mb = 28.23
