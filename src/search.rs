@@ -1059,9 +1059,14 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
             }
         }
         if !full && !kind_full && !nums.is_empty() && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
-            let partial = without_words(s, shard, p, &words, &nums, after_comma_mask, last_text, sc, memo);
-            if !partial.is_empty() {
-                return (partial, false, false);
+            let cjk = words.iter().any(|w| w.chars().any(text::is_ngram_script));
+            if !(cjk && !hits.is_empty()) {
+                let partial = without_words(s, shard, p, &words, &nums, after_comma_mask, last_text, sc, memo);
+                if hits.is_empty() {
+                    hits = partial;
+                } else if !partial.is_empty() {
+                    merge_split_hits(&mut hits, partial, p.limit);
+                }
             }
         }
         (hits, full, full && !p.typos && words.len() >= 2)

@@ -5427,3 +5427,76 @@ fn poi_landmark_importance_long_prefix_and_accessory_replacement() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cjk_prefecture_address_not_overwritten_by_without_words() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon_cjk_pref_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("jp", 0);
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 5001,
+        kind: Kind::Street,
+        names: vec!["岩村田".into()],
+        city: "佐久市".into(),
+        state: "長野県".into(),
+        postcode: "385-0022".into(),
+        lon: 138.476,
+        lat: 36.273,
+        importance: 0.10,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "jp".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 5002,
+        kind: Kind::House,
+        street: "岩村田".into(),
+        housenumber: "2208-6".into(),
+        city: "佐久市".into(),
+        state: "長野県".into(),
+        postcode: "385-0022".into(),
+        lon: 138.476,
+        lat: 36.273,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "jp".into(),
+        ..Default::default()
+    });
+    // POI whose name contains the cross-boundary prefecture+city bigram ("県佐"): previously matched by
+    // `without_words` and discarded the exact street + house number hit from `run()`.
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 5003,
+        kind: Kind::Poi,
+        names: vec!["長野県佐久児童相談所".into()],
+        street: "岩村田".into(),
+        city: "佐久市".into(),
+        state: "長野県".into(),
+        postcode: "385-0022".into(),
+        lon: 138.477,
+        lat: 36.274,
+        importance: 0.0,
+        key: "office".into(),
+        value: "government".into(),
+        cc: "jp".into(),
+        ..Default::default()
+    });
+    b.finish(&dir.join("jp.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let hits = w.search(&Query { q: "長野県佐久市岩村田2208-6".into(), limit: 5, typos: true, ..Default::default() });
+    assert!(!hits.is_empty());
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    let p0 = &v["features"][0]["properties"];
+    assert_eq!(p0["street"].as_str(), Some("岩村田"), "expected street house match first: {v}");
+    assert_eq!(p0["housenumber"].as_str(), Some("2208-6"), "expected exact house number: {v}");
+    assert_eq!(p0["osm_id"].as_u64(), Some(5002), "expected house osm_id: {v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
