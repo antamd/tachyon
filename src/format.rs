@@ -1098,6 +1098,8 @@ pub struct Shard {
     hot: Layout,
     /// the file it was opened from: path, inode, size, modification time (seconds and nanoseconds)
     pub ident: (std::path::PathBuf, u64, u64, i64, i64),
+    /// `category::tier` per class, filled on first use
+    class_tiers: std::sync::OnceLock<Vec<i8>>,
 }
 
 /// The sections every question touches: the dictionary and its masks, pairs and lengths, where postings and
@@ -1258,7 +1260,7 @@ impl Shard {
             ));
         }
         let hot = if v4 { Layout::of(&meta.hot, meta.rev).map_err(|e| format!("{}: {e}", path.display()))? } else { Layout::default() };
-        let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident };
+        let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident, class_tiers: std::sync::OnceLock::new() };
         shard.validate_tables(path)?;
         Ok(shard)
     }
@@ -1774,6 +1776,20 @@ impl Shard {
     }
     pub fn n_classes(&self) -> usize {
         cast::<u32>(self.s(Sec::ClsOff)).len().saturating_sub(1)
+    }
+    /// `category::tier` of a class.
+    pub fn class_tier(&self, id: u32) -> i8 {
+        let tiers = self.class_tiers.get_or_init(|| {
+            let strs = self.strs();
+            let (mut k, mut v) = (String::new(), String::new());
+            (0..self.n_classes() as u32)
+                .map(|c| {
+                    let class = self.class(c);
+                    crate::category::tier(strs.get(class.key, &mut k), strs.get(class.value, &mut v))
+                })
+                .collect()
+        });
+        tiers.get(id as usize).copied().unwrap_or(0)
     }
     pub fn class(&self, id: u32) -> Class<'_> {
         let off: &[u32] = cast(self.s(Sec::ClsOff));

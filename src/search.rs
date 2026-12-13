@@ -295,7 +295,8 @@ struct Scratch {
     set: IdSet,
     cands: Vec<u32>,
     near: Vec<u32>,
-    hits: Vec<(Hit, u32, u8)>,
+    /// (hit, name, kind, class tier)
+    hits: Vec<(Hit, u32, u8, i8)>,
     postcodes: PostcodeMap,
     class_ok: Vec<u8>,
     cls_cache: ClsCache,
@@ -2000,6 +2001,11 @@ fn run(
             (1, _) => 0.25,
             _ => 0.0,
         };
+        // (accessories rank lower, unless the query asks for their kind)
+        let tier = if e.kind == 2 && e.class != NONE { s.class_tier(e.class) } else { 0 };
+        if tier < 0 && !any_cls && !has_tag_filter {
+            score -= 0.2;
+        }
 
         // ---- house numbers and postcodes
         let mut num = NONE;
@@ -2244,7 +2250,7 @@ fn run(
         }
         // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
         let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
-        hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind));
+        hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind, tier));
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {
@@ -2262,10 +2268,14 @@ fn run(
             hits.len()
         );
     }
-    // Top-k selection avoids O(N log N) full sort when hundreds/thousands of candidates survive scoring;
-    // deterministic tie-breaker on `(ent, num)` matches the previous stable sort over ascending entry IDs.
-    let cmp_hit = |a: &(Hit, u32, u8), b: &(Hit, u32, u8)| {
-        b.0.score.total_cmp(&a.0.score).then_with(|| a.0.ent.cmp(&b.0.ent)).then_with(|| a.0.num.cmp(&b.0.num))
+    // Top-k selection avoids O(N log N) full sort when hundreds/thousands of candidates survive scoring.
+    // Ties: tier, then importance (entry order), then house number.
+    let cmp_hit = |a: &(Hit, u32, u8, i8), b: &(Hit, u32, u8, i8)| {
+        b.0.score
+            .total_cmp(&a.0.score)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.ent.cmp(&b.0.ent))
+            .then_with(|| a.0.num.cmp(&b.0.num))
     };
     let top_k = (p.limit.saturating_mul(4)).max(40);
     let split = if hits.len() > top_k.saturating_mul(3) {
@@ -2273,27 +2283,44 @@ fn run(
         head.sort_unstable_by(cmp_hit);
         top_k
     } else {
-        hits.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+        hits.sort_unstable_by(cmp_hit);
         hits.len()
     };
     // the same thing twice (a station's building and its platform, two pieces of one street, a town node and
-    // its boundary): once; distinct feature kinds sharing a name nearby (e.g. a street and a locality) stay separate
+    // its boundary): once; distinct feature kinds sharing a name nearby (e.g. a street and a locality) stay separate.
+    // A group led by an accessory is answered by a higher-tier member within `REPRESENT`, keeping the group's score.
+    const REPRESENT: f32 = 0.5;
     let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
-    let mut kept: Vec<(u32, u32, i32, i32, u8)> = Vec::new();
-    let mut push_dedup = |slice: &[(Hit, u32, u8)]| {
-        for &(h, name, kind) in slice {
+    // (name, 0 for a house on a street else NONE, x, y, kind, tier, index in `out`)
+    let mut kept: Vec<(u32, u32, i32, i32, u8, i8, usize)> = Vec::new();
+    let mut push_dedup = |slice: &[(Hit, u32, u8, i8)]| {
+        for &(h, name, kind, tier) in slice {
+            let full = out.len() >= p.limit;
+            // (sorted: nothing further can replace)
+            if full && out.iter().map(|o| o.score).fold(f32::MAX, f32::min) - h.score > REPRESENT {
+                break;
+            }
             let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };
-            let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
-            if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == !h.is_street_house() && near_hit(k)) {
+            let near_hit = |k: &(u32, u32, i32, i32, u8, i8, usize)| {
+                metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0
+            };
+            if let Some(k) =
+                kept.iter_mut().find(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == !h.is_street_house() && near_hit(k))
+            {
+                // (only an accessory is replaced)
+                if k.5 < 0 && tier > k.5 && out[k.6].score - h.score <= REPRESENT {
+                    out[k.6] = Hit { score: out[k.6].score, ..h };
+                    k.5 = tier;
+                }
                 continue;
             }
-            kept.push((name, if h.is_street_house() { 0 } else { NONE }, h.x, h.y, kind));
-            out.push(h);
-            if out.len() >= p.limit {
-                return true;
+            if full {
+                continue;
             }
+            kept.push((name, if h.is_street_house() { 0 } else { NONE }, h.x, h.y, kind, tier, out.len()));
+            out.push(h);
         }
-        false
+        out.len() >= p.limit
     };
     if !push_dedup(&hits[..split]) && split < hits.len() {
         hits[split..].sort_unstable_by(cmp_hit);

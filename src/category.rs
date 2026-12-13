@@ -420,6 +420,34 @@ const EXTRA_ROWS: &[ExtraRow] = &[
     ]),
 ];
 
+/// 1: a main object searched by name, -1: an accessory usually named after a nearby object, 0: neither.
+pub fn tier(key: &str, value: &str) -> i8 {
+    match (key, value) {
+        ("historic", "boundary_stone" | "milestone" | "marker") => 0,
+        ("tourism", "attraction" | "museum" | "zoo" | "theme_park" | "gallery" | "aquarium")
+        | ("historic", _)
+        | ("amenity", "place_of_worship" | "theatre" | "townhall" | "university" | "arts_centre" | "concert_hall")
+        | ("building", "cathedral" | "church" | "chapel" | "mosque" | "synagogue" | "temple" | "castle" | "palace")
+        | ("building", "public" | "government" | "civic" | "museum" | "train_station" | "stadium" | "tower")
+        | ("leisure", "park" | "stadium" | "garden")
+        | ("railway", "station")
+        | ("aeroway", "aerodrome")
+        | ("man_made", "tower" | "lighthouse" | "bridge" | "windmill") => 1,
+        ("information" | "emergency" | "entrance" | "barrier" | "advertising" | "vending" | "disused", _)
+        | ("tourism", "information")
+        | ("railway", "platform" | "stop" | "signal_box" | "signal" | "switch" | "buffer_stop" | "tram_stop" | "subway_entrance")
+        | ("public_transport", "platform" | "stop_position" | "stop_area")
+        | ("highway", "platform" | "bus_stop" | "street_lamp")
+        | ("amenity", "parking" | "parking_entrance" | "parking_space" | "bicycle_parking" | "motorcycle_parking")
+        | ("amenity", "charging_station" | "car_sharing" | "vending_machine" | "waste_basket" | "bench" | "post_box")
+        | ("amenity", "atm" | "telephone" | "recycling" | "shelter" | "fountain" | "drinking_water" | "toilets")
+        | ("shop", "ticket")
+        | ("landuse", "construction")
+        | ("man_made", "survey_point" | "flagpole" | "monitoring_station" | "street_cabinet") => -1,
+        _ => 0,
+    }
+}
+
 /// The category words of a class under a shard's languages, as written (not yet folded).
 pub fn words(key: &str, value: &str, langs: u64) -> Vec<&'static str> {
     let mut out = Vec::new();
