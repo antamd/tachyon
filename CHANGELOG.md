@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.31 (2026-12-13)
+
+Fixes live autocomplete prefix hijacking by short->long street abbreviations across all 32 languages (`#49`, works immediately on existing `v3` shards without rebuilding). Thanks to @heldchen for the clear Switzerland reproduction (`7000 Ch` / `6330 Ch` / `1660 Ch`).
+
+### Fixed
+- **Preserve live autocomplete prefixes before short->long street abbreviations (`#49`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** When the trailing query token is still being typed (`last_text` without an explicit trailing period `.`), `text::words_query` no longer destructively rewrites short->long abbreviations (`ch -> chemin`, `str -> strasse`, `dr -> doktor`, `st -> sankt`, `ul -> ulica`, `os -> osiedle`, etc.). Instead, `expand_inner` and `World::guess` preserve `dict.prefix_range(w)` for literal prefix matches (`7000 Ch -> Chur`, `6330 Ch -> Cham`, `1660 Ch -> Château-d'Oex`, `01067 Dr -> Dresden`, `70173 St -> Stuttgart`, `18439 Str -> Stralsund`) while adding `text::short_abbr_expansion` (and custom `--street-synonyms`) alongside for non-prefix abbreviations (`Berlin Hbf -> Hauptbahnhof`, `3100 St -> Sankt Pölten`) and multi-word street kinds (`Mariahilfer Str -> Straße`). Non-last abbreviations (`Ch du Bisse`, `Novosibirsk, ul. Lenina, 12`) and explicit dots (`7000 Ch.`) expand unchanged.
+
+### Verification
+- **Tests & Clippy:** `106/106` tests passing (`53` unit + `53` integration, including `trailing_prefix_not_hijacked_by_short_street_abbreviations`), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`):** `DE view-8` improved `+2` (`half typed` `198 -> 200 / 220`, MRR `+0.0014`); `AT` and `GR` `0` regressions.
+
 ## 0.1.30 (2026-12-12)
 
 Promoted `--name-langs` translations and `name`/`primary`/`name:<xx>` `--extra-names` entries to first-class primary ranking weight (on par with `name:en`/`de`/`fr`/`it`) without changing the `v3` binary shard format, plus localized `&lang=<xx>` display names and `&debug=1` field reporting (`#46`). Thanks to @KozinV for diagnosing the gap via `&debug=1`.

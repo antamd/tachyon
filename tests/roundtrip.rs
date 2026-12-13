@@ -3863,3 +3863,182 @@ fn name_langs_and_promoted_extra_names_get_primary_ranking_weight() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trailing_prefix_not_hijacked_by_short_street_abbreviations() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-issue49", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut ch = Builder::new("ch", text::country_langs("ch"));
+    ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Chur".into()],
+        postcode: "7000".into(),
+        lon: 9.5329,
+        lat: 46.8499,
+        importance: 0.65,
+        key: "place".into(),
+        value: "town".into(),
+        cc: "ch".into(),
+        ..Default::default()
+    });
+    ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 2,
+        kind: Kind::Place,
+        names: vec!["Cham".into()],
+        postcode: "6330".into(),
+        lon: 8.4636,
+        lat: 47.1821,
+        importance: 0.55,
+        key: "place".into(),
+        value: "town".into(),
+        cc: "ch".into(),
+        ..Default::default()
+    });
+    ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 3,
+        kind: Kind::Place,
+        names: vec!["Château-d'Oex".into()],
+        postcode: "1660".into(),
+        lon: 7.1361,
+        lat: 46.4733,
+        importance: 0.48,
+        key: "place".into(),
+        value: "village".into(),
+        cc: "ch".into(),
+        ..Default::default()
+    });
+    ch.add(&Place {
+        osm_type: b'W',
+        osm_id: 4,
+        kind: Kind::Street,
+        names: vec!["Chemin du Bisse".into()],
+        city: "Nendaz".into(),
+        postcode: "1997".into(),
+        lon: 7.304,
+        lat: 46.188,
+        importance: 0.35,
+        key: "highway".into(),
+        value: "path".into(),
+        cc: "ch".into(),
+        ..Default::default()
+    });
+    ch.finish(&dir.join("ch.idx"), "test").unwrap();
+
+    let mut de = Builder::new("de", text::country_langs("de"));
+    de.add(&Place {
+        osm_type: b'N',
+        osm_id: 10,
+        kind: Kind::Place,
+        names: vec!["Dresden".into()],
+        postcode: "01067".into(),
+        lon: 13.7373,
+        lat: 51.0504,
+        importance: 0.75,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    de.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::Place,
+        names: vec!["Stuttgart".into()],
+        postcode: "70173".into(),
+        lon: 9.1829,
+        lat: 48.7758,
+        importance: 0.76,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    de.add(&Place {
+        osm_type: b'N',
+        osm_id: 12,
+        kind: Kind::Place,
+        names: vec!["Sankt Augustin".into()],
+        postcode: "53757".into(),
+        lon: 7.186,
+        lat: 50.77,
+        importance: 0.55,
+        key: "place".into(),
+        value: "town".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    de.add(&Place {
+        osm_type: b'N',
+        osm_id: 13,
+        kind: Kind::Poi,
+        names: vec!["Berlin Hauptbahnhof".into()],
+        city: "Berlin".into(),
+        postcode: "10557".into(),
+        lon: 13.3695,
+        lat: 52.5251,
+        importance: 0.65,
+        key: "railway".into(),
+        value: "station".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    de.add(&Place {
+        osm_type: b'W',
+        osm_id: 14,
+        kind: Kind::Street,
+        names: vec!["Doktorstraße".into()],
+        city: "München".into(),
+        postcode: "80331".into(),
+        lon: 11.576,
+        lat: 48.137,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    de.add(&Place {
+        osm_type: b'W',
+        osm_id: 15,
+        kind: Kind::Street,
+        names: vec!["Mariahilfer Straße".into()],
+        city: "Berlin".into(),
+        postcode: "10115".into(),
+        lon: 13.38,
+        lat: 52.53,
+        importance: 0.40,
+        key: "highway".into(),
+        value: "tertiary".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    de.finish(&dir.join("de.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let top_name = |q: &str| -> String {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "expected hits for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+        v["features"][0]["properties"]["name"].as_str().unwrap_or("").to_string()
+    };
+
+    assert_eq!(top_name("7000 Ch"), "Chur");
+    assert_eq!(top_name("6330 Ch"), "Cham");
+    assert_eq!(top_name("1660 Ch"), "Château-d'Oex");
+    assert_eq!(top_name("Ch du Bisse"), "Chemin du Bisse");
+    assert_eq!(top_name("7000 Ch."), "Chemin du Bisse");
+    assert_eq!(top_name("01067 Dr"), "Dresden");
+    assert_eq!(top_name("70173 St"), "Stuttgart");
+    assert_eq!(top_name("53757 St"), "Sankt Augustin");
+    assert_eq!(top_name("Berlin Hbf"), "Berlin Hauptbahnhof");
+    assert_eq!(top_name("Mariahilfer Str"), "Mariahilfer Straße");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
