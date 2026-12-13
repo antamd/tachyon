@@ -310,6 +310,8 @@ const NAME_IT: u8 = 5;
 // Slots 6..=17 map directly to `Sec::LangNames` codes 4..=15 (`code = slot - 2`) so `--name-langs`
 // translations sort ahead of generic `alt_name`/`old_name` (`NAME_OTHER`) and never get truncated.
 const NAME_OTHER: u8 = 20;
+/// translated name not kept, only counted
+const NAME_UNKEPT: u8 = 21;
 fn name_slot(k: &str) -> u8 {
     match k {
         "name" => NAME,
@@ -327,6 +329,9 @@ fn name_slot(k: &str) -> u8 {
                 }
                 if l.ends_with("-Latn") || l.ends_with("_rm") {
                     return NAME_OTHER;
+                }
+                if (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()) {
+                    return NAME_UNKEPT;
                 }
             }
             0
@@ -378,8 +383,9 @@ fn addr_slot(k: &str) -> u8 {
     }
 }
 
+/// Kept names, and the number of skipped translations.
 #[derive(Default)]
-struct Names(Vec<(u8, String)>);
+struct Names(Vec<(u8, String)>, u8);
 impl<'de> Deserialize<'de> for Names {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Names, D::Error> {
         struct V;
@@ -388,8 +394,17 @@ impl<'de> Deserialize<'de> for Names {
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("names")
             }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Names, A::Error> {
-                picked(map, name_slot).map(Names)
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Names, A::Error> {
+                let mut out = Names::default();
+                while let Some(k) = map.next_key_seed(KeySeed(name_slot))? {
+                    if k == 0 || k == NAME_UNKEPT {
+                        out.1 = out.1.saturating_add((k == NAME_UNKEPT) as u8);
+                        map.next_value::<IgnoredAny>()?;
+                    } else if let Text::S(s) = map.next_value::<Text>()? {
+                        out.0.push((k, s));
+                    }
+                }
+                Ok(out)
             }
         }
         d.deserialize_map(V)
@@ -633,6 +648,10 @@ fn place(mut p: RawPlace) -> Option<Place> {
     let mut lang_names: Vec<(u8, String)> = Vec::new();
     // the local name first, then every other name
     p.name.0.sort_by_key(|x| x.0);
+    // (translations that differ from the local name)
+    let local = p.name.0.iter().find(|x| x.0 == NAME).map(|x| x.1.trim());
+    let translated = p.name.1 as usize
+        + p.name.0.iter().filter(|x| (NAME_EN..=PROMOTED_LANG_CODE + 2).contains(&x.0) && !x.1.trim().is_empty() && Some(x.1.trim()) != local).count();
     for (slot, v) in p.name.0 {
         if slot == NAME_EN {
             name_en = v.clone();
@@ -789,6 +808,9 @@ fn place(mut p: RawPlace) -> Option<Place> {
                 if p.extra.wikidata {
                     imp = imp.max(0.11);
                 }
+            } else if kind == Kind::Poi {
+                // (landmarks whose Wikipedia link sits on another object get no importance from Photon)
+                imp = imp.max(crate::build::landmark_importance(translated, p.extra.wikidata));
             }
             imp
         },
