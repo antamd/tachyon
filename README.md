@@ -159,7 +159,7 @@ tachyon build --pbf austria-latest.osm.pbf --cc at --out shards
 5. **Simplified street polylines.** Streets store compact polylines indexed across grid cells for accurate, sub-millisecond `/reverse` lookups along long roads.
 6. **Zero-downtime hot-swap.** Drop fresh `.idx` files into `--data`. Tachyon detects changes within 30 seconds, warms only the new shards within available headroom, and swaps them in atomically without a restart.
 
-Supported query types include abbreviations (`Mariahilfer Str 120`, `350 N State St`, `350 NW Glisan St`, `Pje`, `Gral`), compound and half-hyphenated words (`mariahilferstrasse`, `Maria Theresienstraße`, `Franz Josefskai`), spaced house-number letters and unit suffixes (`Mariahilfer Str 12 a`, `DEPTO 503`, `TOP 5`), lettered, locality-qualified and Excel leading-zero postcodes (`SW1A 1AA`, `1012 AB`, `9490 Vaduz`, `7980 -> 07980`), trailing country qualifiers (`Cambridge, UK`, `Dubai, UAE`), bilingual slash names (`San Sebastian`), global landmarks without a map position (`Eiffel Tower`, `Colosseum`, `Central Park`), live prefixes (`stephansp`), typos (`Innsbruk`, `Lisbn`), German phonetics (`Daliastraße`), house number ranges (`Hauptstraße 14`), POI categories (`Apotheke`, `pharmacy`), cross-script transliteration (`athina`, `beograd`) and Japanese block addresses (`丸の内1-9-1`, `東京タ`). House-number hits preserve OpenStreetMap `osm_type` and `osm_id` alongside places, streets and POIs.
+Supported query types include street-type abbreviations across 40 languages (`Mariahilfer Str 120`, `350 N State St`, `350 NW Glisan St`, `Pje`, `Gral`, `ul. Floriańska`, `ул. Садовая`, `Váci u.`, `Jl. Sudirman`, `İstiklal Cad.`, plus custom `--street-synonyms <file.tsv>`), compound and half-hyphenated words (`mariahilferstrasse`, `Maria Theresienstraße`, `Franz Josefskai`), spaced house-number letters and unit suffixes (`Mariahilfer Str 12 a`, `DEPTO 503`, `TOP 5`), international postcodes (`SW1A 1AA`, `1012 AB`, `K1A 0A2`, `D02 X285`, `31-019`, `1100-053`, `01310-100`, `110 00`, `9490 Vaduz`, `7980 -> 07980`), trailing country qualifiers (`Cambridge, UK`, `Dubai, UAE`), bilingual slash names (`San Sebastian`), global landmarks without a map position (`Eiffel Tower`, `Colosseum`, `Central Park`), live prefixes (`stephansp`), typos (`Innsbruk`, `Lisbn`), German phonetics (`Daliastraße`), house number ranges (`Hauptstraße 14`), opt-in house-number interpolation (`?interpolate=1`), multilingual POI categories across 10 languages (`Apotheke`, `pharmacy`, `boulangerie`, `farmacia`, `apotheek`, `apteka`, `аптека`, `eczane`), cross-script transliteration (`athina`, `beograd`) and Japanese block addresses (`丸の内1-9-1`, `東京タ`). House-number hits preserve OpenStreetMap `osm_type` and `osm_id` alongside places, streets and POIs.
 
 Full binary specification: [docs/format.md](docs/format.md). Data sources and build pipeline: [docs/pipeline.md](docs/pipeline.md).
 
@@ -173,9 +173,10 @@ Point any existing Photon client at Tachyon without changing request or response
 
 | Endpoint | Key parameters | What it returns |
 | --- | --- | --- |
-| `GET /api` | `q`, `lat`, `lon`, `zoom`, `limit`, `lang` (`en`, `de`, `fr`, `it`), `bbox`, `osm_tag`, `layer`, `session`, `debug=1` | Photon GeoJSON (`Accept-Encoding: gzip` cuts wire size by ~75 %). `X-Shards` lists queried shards; `debug=1` adds per-hit match and score diagnostics. |
+| `GET /api` | `q`, `lat`, `lon`, `zoom`, `limit`, `lang` (`en`, `de`, `fr`, `it`), `bbox`, `osm_tag`, `layer`, `session`, `interpolate=1`, `debug=1` | Photon GeoJSON (`Accept-Encoding: gzip` cuts wire size by ~75 %). `X-Shards` lists queried shards; `interpolate=1` estimates missing house numbers linearly between same-parity neighbors (`"interpolated":true`); `debug=1` adds per-hit match and score diagnostics. |
 | `GET /reverse` | `lon`, `lat`, `limit`, `radius` (km, default `1.0`, clamped `0.01`-`5.0`), `lang`, `osm_tag`, `layer` (including `layer=address` for house numbers only, default `limit=50`, max `500`) | Nearest house, POI, street or place in Photon GeoJSON. |
-| `GET /structured` | `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `countrycode`, `lat`, `lon`, `limit`, `lang`, `osm_tag`, `layer`, `debug=1` | Structured address lookup in Photon GeoJSON (`debug=1` adds match diagnostics). |
+| `GET /structured` | `street`, `housenumber`, `postcode`, `city`, `district`, `county`, `state`, `countrycode`, `lat`, `lon`, `limit`, `lang`, `osm_tag`, `layer`, `interpolate=1`, `debug=1` | Structured address lookup in Photon GeoJSON (`interpolate=1` enables house-number interpolation; `debug=1` adds match diagnostics). |
+| `POST /batch` | JSON array (up to 100 items, max 64 KB body) of `{q, lon, lat, zoom, limit, lang, bbox, layer, osm_tag, interpolate}` or `{reverse: true, lon, lat, radius, limit, lang}` | JSON array of Photon GeoJSON FeatureCollections in request order. |
 | `GET /status` | none | Service status and newest shard `import_date`. |
 | `GET /health` | none | `503` while hot sections warm, `200` once ready, with shard list and recent latency percentiles. |
 | `GET /metrics` | none | Prometheus counters and histograms (`tachyon_requests_total`, per-stage CPU seconds, shed counts, shard hits). Keep internal behind your reverse proxy. |
@@ -198,13 +199,21 @@ Point any existing Photon client at Tachyon without changing request or response
 
 | Command | Purpose |
 | --- | --- |
-| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--register-at`, `--name-langs <codes>`, and `--extra-names <file>`. |
+| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--profile full\|mobile\|address`, `--state <names>`, `--register [cc:]<path>`, `--register-dir <dir>` ([docs/registers.md](docs/registers.md)), `--register-at`, `--name-langs <codes>`, `--extra-names <file>`, and `--street-synonyms <file>`. |
 | `tachyon serve` | Run the HTTP server with automatic 30-second hot-swap detection on `--data`. |
-| `tachyon query` | Run one forward query from the terminal (`--data`, `--at lon,lat`, `--zoom`, `--limit`, `--json`, `--debug`). |
+| `tachyon query` | Run one forward query from the terminal (`--data`, `--at lon,lat`, `--zoom`, `--limit`, `--json`, `--interpolate`, `--debug`). |
 | `tachyon reverse` | Run one reverse lookup from the terminal (`--data`, `--at lon,lat`). |
+| `tachyon batch` | Geocode a CSV/TSV file or stdin in parallel across mmap'd shards (`--in`, `--out`, `--col`, `--lon-col`, `--lat-col`, `--sep`, `--threads`, `--interpolate`, `--reverse`). |
 | `tachyon info` | Print shard counts, data dates, disk sizes and (`--sections`) per-section breakdown. |
 | `tachyon check` | Run a tab-separated expectation file against local shards (`--expect <file>`). |
 | `tachyon load` | Built-in HTTP load generator (`--at host:port`, `--paths` or `--schedule`). |
+
+### Embedded library & offline mobile/desktop profiles (v4)
+
+Tachyon compiles without Unix-only dependencies on Linux, macOS, Windows, iOS and Android:
+
+- **Compact shard profiles:** `tachyon build --profile mobile` drops minor micro-POIs (benches, trash bins) and optional indexes while keeping every place, street, house number, navigation POI and reverse street polyline (~43 % smaller shards; `--profile address` drops POIs entirely). Add `--state <name>` to build single-state or regional offline packs.
+- **C-ABI library (`--features ffi`):** Builds `libtachyon` (`cdylib` / `staticlib`) matching [include/tachyon.h](include/tachyon.h) (`tachyon_open`, `tachyon_reload`, `tachyon_search`, `tachyon_reverse`, `tachyon_info`, `tachyon_string_free`, `tachyon_close`) so mobile and desktop map apps can embed offline search in-process with zero HTTP overhead and hot-reload downloaded country packs.
 
 ---
 

@@ -31,8 +31,11 @@ services:
             world|index|[a-z][a-z]) ;;
             *) echo "Invalid shard: $$raw" >&2; exit 1 ;;
           esac
-          TAG="v3-$$cc"
-          MANIFEST=$$(curl -fsSL -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}")
+          TAG="v4-$$cc"
+          if ! MANIFEST=$$(curl -fsSL -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}" 2>/dev/null); then
+            TAG="v3-$$cc"
+            MANIFEST=$$(curl -fsSL -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}")
+          fi
           printf '%s' "$$MANIFEST" | tr -d '\n\r' | awk -F'"digest":"sha256:' '{
             for (i = 2; i <= NF; i++) {
               d = $$i; sub(/".*$$/, "", d)

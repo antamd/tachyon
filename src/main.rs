@@ -1,14 +1,17 @@
 //! tachyon: a geocoder for the whole world that runs on a small server.
 //!
 //!   tachyon build --dump <photon dump .jsonl or .jsonl.zst, or - for stdin> --out <dir> [--only at,de] [--world]
+//!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
 //!   tachyon build --pbf <extract.osm.pbf> --cc <country code> --out <dir>
-//!                 [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads 4] [--stamp <text>]
+//!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads <cores - 2>] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
-//!                 [--txt-separator tab] [--txt-mapping map.json] [--register-at <dir>]
+//!                 [--txt-separator tab] [--txt-mapping map.json] [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
 //!                 [--warm at,de | --no-warm] [--queue-ms 250] [--answer-cache-mb 0]
-//!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--repeat 5] <words...>
+//!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--interpolate] [--repeat 5] <words...>
 //!   tachyon reverse --data <dir or shard> --at lon,lat
+//!   tachyon batch --data <dir or shard> --in <file.csv|file.tsv|-> --out <out.csv|-> [--col q] [--lon-col lon] [--lat-col lat]
+//!                 [--sep auto|comma|tab|semicolon] [--lang en] [--threads 4] [--interpolate] [--reverse] [--radius-km 1.0]
 //!   tachyon check --data <dir or shard> --expect <file>   exit 1 unless every line's first answer is as expected
 //!   tachyon load  --at host:port --paths <file> --clients 8 --seconds 10   a load generator for the benchmark
 //!   tachyon load  --at host:port --schedule <file> --out <file> [--connections 256] [--give-up-ms 10000] [--session]
@@ -19,7 +22,7 @@
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use tachyon::build::{number_batch, Builder, Kind, LocalBatch, Place};
-use tachyon::{dump, format, load, osm, register_at, search, serve, text, txt, world};
+use tachyon::{batch, dump, format, load, osm, register, register_at, search, serve, text, txt, world};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -29,6 +32,21 @@ static FRESH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new())
 
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned())
+}
+fn args_all(args: &[String], k: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == k {
+            if let Some(v) = args.get(i + 1) {
+                out.push(v.clone());
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 fn flag(args: &[String], k: &str) -> bool {
     args.iter().any(|a| a == k)
@@ -209,18 +227,32 @@ fn country_arg(args: &[String], source: &str) -> String {
     cc
 }
 
-/// Reads the Austrian address register into the builder when `--register-at` is given; no other country
-/// has a register here.
-fn add_register(b: &mut Builder, dir: Option<&String>) {
-    let Some(dir) = dir.filter(|_| b.cc == "at") else { return };
-    match register_at::read(Path::new(dir), |s| b.add_register_street(s)) {
-        Ok(d) => {
-            b.sources.push(format!("Österreichisches Adressregister, BEV (CC BY 4.0), {d}"));
-            eprintln!("at: register of {d}: {} streets, {} house numbers", b.stats.register_streets, b.stats.register_numbers);
+/// Reads any configured official address registers matching `b.cc` into the builder.
+fn add_registers(b: &mut Builder, regs: &[register::RegisterSpec]) {
+    let cc = b.cc.clone();
+    for spec in regs {
+        if !spec.matches_cc(&cc) {
+            continue;
         }
-        Err(e) => {
-            eprintln!("at: the register: {e}");
-            std::process::exit(1)
+        match register::read(&spec.path, &cc, |s| b.add_register_street(s)) {
+            Ok(info) => {
+                if info.numbers > 0 {
+                    if !b.sources.iter().any(|s| s == &info.source_label) {
+                        b.sources.push(info.source_label.clone());
+                    }
+                    eprintln!(
+                        "{}: register {}: {} streets, {} house numbers",
+                        b.cc,
+                        spec.path.display(),
+                        info.streets,
+                        info.numbers
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("{}: register {}: {e}", b.cc, spec.path.display());
+                std::process::exit(1)
+            }
         }
     }
 }
@@ -288,9 +320,93 @@ fn build(args: &[String]) {
         }
     }
     let out = PathBuf::from(arg(args, "--out").expect("--out <dir>"));
+    // (--format 3: shards a server before format 4 can read)
+    match arg(args, "--format").as_deref() {
+        None if flag(args, "--format") => {
+            eprintln!("--format needs a value (3, 4, or 4.1)");
+            std::process::exit(2)
+        }
+        None | Some("4") => {}
+        Some("3") => tachyon::build::FORMAT.store(3, std::sync::atomic::Ordering::Relaxed),
+        // (format 4 in its first layout, before its hot rows were bit-packed: what v0.2.0-rc.1 writes)
+        Some("4.1") => tachyon::build::REV.store(1, std::sync::atomic::Ordering::Relaxed),
+        Some(v) => {
+            eprintln!("--format {v}: expected 3, 4, or 4.1");
+            std::process::exit(2)
+        }
+    }
+    // (--profile mobile|light|address: compact shards for offline mobile apps, Pi, or low-RAM servers)
+    let mut opts = match arg(args, "--profile").as_deref() {
+        None if flag(args, "--profile") => {
+            eprintln!("--profile needs a value (full, mobile, light, or address)");
+            std::process::exit(2)
+        }
+        None | Some("full") => tachyon::build::BuildOptions::full(),
+        Some("mobile" | "light") => tachyon::build::BuildOptions::mobile(),
+        Some("address") => tachyon::build::BuildOptions::address(),
+        Some(v) => {
+            eprintln!("--profile {v}: expected full, mobile, light, or address");
+            std::process::exit(2)
+        }
+    };
+    if flag(args, "--no-house-osm") {
+        opts.house_osm = false;
+    }
+    if flag(args, "--no-sounds") {
+        opts.sounds = false;
+    }
+    if flag(args, "--no-word-pairs") {
+        opts.word_pairs = false;
+    }
+    if flag(args, "--no-geom") {
+        opts.geom = false;
+    }
+    if flag(args, "--no-houses") {
+        opts.houses = false;
+    }
+    if flag(args, "--no-pois") {
+        opts.poi_mode = tachyon::build::PoiMode::None;
+    }
+    if flag(args, "--no-osm-ids") {
+        opts.keep_osm_id = false;
+    }
+    tachyon::build::set_default_options(opts);
+    let states: Option<Vec<String>> = arg(args, "--state").map(|s| {
+        s.split(',').map(|x| text::fold(x.trim())).filter(|x| !x.is_empty()).collect()
+    });
+    if states.is_none() && flag(args, "--state") {
+        eprintln!("--state needs a comma-separated list of state names");
+        std::process::exit(2)
+    }
+    let state_matches = |p: &Place, states: &[String]| -> bool {
+        if !p.state.is_empty() && states.iter().any(|s| text::fold(&p.state) == *s) {
+            return true;
+        }
+        p.kind == tachyon::build::Kind::Place
+            && matches!(p.atype.as_str(), "state" | "country")
+            && p.names.iter().any(|n| states.iter().any(|s| text::fold(n) == *s))
+    };
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
-    let register_at = arg(args, "--register-at");
+    let mut registers: Vec<register::RegisterSpec> = Vec::new();
+    if let Some(dir) = arg(args, "--register-at") {
+        registers.push(register::RegisterSpec { cc: Some("at".into()), path: PathBuf::from(dir) });
+    }
+    for raw in args_all(args, "--register") {
+        registers.push(register::RegisterSpec::parse(&raw));
+    }
+    if let Some(dir) = arg(args, "--register-dir") {
+        match register::scan_dir(Path::new(&dir)) {
+            Ok(found) => registers.extend(found),
+            Err(e) => {
+                eprintln!("--register-dir {dir}: {e}");
+                std::process::exit(1)
+            }
+        }
+    } else if flag(args, "--register-dir") {
+        eprintln!("--register-dir needs a directory path");
+        std::process::exit(2)
+    }
     let stamp = arg(args, "--stamp").unwrap_or_default();
     let name_langs: Vec<String> = if let Some(l) = arg(args, "--name-langs") {
         let raw: Vec<String> = l.split(',').map(str::to_string).collect();
@@ -331,7 +447,11 @@ fn build(args: &[String]) {
     } else {
         None
     };
-    let threads: usize = arg(args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
+    // (by default all cores but two, which the builders and the thread handing them batches in order need)
+    let threads: usize = arg(args, "--threads")
+        .and_then(|t| t.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)));
     if let Some(pbf) = arg(args, "--pbf") {
         let cc = country_arg(args, "--pbf <extract.osm.pbf>");
         let t = Instant::now();
@@ -342,7 +462,7 @@ fn build(args: &[String]) {
         }
         b.sources.push("OpenStreetMap (ODbL), read from the raw extract".into());
         b.data_date = stamp.clone();
-        add_register(&mut b, register_at.as_ref());
+        add_registers(&mut b, &registers);
         let langs = dump::NAME_LANGS.get().cloned().unwrap_or_default();
         let st = osm::read(
             Path::new(&pbf),
@@ -354,6 +474,11 @@ fn build(args: &[String]) {
                 if cc == "at" && p.city == "Wien" {
                     if let Some(d) = register_at::wien_district(&p.postcode) {
                         p.district = d.to_string();
+                    }
+                }
+                if let Some(ref st) = states {
+                    if !state_matches(&p, st) {
+                        return;
                     }
                 }
                 b.add(&p)
@@ -408,7 +533,7 @@ fn build(args: &[String]) {
         let label = if table == "-" { "stdin" } else { table.as_str() };
         b.sources.push(format!("delimited text table {label} (the table's own licence)"));
         b.data_date = stamp.clone();
-        add_register(&mut b, register_at.as_ref());
+        add_registers(&mut b, &registers);
         // An explicit separator wins; otherwise the extension picks tab for .tsv/.tab and the first line is sniffed.
         let delimiter = separator.or_else(|| match Path::new(&table).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
             Some("tsv" | "tab") => Some(b'\t'),
@@ -425,7 +550,14 @@ fn build(args: &[String]) {
                 }
             }
         };
-        let st = match txt::read(input, delimiter, &mapping, &cc, |p| b.add(&p)) {
+        let st = match txt::read(input, delimiter, &mapping, &cc, |p| {
+            if let Some(ref st) = states {
+                if !state_matches(&p, st) {
+                    return;
+                }
+            }
+            b.add(&p);
+        }) {
             Ok(st) => st,
             Err(e) => {
                 // a malformed table is the user's data, not a bug: say what is wrong and stop
@@ -509,6 +641,7 @@ fn build(args: &[String]) {
     // On the reading threads (DuckDB's morsels): everything about a place that needs no other place, numbering
     // included. Here, in the dump's order: the batches go to their shard's builder.
     let only = &only;
+    let states = &states;
     let map = |events: Vec<dump::Event>| -> Mapped {
         let mut m = Mapped { pieces: Vec::new(), world: None, places: 0 };
         let (mut shard_cc, mut shard, mut world_places) = (String::new(), Vec::new(), Vec::new());
@@ -531,6 +664,11 @@ fn build(args: &[String]) {
             p.cc = sanitize_cc(&p.cc);
             if only.as_ref().is_some_and(|o| !o.contains(&p.cc)) {
                 continue;
+            }
+            if let Some(st) = states.as_deref() {
+                if !state_matches(&p, st) {
+                    continue;
+                }
             }
             if p.cc == "at" && p.city == "Wien" {
                 if let Some(d) = register_at::wien_district(&p.postcode) {
@@ -605,7 +743,7 @@ fn build(args: &[String]) {
                 if let Some(c) = countries.get(&cc) {
                     b.countries.insert(cc.clone(), c.clone());
                 }
-                add_register(&mut b, register_at.as_ref());
+                add_registers(&mut b, &registers);
                 let (out, stamp, ended) = (out.clone(), stamp.clone(), Ended(ended_tx.clone()));
                 cur = Some((
                     cc.clone(),
@@ -739,7 +877,7 @@ fn main() {
                     s.meta.data_date
                 );
                 if flag(&args, "--sections") {
-                    const NAMES: [&str; 35] = [
+                    const NAMES: [&str; 39] = [
                         "",
                         "meta",
                         "string blocks",
@@ -775,6 +913,10 @@ fn main() {
                         "adm lang names",
                         "house osm offsets",
                         "house osm ids",
+                        "entry hot rows",
+                        "entry hot offsets",
+                        "entry cold records",
+                        "entry cold offsets",
                     ];
                     for (id, len) in s.section_sizes() {
                         println!("    {:16} {:>10.2} MB", NAMES[id as usize], len as f64 / 1e6);
@@ -798,7 +940,7 @@ fn main() {
                     i += 2;
                     continue;
                 }
-                if !matches!(args[i].as_str(), "--json" | "--debug") {
+                if !matches!(args[i].as_str(), "--json" | "--debug" | "--interpolate") {
                     q.push(args[i].clone());
                 }
                 i += 1;
@@ -812,6 +954,7 @@ fn main() {
                 typos: true,
                 zoom: arg(&args, "--zoom").and_then(|v| v.parse().ok()),
                 filter: None,
+                interpolate: flag(&args, "--interpolate"),
             };
             let mut took = std::time::Duration::MAX;
             let mut hits = Vec::new();
@@ -889,6 +1032,7 @@ fn main() {
                     typos: true,
                     zoom: None,
                     filter: None,
+                    interpolate: false,
                 };
                 let first = w.search(&p).first().map(|h| line(&w, h)).unwrap_or_default();
                 let ok = text::fold(&first).contains(&text::fold(f[2]));
@@ -899,8 +1043,53 @@ fn main() {
             }
             std::process::exit(if bad > 0 { 1 } else { 0 });
         }
+        "batch" => {
+            let w = open();
+            let input = arg(&args, "--in").unwrap_or_else(|| "-".into());
+            let output = arg(&args, "--out").unwrap_or_else(|| "-".into());
+            let sep = match arg(&args, "--sep").as_deref() {
+                None | Some("auto") => None,
+                Some("comma" | ",") => Some(b','),
+                Some("tab" | "tsv" | "\\t") => Some(b'\t'),
+                Some("semicolon" | ";") => Some(b';'),
+                Some(other) => {
+                    eprintln!("unknown --sep {other:?} (use auto, comma, tab, or semicolon)");
+                    std::process::exit(2);
+                }
+            };
+            let opts = batch::BatchOpts {
+                col: arg(&args, "--col"),
+                lon_col: arg(&args, "--lon-col"),
+                lat_col: arg(&args, "--lat-col"),
+                sep,
+                lang: arg(&args, "--lang").unwrap_or_default(),
+                threads: arg(&args, "--threads").and_then(|v| v.parse().ok()).unwrap_or(0),
+                interpolate: flag(&args, "--interpolate"),
+                reverse: flag(&args, "--reverse"),
+                radius_km: arg(&args, "--radius-km").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            };
+            match batch::run_files(&w, &input, &output, &opts) {
+                Ok(st) => {
+                    let pct = if st.rows > 0 { st.matched as f64 * 100.0 / st.rows as f64 } else { 0.0 };
+                    let rps = if st.elapsed_secs > 0.0 { st.rows as f64 / st.elapsed_secs } else { 0.0 };
+                    eprintln!(
+                        "batch: {} rows, {} matched ({:.1}%){}, {:.0} rows/s in {:.2} s",
+                        st.rows,
+                        st.matched,
+                        pct,
+                        if st.interpolated > 0 { format!(", {} interpolated", st.interpolated) } else { String::new() },
+                        rps,
+                        st.elapsed_secs
+                    );
+                }
+                Err(e) => {
+                    eprintln!("batch: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {
-            eprintln!("tachyon build | serve | query | reverse | check | info   (see the README)");
+            eprintln!("tachyon build | serve | query | reverse | batch | check | info   (see the README)");
             std::process::exit(2);
         }
     }
@@ -915,6 +1104,8 @@ fn line(w: &world::World, h: &search::Hit) -> String {
         if let Some(n) = s.num(&e, h.num) {
             out = format!("{out} {}", n.0);
         }
+    } else if h.interp != 0 {
+        out = format!("{out} ~{}", h.interp);
     }
     let class = s.class(e.class);
     let mut parts = vec![s.str(e.postcode).unwrap_or_default()];

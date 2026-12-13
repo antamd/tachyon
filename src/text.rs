@@ -8,49 +8,88 @@
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
-pub const DE: u32 = 1;
-pub const EN: u32 = 2;
-pub const FR: u32 = 4;
-pub const NL: u32 = 8;
-pub const ES: u32 = 16;
-pub const PT: u32 = 32;
-pub const IT: u32 = 64;
-pub const PL: u32 = 128;
-pub const CS: u32 = 256;
-pub const SK: u32 = 512;
-pub const RU: u32 = 1024;
-pub const UK: u32 = 2048;
-pub const KK: u32 = 4096;
-pub const TR: u32 = 8192;
-pub const BG: u32 = 16384;
-pub const YU: u32 = 32768;
-pub const RO: u32 = 1 << 16;
-pub const HU: u32 = 1 << 17;
-pub const EL: u32 = 1 << 18;
-pub const SV: u32 = 1 << 19;
-pub const NO: u32 = 1 << 20;
-pub const DA: u32 = 1 << 21;
-pub const FI: u32 = 1 << 22;
-pub const LT: u32 = 1 << 23;
-pub const LV: u32 = 1 << 24;
-pub const ET: u32 = 1 << 25;
-pub const ID: u32 = 1 << 26;
-pub const VI: u32 = 1 << 27;
-pub const AR: u32 = 1 << 28;
-pub const HE: u32 = 1 << 29;
-pub const UZ: u32 = 1 << 30;
-pub const AZ: u32 = 1 << 31;
+pub const DE: u64 = 1 << 0;
+pub const EN: u64 = 1 << 1;
+pub const FR: u64 = 1 << 2;
+pub const NL: u64 = 1 << 3;
+pub const ES: u64 = 1 << 4;
+pub const PT: u64 = 1 << 5;
+pub const IT: u64 = 1 << 6;
+pub const PL: u64 = 1 << 7;
+pub const CS: u64 = 1 << 8;
+pub const SK: u64 = 1 << 9;
+pub const RU: u64 = 1 << 10;
+pub const UK: u64 = 1 << 11;
+pub const KK: u64 = 1 << 12;
+pub const TR: u64 = 1 << 13;
+pub const BG: u64 = 1 << 14;
+pub const YU: u64 = 1 << 15;
+pub const RO: u64 = 1 << 16;
+pub const HU: u64 = 1 << 17;
+pub const EL: u64 = 1 << 18;
+pub const SV: u64 = 1 << 19;
+pub const NO: u64 = 1 << 20;
+pub const DA: u64 = 1 << 21;
+pub const FI: u64 = 1 << 22;
+pub const LT: u64 = 1 << 23;
+pub const LV: u64 = 1 << 24;
+pub const ET: u64 = 1 << 25;
+pub const ID: u64 = 1 << 26;
+pub const VI: u64 = 1 << 27;
+pub const AR: u64 = 1 << 28;
+pub const HE: u64 = 1 << 29;
+pub const UZ: u64 = 1 << 30;
+pub const AZ: u64 = 1 << 31;
+pub const IS: u64 = 1 << 32;
+pub const SQ: u64 = 1 << 33;
+pub const KA: u64 = 1 << 34;
+pub const HY: u64 = 1 << 35;
+pub const FA: u64 = 1 << 36;
+pub const TH: u64 = 1 << 37;
+pub const KO: u64 = 1 << 38;
+pub const TL: u64 = 1 << 39;
 
 /// Languages whose built-in rules strictly expand abbreviations to full OSM words (never shortening or
 /// altering full words), so they can safely be activated at query time on existing shards built with `langs = 0`.
-pub const EXPAND_ONLY_LANGS: u32 =
-    PL | CS | SK | RU | UK | KK | TR | BG | YU | RO | HU | EL | SV | NO | DA | FI | LT | LV | ET | ID | VI | AR | HE | UZ | AZ;
+pub const EXPAND_ONLY_LANGS: u64 = PL
+    | CS
+    | SK
+    | RU
+    | UK
+    | KK
+    | TR
+    | BG
+    | YU
+    | RO
+    | HU
+    | EL
+    | SV
+    | NO
+    | DA
+    | FI
+    | LT
+    | LV
+    | ET
+    | ID
+    | VI
+    | AR
+    | HE
+    | UZ
+    | AZ
+    | IS
+    | SQ
+    | KA
+    | HY
+    | FA
+    | TH
+    | KO
+    | TL;
 
 /// All built-in language flags combined.
-pub const ALL_LANGS: u32 = DE | EN | FR | NL | ES | PT | IT | EXPAND_ONLY_LANGS;
+pub const ALL_LANGS: u64 = DE | EN | FR | NL | ES | PT | IT | EXPAND_ONLY_LANGS;
 
 /// The language rules a country's shard turns on.
-pub fn country_langs(cc: &str) -> u32 {
+pub fn country_langs(cc: &str) -> u64 {
     match cc {
         "de" | "at" | "li" => DE,
         "ch" => DE | FR | IT,
@@ -58,7 +97,8 @@ pub fn country_langs(cc: &str) -> u32 {
         "be" => NL | FR,
         "nl" | "sr" => NL,
         "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "cm" | "ga" | "cg" | "cd" | "mg" | "ht" => FR,
-        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "sg" | "ng" | "gh" | "ke" | "ph" | "jm" | "im" | "gg" | "je" => EN,
+        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "sg" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" => EN,
+        "ph" => EN | TL,
         "ca" => EN | FR,
         "es" | "mx" | "ar" | "cl" | "co" | "pe" | "ve" | "ec" | "bo" | "py" | "uy" | "cr" | "pa" | "gt" | "hn" | "ni" | "sv" | "do"
         | "cu" => ES,
@@ -90,6 +130,13 @@ pub fn country_langs(cc: &str) -> u32 {
         "il" => HE | AR,
         "uz" => UZ | RU,
         "az" => AZ,
+        "is" => IS,
+        "al" | "xk" => SQ,
+        "ge" => KA,
+        "am" => HY,
+        "ir" | "af" => FA,
+        "th" => TH,
+        "kr" => KO,
         _ => 0,
     }
 }
@@ -243,7 +290,7 @@ pub const DIR_EN: &[(&str, &str)] = &[
     ("sw", "southwest"),
 ];
 
-pub fn directional_alt(w: &str, langs: u32) -> Option<&'static str> {
+pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
     if langs == 0 || w.len() > 14 {
         return None;
     }
@@ -327,6 +374,11 @@ const ABBR_ES: &[(&str, &str)] = &[
     ("rbla", "rambla"),
     ("glta", "glorieta"),
     ("ctra", "carretera"),
+    ("diag", "diagonal"),
+    ("dg", "diagonal"),
+    ("transv", "transversal"),
+    ("tv", "transversal"),
+    ("mz", "manzana"),
     ("urb", "urbanizacion"),
     ("gral", "general"),
     ("pdte", "presidente"),
@@ -537,21 +589,31 @@ const ABBR_AZ: &[(&str, &str)] = &[
     ("dong", "dongesi"),
     ("meyd", "meydani"),
 ];
+const ABBR_IS: &[(&str, &str)] = &[("gt", "gata"), ("br", "braut"), ("vg", "vegur")];
+const ABBR_SQ: &[(&str, &str)] = &[("rr", "rruga"), ("blv", "bulevardi"), ("sh", "sheshi")];
+const ABBR_KA: &[(&str, &str)] = &[("ქ", "ქუჩა"), ("გამზ", "გამზირი"), ("ჩიხ", "ჩიხი"), ("შეს", "შესახვევი")];
+const ABBR_HY: &[(&str, &str)] = &[("փ", "փողոց"), ("պ", "պողոտա"), ("պող", "պողոտա"), ("նրբ", "նրբանցք")];
+const ABBR_FA: &[(&str, &str)] = &[("خ", "خيابان"), ("ك", "كوچه"), ("بلوار", "بلوار"), ("ميدان", "ميدان")];
+const ABBR_TH: &[(&str, &str)] = &[("ถ", "ถนน"), ("ซ", "ซอย")];
+const ABBR_KO: &[(&str, &str)] = &[];
+const ABBR_TL: &[(&str, &str)] = &[("brgy", "barangay"), ("bgy", "barangay"), ("subd", "subdivision")];
 
-const ABBR_TABLES: [&[(&str, &str)]; 32] = [
+const ABBR_TABLES: [&[(&str, &str)]; 40] = [
     ABBR_DE, ABBR_EN, ABBR_FR, ABBR_NL, ABBR_ES, ABBR_PT, ABBR_IT, ABBR_PL, ABBR_CS, ABBR_SK, ABBR_RU, ABBR_UK, ABBR_KK, ABBR_TR, ABBR_BG,
     ABBR_YU, ABBR_RO, ABBR_HU, ABBR_EL, ABBR_SV, ABBR_NO, ABBR_DA, ABBR_FI, ABBR_LT, ABBR_LV, ABBR_ET, ABBR_ID, ABBR_VI, ABBR_AR, ABBR_HE,
-    ABBR_UZ, ABBR_AZ,
+    ABBR_UZ, ABBR_AZ, ABBR_IS, ABBR_SQ, ABBR_KA, ABBR_HY, ABBR_FA, ABBR_TH, ABBR_KO, ABBR_TL,
 ];
 
 /// Calls `f` for each abbreviation table enabled in `langs` in O(popcount(langs)) steps.
 #[inline(always)]
-fn for_each_abbr_table(mut langs: u32, mut f: impl FnMut(&'static [(&'static str, &'static str)]) -> bool) {
+fn for_each_abbr_table(mut langs: u64, mut f: impl FnMut(&'static [(&'static str, &'static str)]) -> bool) {
     while langs != 0 {
         let idx = langs.trailing_zeros() as usize;
         langs &= langs - 1;
-        if !f(ABBR_TABLES[idx]) {
-            return;
+        if let Some(&t) = ABBR_TABLES.get(idx) {
+            if !f(t) {
+                return;
+            }
         }
     }
 }
@@ -565,7 +627,7 @@ fn umlaut(w: &str) -> String {
 }
 
 /// A folded word as the index keeps it.
-pub fn canon(w: &str, langs: u32) -> String {
+pub fn canon(w: &str, langs: u64) -> String {
     canon_inner(w, langs, true)
 }
 
@@ -573,7 +635,7 @@ pub fn canon(w: &str, langs: u32) -> String {
 /// e.g. `ch -> chemin`, `str -> strasse`, `ul -> ulica`) are skipped so a live autocomplete prefix at the end of a
 /// query keeps matching literal words (`7000 Ch` -> `Chur`, `01067 Dr` -> `Dresden`), while long->short canonical
 /// forms (`avenue -> av`, `street -> st`) and German umlaut folding still apply.
-fn canon_inner(w: &str, langs: u32, expand_short: bool) -> String {
+fn canon_inner(w: &str, langs: u64, expand_short: bool) -> String {
     if langs != 0 {
         let mut hit: Option<&'static str> = None;
         for_each_abbr_table(langs, |t| {
@@ -602,7 +664,7 @@ fn canon_inner(w: &str, langs: u32, expand_short: bool) -> String {
 /// If `w` is a short->long abbreviation (`from.len() < to.len()`, e.g. `hbf -> hauptbahnhof`, `ch -> chemin`,
 /// `str -> strasse`) in `langs`, returns its canonical expanded form. Used on live prefix tokens so abbreviations
 /// remain searchable alongside literal prefix matches.
-pub fn short_abbr_expansion(w: &str, langs: u32) -> Option<String> {
+pub fn short_abbr_expansion(w: &str, langs: u64) -> Option<String> {
     if langs == 0 || w.len() > 12 {
         return None;
     }
@@ -621,7 +683,7 @@ pub fn short_abbr_expansion(w: &str, langs: u32) -> Option<String> {
 
 /// While a word is still being typed: the canonical words whose written form it begins ("stree" begins
 /// "street", which the index keeps as "st").
-pub fn prefix_alts(w: &str, langs: u32) -> Vec<&'static str> {
+pub fn prefix_alts(w: &str, langs: u64) -> Vec<&'static str> {
     let mut out = Vec::new();
     if langs == 0 || w.len() < 2 {
         return out;
@@ -670,13 +732,13 @@ fn normalize_cyrillic_hyphen_abbr(t: &str) -> String {
 }
 
 /// The words of a name or a query, in the index's form.
-pub fn words(t: &str, langs: u32) -> Vec<String> {
+pub fn words(t: &str, langs: u64) -> Vec<String> {
     words_query(t, langs, false)
 }
 
 /// Like `words`, optionally keeping the last word unexpanded across short->long abbreviation rules
 /// (`preserve_last_short`) so live autocomplete prefixes (`7000 Ch` -> `Chur`) are not rewritten into street types.
-pub fn words_query(t: &str, langs: u32, preserve_last_short: bool) -> Vec<String> {
+pub fn words_query(t: &str, langs: u64, preserve_last_short: bool) -> Vec<String> {
     // (full-width digits, dashes between digits, and Japanese block numbers written in kanji)
     let folded = if t.is_ascii() {
         fold(t)
@@ -707,7 +769,21 @@ pub fn words_query(t: &str, langs: u32, preserve_last_short: bool) -> Vec<String
                 let run_expand = expand_short || j < chars.len();
                 out.push(canon_inner(&run.iter().collect::<String>(), langs, run_expand));
             } else if run.len() == 1 {
-                out.push(run[0].to_string());
+                if langs & TH != 0 && expand_short {
+                    match run[0] {
+                        'ถ' => {
+                            out.push("ถน".to_string());
+                            out.push("นน".to_string());
+                        }
+                        'ซ' => {
+                            out.push("ซอ".to_string());
+                            out.push("อย".to_string());
+                        }
+                        c => out.push(c.to_string()),
+                    }
+                } else {
+                    out.push(run[0].to_string());
+                }
             } else {
                 for p in run.windows(2) {
                     out.push(p.iter().collect());
@@ -876,11 +952,142 @@ fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
     None
 }
 
+/// Country-specific postcode parsing mode passed to `parse_for`.
+/// Unambiguous global shapes (UK `EC3R 7LP`, CA `K1A 0B1`, PT `1000-001`, BR `01310-100`) are always parsed;
+/// shapes that could collide with house numbers or words in other countries are gated by shard country.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostcodeMode {
+    #[default]
+    Default,
+    /// Netherlands (`3521 CB` / `3521CB`)
+    Nl,
+    /// Ireland Eircode (`D02 X285` / `D02X285`)
+    Ie,
+    /// Poland (`31-019`)
+    Pl,
+    /// Czechia, Slovakia, Sweden (`110 00`, `811 01`, `111 22`)
+    Spaced5,
+}
+
+impl PostcodeMode {
+    pub const COUNT: usize = 5;
+
+    #[inline]
+    pub fn from_cc(cc: &str) -> Self {
+        match cc {
+            "nl" => Self::Nl,
+            "ie" => Self::Ie,
+            "pl" => Self::Pl,
+            "cz" | "sk" | "se" => Self::Spaced5,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// A Canadian postal code (`K1A 0B1` or `K1A0B1`, format `A1A 1A1`). Unambiguous globally.
+fn ca_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
+    fn valid_letter(b: u8) -> bool {
+        b.is_ascii_alphabetic()
+            && !matches!(b.to_ascii_lowercase(), b'd' | b'f' | b'i' | b'o' | b'q' | b'u')
+    }
+    fn fsa(s: &[u8]) -> bool {
+        s.len() == 3
+            && valid_letter(s[0])
+            && !matches!(s[0].to_ascii_lowercase(), b'w' | b'z')
+            && s[1].is_ascii_digit()
+            && valid_letter(s[2])
+    }
+    fn ldu(s: &[u8]) -> bool {
+        s.len() == 3 && s[0].is_ascii_digit() && valid_letter(s[1]) && s[2].is_ascii_digit()
+    }
+    let b = t.as_bytes();
+    if !t.is_ascii() {
+        return None;
+    }
+    if fsa(b) {
+        if let Some(n) = next.filter(|n| n.is_ascii() && ldu(n.as_bytes())) {
+            return Some((crate::build::norm_num(&format!("{t}{n}")), true));
+        }
+        return None;
+    }
+    if b.len() == 6 && fsa(&b[..3]) && ldu(&b[3..6]) {
+        return Some((crate::build::norm_num(t), false));
+    }
+    None
+}
+
+/// An Irish Eircode (`D02 X285`, `D6W H522`, or `D02X285`). Gated to IE shards.
+fn ie_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
+    fn routing_key(s: &[u8]) -> bool {
+        s.len() == 3
+            && s[0].is_ascii_alphabetic()
+            && s[1].is_ascii_digit()
+            && (s[2].is_ascii_digit()
+                || (s[0].eq_ignore_ascii_case(&b'd') && s[1] == b'6' && s[2].eq_ignore_ascii_case(&b'w')))
+    }
+    fn eircode_char(b: u8) -> bool {
+        b.is_ascii_digit()
+            || matches!(
+                b.to_ascii_lowercase(),
+                b'a' | b'c' | b'd' | b'e' | b'f' | b'h' | b'k' | b'n' | b'p' | b'r' | b't' | b'v' | b'w' | b'x' | b'y'
+            )
+    }
+    let b = t.as_bytes();
+    if !t.is_ascii() {
+        return None;
+    }
+    if b.len() == 7 && routing_key(&b[..3]) && b[3..7].iter().all(|&c| eircode_char(c)) {
+        return Some((crate::build::norm_num(t), false));
+    }
+    if routing_key(b) {
+        if let Some(rn) = raw_next {
+            let clean = rn.trim_end_matches([',', ';']);
+            let nb = clean.as_bytes();
+            if clean.is_ascii()
+                && nb.len() == 4
+                && nb.iter().all(|&c| eircode_char(c))
+                && nb.iter().any(u8::is_ascii_digit)
+            {
+                return Some((crate::build::norm_num(&format!("{t}{clean}")), true));
+            }
+        }
+    }
+    None
+}
+
+/// Hyphenated numeric postcodes: Brazil (`01310-100`), Portugal (`1000-001`), and (when `pl` is true) Poland (`31-019`).
+fn hyphen_postcode(t: &str, pl: bool) -> Option<String> {
+    if !t.is_ascii() {
+        return None;
+    }
+    let b = t.as_bytes();
+    let is_br = b.len() == 9 && b[5] == b'-' && b[..5].iter().all(u8::is_ascii_digit) && b[6..].iter().all(u8::is_ascii_digit);
+    let is_pt = b.len() == 8 && b[4] == b'-' && b[..4].iter().all(u8::is_ascii_digit) && b[5..].iter().all(u8::is_ascii_digit);
+    let is_pl = pl && b.len() == 6 && b[2] == b'-' && b[..2].iter().all(u8::is_ascii_digit) && b[3..].iter().all(u8::is_ascii_digit);
+    (is_br || is_pt || is_pl).then(|| crate::build::norm_num(t))
+}
+
+/// Spaced 5-digit postcodes (`110 00`, `811 01`, `111 22`) used in CZ, SK and SE. Gated to those shards.
+fn spaced5_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
+    let b = t.as_bytes();
+    if !t.is_ascii() || b.len() != 3 || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if let Some(rn) = raw_next {
+        let clean = rn.trim_end_matches([',', ';']);
+        let nb = clean.as_bytes();
+        if clean.is_ascii() && nb.len() == 2 && nb.iter().all(u8::is_ascii_digit) {
+            return Some((format!("{t}{clean}"), true));
+        }
+    }
+    None
+}
+
 /// Splits a query into its text and its house numbers. A house number stands alone (`12`, `12a`, `12 a`, `4/2`,
 /// `12-14`) or closes a run of Chinese or Japanese characters (`丸の内1-9-1`); a number inside a word or a name
 /// stays text.
 pub fn parse(q: &str) -> Parsed {
-    parse_for(q, false)
+    parse_for(q, PostcodeMode::Default)
 }
 
 /// Strips an attached house-number prefix (`N°681`, `Nº681`, `Nr.12`, `No.12`) and returns the number tail.
@@ -968,8 +1175,9 @@ fn is_unit_label(t: &str) -> bool {
         || t.eq_ignore_ascii_case("oficina")
 }
 
-/// Like `parse`, with country-specific postcode merging enabled when `nl_postcodes` is true (`3521 CB` -> `3521cb`).
-pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
+/// Like `parse`, with country-specific postcode merging enabled according to `mode`
+/// (e.g. NL `3521 CB`, IE `D02 X285`, PL `31-019`, CZ/SK/SE `110 00`).
+pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     let owned;
     let q = if q.is_ascii() {
         q
@@ -999,19 +1207,43 @@ pub fn parse_for(q: &str, nl_postcodes: bool) -> Parsed {
             // with a letter, and as a word it is in no entry, so no address that holds it would match.
             let raw_next = tokens.get(idx + 1).copied();
             let next = raw_next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()));
-            if let Some(pc) = uk_postcode(t, next) {
+            if let Some(pc) = uk_postcode(t, next).or_else(|| ca_postcode(t, next)) {
                 skip_next = pc.1;
                 out.nums.push((pc.0, 0));
                 attach_letter = false;
                 continue;
             }
-            if nl_postcodes {
-                if let Some(pc) = nl_postcode(t, raw_next) {
-                    skip_next = pc.1;
-                    out.nums.push((pc.0, 0));
-                    attach_letter = false;
-                    continue;
+            if let Some(pc) = hyphen_postcode(t, mode == PostcodeMode::Pl) {
+                out.nums.push((pc, 0));
+                attach_letter = false;
+                continue;
+            }
+            match mode {
+                PostcodeMode::Nl => {
+                    if let Some(pc) = nl_postcode(t, raw_next) {
+                        skip_next = pc.1;
+                        out.nums.push((pc.0, 0));
+                        attach_letter = false;
+                        continue;
+                    }
                 }
+                PostcodeMode::Ie => {
+                    if let Some(pc) = ie_postcode(t, raw_next) {
+                        skip_next = pc.1;
+                        out.nums.push((pc.0, 0));
+                        attach_letter = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Spaced5 => {
+                    if let Some(pc) = spaced5_postcode(t, raw_next) {
+                        skip_next = pc.1;
+                        out.nums.push((pc.0, 0));
+                        attach_letter = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Default | PostcodeMode::Pl => {}
             }
             if attach_letter && raw.len() == 1 && raw.as_bytes()[0].is_ascii_alphabetic() {
                 let is_dir = matches!(raw.as_bytes()[0].to_ascii_lowercase(), b'n' | b's' | b'e' | b'w');
@@ -1391,26 +1623,37 @@ const STREET_KIND_AR: &[&str] = &["شارع", "طريق", "ميدان", "جاد�
 const STREET_KIND_HE: &[&str] = &["רחוב", "שדרות", "דרך", "סמטה", "כיכר", "כביש"];
 const STREET_KIND_UZ: &[&str] = &["kochasi", "kuchasi", "shohkochasi", "кўчаси"];
 const STREET_KIND_AZ: &[&str] = &["kucesi", "prospekti", "dongesi", "meydani", "yolu"];
+const STREET_KIND_IS: &[&str] = &["gata", "braut", "vegur", "stigur", "torg"];
+const STREET_KIND_SQ: &[&str] = &["rruga", "bulevardi", "sheshi", "lagjja"];
+const STREET_KIND_KA: &[&str] = &["ქუჩა", "გამზირი", "ჩიხი", "შესახვევი", "მოედანი"];
+const STREET_KIND_HY: &[&str] = &["փողոց", "պողոտա", "նրբանցք", "հրապարակ"];
+const STREET_KIND_FA: &[&str] = &["خيابان", "كوچه", "بلوار", "ميدان", "بزرگراه"];
+const STREET_KIND_TH: &[&str] = &["ถนน", "ซอย"];
+const STREET_KIND_KO: &[&str] = &["대로", "로", "길"];
+const STREET_KIND_TL: &[&str] = &["barangay", "subdivision", "kalye"];
 
-const STREET_KIND_TABLES: [&[&str]; 32] = [
+const STREET_KIND_TABLES: [&[&str]; 40] = [
     STREET_KIND_DE, STREET_KIND_EN, STREET_KIND_FR, STREET_KIND_NL, STREET_KIND_ES, STREET_KIND_PT, STREET_KIND_IT, STREET_KIND_PL,
     STREET_KIND_CS, STREET_KIND_SK, STREET_KIND_RU, STREET_KIND_UK, STREET_KIND_KK, STREET_KIND_TR, STREET_KIND_BG, STREET_KIND_YU,
     STREET_KIND_RO, STREET_KIND_HU, STREET_KIND_EL, STREET_KIND_SV, STREET_KIND_NO, STREET_KIND_DA, STREET_KIND_FI, STREET_KIND_LT,
     STREET_KIND_LV, STREET_KIND_ET, STREET_KIND_ID, STREET_KIND_VI, STREET_KIND_AR, STREET_KIND_HE, STREET_KIND_UZ, STREET_KIND_AZ,
+    STREET_KIND_IS, STREET_KIND_SQ, STREET_KIND_KA, STREET_KIND_HY, STREET_KIND_FA, STREET_KIND_TH, STREET_KIND_KO, STREET_KIND_TL,
 ];
 
 /// Whether `w` (in canonical index form) is a generic thoroughfare kind word for `langs` (e.g. `strasse`,
 /// `gasse`, `weg`, `allee`, `platz`, `promenade` in German, `ulica` in Polish, `улица`/`переулок` in Russian,
 /// `көшесі` in Kazakh, `jalan` in Indonesian/Malay, `شارع` in Arabic, `רחוב` in Hebrew).
-pub fn is_street_kind(w: &str, mut langs: u32) -> bool {
+pub fn is_street_kind(w: &str, mut langs: u64) -> bool {
     if langs == 0 || w.len() > 24 {
         return false;
     }
     while langs != 0 {
         let idx = langs.trailing_zeros() as usize;
         langs &= langs - 1;
-        if STREET_KIND_TABLES[idx].contains(&w) {
-            return true;
+        if let Some(&t) = STREET_KIND_TABLES.get(idx) {
+            if t.contains(&w) {
+                return true;
+            }
         }
     }
     false
@@ -1506,7 +1749,7 @@ pub fn synonyms_for_cc(map: &std::collections::BTreeMap<String, Vec<(String, Str
 }
 
 /// The last part of a compound street or place name: "mariahilferstrasse" is ("mariahilfer", "strasse").
-pub fn split_suffix(w: &str, langs: u32) -> Option<(&str, &'static str)> {
+pub fn split_suffix(w: &str, langs: u64) -> Option<(&str, &'static str)> {
     for (l, list) in [(DE, SUFFIX_DE), (NL, SUFFIX_NL)] {
         if langs & l == 0 {
             continue;
@@ -1532,6 +1775,13 @@ pub fn mask(w: &str) -> u64 {
         };
     }
     m
+}
+
+/// `mask` folded onto 32 bits (a v4 shard of layout revision 2 stores this). Each folded bit stands for one or two
+/// letters, so a word passes the letter test folded whenever it passes it whole: the filter lets through as many
+/// words or more, never fewer.
+pub fn fold_mask(m: u64) -> u32 {
+    (m | m >> 32) as u32
 }
 
 /// The pairs of neighbouring letters a word has, hashed onto 64 bits. One typo destroys at most three pairs, so
@@ -1631,15 +1881,15 @@ mod tests {
 
     #[test]
     fn parses_nl_postcodes_and_street_kinds() {
-        let p = parse_for("Croeselaan 18 3521 CB Utrecht Nederland", true);
+        let p = parse_for("Croeselaan 18 3521 CB Utrecht Nederland", PostcodeMode::Nl);
         assert_eq!(p.nums, vec![("18".to_string(), 2), ("3521cb".to_string(), 0)]);
         assert_eq!(words(&p.text, NL), vec!["croeselaan", "utrecht", "nederland"]);
-        let p = parse_for("Croeselaan 18 3521cb Utrecht", true);
+        let p = parse_for("Croeselaan 18 3521cb Utrecht", PostcodeMode::Nl);
         assert_eq!(p.nums, vec![("18".to_string(), 2), ("3521cb".to_string(), 0)]);
         // PostNL excludes SA, SD, SS; punctuated abbreviations ("St.") stay text
-        let p = parse_for("3521 SS Utrecht", true);
+        let p = parse_for("3521 SS Utrecht", PostcodeMode::Nl);
         assert_eq!(p.nums, vec![("3521".to_string(), 4)]);
-        let p = parse_for("3521 St. Utrecht", true);
+        let p = parse_for("3521 St. Utrecht", PostcodeMode::Nl);
         assert_eq!(p.nums, vec![("3521".to_string(), 4)]);
         // Non-NL shards never merge 4-digit + 2-letter tokens ("3100 St Pölten", "1010 Am Graben", "1234 NE Main St")
         let p = parse("3100 St Pölten");
@@ -1841,5 +2091,57 @@ mod tests {
         assert_eq!(osa(b"stefansplatz", b"stephansplatz", 2), Some(2));
         assert_eq!(osa(b"abc", b"xyz", 1), None);
         assert_eq!(word_distance("москва", "мосвка", 1), Some(1));
+    }
+    #[test]
+    fn parses_international_postcodes() {
+        // Canada (unconditional)
+        let p = parse("24 Sussex Dr, Ottawa K1A 0A2");
+        assert_eq!(p.nums, vec![("24".to_string(), 2), ("k1a0a2".to_string(), 0)]);
+        assert_eq!(p.text, "Sussex Dr Ottawa");
+        let p = parse("K1A0B1");
+        assert_eq!(p.nums, vec![("k1a0b1".to_string(), 0)]);
+        // Ireland Eircode (gated to IE)
+        let p = parse_for("15 Grafton Street, D02 X285", PostcodeMode::Ie);
+        assert_eq!(p.nums, vec![("15".to_string(), 2), ("d02x285".to_string(), 0)]);
+        assert_eq!(p.text, "Grafton Street");
+        let p = parse_for("D6W H522 Dublin", PostcodeMode::Ie);
+        assert_eq!(p.nums, vec![("d6wh522".to_string(), 0)]);
+        // Does not swallow ordinary 4-letter English word after routing-key-like token
+        let p = parse_for("D02 Park Dublin", PostcodeMode::Ie);
+        assert!(p.nums.is_empty());
+        // Brazil & Portugal hyphenated postcodes (unconditional)
+        let p = parse("Av. Paulista 1000, 01310-100 São Paulo");
+        assert_eq!(p.nums, vec![("1000".to_string(), 4), ("01310100".to_string(), 0)]);
+        let p = parse("Rua Augusta 10, 1100-053 Lisboa");
+        assert_eq!(p.nums, vec![("10".to_string(), 2), ("1100053".to_string(), 0)]);
+        // Poland NN-NNN (gated to PL)
+        let p = parse_for("ul. Floriańska 1, 31-019 Kraków", PostcodeMode::Pl);
+        assert_eq!(p.nums, vec![("1".to_string(), 1), ("31019".to_string(), 0)]);
+        // CZ/SK/SE spaced NNN NN (gated to Spaced5)
+        let p = parse_for("Václavské náměstí 12, 110 00 Praha", PostcodeMode::Spaced5);
+        assert_eq!(p.nums, vec![("12".to_string(), 2), ("11000".to_string(), 0)]);
+        let p = parse_for("Sveavägen 50, 111 22 Stockholm", PostcodeMode::Spaced5);
+        assert_eq!(p.nums, vec![("50".to_string(), 2), ("11122".to_string(), 0)]);
+    }
+    #[test]
+    fn extended_global_languages() {
+        assert_eq!(words("Borgartun gt.", IS), vec!["borgartun", "gata"]);
+        assert_eq!(words("Rr. Myslym Shyri", SQ), vec!["rruga", "myslym", "shyri"]);
+        assert_eq!(words("Blv. Dëshmorët", SQ), vec!["bulevardi", "deshmoret"]);
+        assert_eq!(words("ქ. რუსთაველის გამზ.", KA), vec!["ქუჩა", "რუსთაველის", "გამზირი"]);
+        assert_eq!(words("Աբովյան փ.", HY), vec!["աբովյան", "փողոց"]);
+        assert_eq!(words("خ. ولیعصر", FA), vec!["خيابان", "وليعصر"]);
+        assert_eq!(words("ถ. สุขุมวิท", TH)[..2], ["ถน", "นน"]);
+        assert_eq!(words("ซ. ทองหล่อ", TH)[..2], ["ซอ", "อย"]);
+        assert_eq!(words("Brgy. San Antonio", TL), vec!["barangay", "san", "antonio"]);
+        assert_eq!(words("Diag. 74 Transv. 12 Mz. 5", ES), vec!["diagonal", "74", "transversal", "12", "manzana", "5"]);
+        assert_eq!(country_langs("ph"), EN | TL);
+        assert_eq!(country_langs("ir"), FA);
+        assert_eq!(country_langs("is"), IS);
+        assert_eq!(country_langs("al"), SQ);
+        assert_eq!(country_langs("ge"), KA);
+        assert_eq!(country_langs("am"), HY);
+        assert_eq!(country_langs("th"), TH);
+        assert_eq!(country_langs("kr"), KO);
     }
 }

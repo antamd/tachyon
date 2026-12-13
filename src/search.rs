@@ -11,7 +11,7 @@
 //! word numbers alone, never by its text; entries are numbered by rank, so a word too common to gather in full
 //! gives its most important entries first, and the entries around the map's centre cell by cell.
 use crate::build::norm_num;
-use crate::format::{Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
+use crate::format::{Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
 use crate::memo::{Key, Memo};
 use crate::scan;
 use crate::stage::{self, Stage};
@@ -57,6 +57,8 @@ pub struct Query {
     pub zoom: Option<f64>,
     /// optional Photon `osm_tag` / `layer` / `country` filter applied inside search scoring
     pub filter: Option<Arc<Filter>>,
+    /// opt-in linear interpolation between bracketing house numbers when an exact number is unmapped
+    pub interpolate: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,9 +67,19 @@ pub struct Hit {
     pub ent: u32,
     /// which of the street's house numbers, or NONE
     pub num: u32,
+    /// interpolated numeric house number (0 when not interpolated)
+    pub interp: u32,
     pub score: f32,
     pub x: i32,
     pub y: i32,
+}
+
+impl Hit {
+    /// True when this hit represents a house number on a street (exact or interpolated).
+    #[inline]
+    pub fn is_street_house(&self) -> bool {
+        self.num != NONE || self.interp != 0
+    }
 }
 
 // the dictionary words of this query, by word number: how well each query word means it
@@ -75,6 +87,8 @@ struct Marks {
     key: Vec<u32>,
     /// 16-bit epoch stamps (16 KB total, fits in L1 cache; misses never touch `key`)
     stamp: Vec<u16>,
+    /// active query-word bitmask per slot (16 KB; skips scanning inactive words in `row`)
+    mask: Vec<u16>,
     /// 2048-bit L1-resident bit-filter: rejects >95% of non-matching candidate tokens in ~1 ns
     bloom: [u64; 32],
     row: Vec<[f32; MAX_WORDS]>,
@@ -83,7 +97,15 @@ struct Marks {
 }
 impl Marks {
     fn new() -> Marks {
-        Marks { key: vec![0; MARKS], stamp: vec![0; MARKS], bloom: [0; 32], row: vec![[0.0; MAX_WORDS]; MARKS], epoch: 0, used: 0 }
+        Marks {
+            key: vec![0; MARKS],
+            stamp: vec![0; MARKS],
+            mask: vec![0; MARKS],
+            bloom: [0; 32],
+            row: vec![[0.0; MAX_WORDS]; MARKS],
+            epoch: 0,
+            used: 0,
+        }
     }
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -118,23 +140,27 @@ impl Marks {
             self.used += 1;
             self.stamp[i] = self.epoch;
             self.key[i] = id;
+            self.mask[i] = 0;
             let b = (h >> 21) as usize & 2047;
             self.bloom[b >> 6] |= 1u64 << (b & 63);
             self.row[i] = [0.0; MAX_WORDS];
         }
-        let r = &mut self.row[i][word];
-        *r = r.max(score);
+        if score > 0.0 {
+            self.mask[i] |= 1u16 << word;
+            let r = &mut self.row[i][word];
+            *r = r.max(score);
+        }
         true
     }
     #[inline(always)]
-    fn get(&self, id: u32) -> Option<&[f32; MAX_WORDS]> {
+    fn get(&self, id: u32) -> Option<(u16, &[f32; MAX_WORDS])> {
         let h = id.wrapping_mul(0x9E37_79B1);
         let b = (h >> 21) as usize & 2047;
         if (self.bloom[b >> 6] & (1u64 << (b & 63))) == 0 {
             return None;
         }
         let (i, found) = self.slot(id, h);
-        found.then(|| &self.row[i])
+        found.then(|| (self.mask[i], &self.row[i]))
     }
 }
 // a set of entry numbers, emptied by raising a counter
@@ -194,15 +220,16 @@ const ADM_CACHE: usize = 512;
 #[derive(Clone, Copy)]
 struct AdmMeta {
     stamp: u16,
-    has_any: u8,
-    _pad: u8,
+    nb_mask: u16,
+    fb_mask: u16,
+    near_exact: u16,
+    all_exact: u16,
+    _pad: u16,
     adm: u32,
-    near_exact: u32,
-    all_exact: u32,
 }
 impl Default for AdmMeta {
     fn default() -> Self {
-        AdmMeta { stamp: 0, has_any: 0, _pad: 0, adm: NONE, near_exact: 0, all_exact: 0 }
+        AdmMeta { stamp: 0, nb_mask: 0, fb_mask: 0, near_exact: 0, all_exact: 0, _pad: 0, adm: NONE }
     }
 }
 #[derive(Clone, Copy)]
@@ -374,6 +401,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
     if typos && nchars >= 4 && !first.is_numeric() && !common {
         let maxd = if nchars <= 7 { 1 } else { 2 };
         let qm = text::mask(w);
+        let qm_folded = text::fold_mask(qm) as u64;
         let qp = text::pairs(w);
         let (masks, lens, pairs) = (s.masks(), s.lens(), s.pairs());
         let (lo, hi) = dict.prefix_range(&w[..first.len_utf8()]);
@@ -383,7 +411,10 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
         // pairs: a word of the same letters in another order passes the letters, the pairs and the distance decide)
         let (lo_len, hi_len) = (nchars.saturating_sub(maxd) as u8, (nchars + maxd).min(255) as u8);
         let mut passed: Vec<u32> = Vec::new();
-        scan::typo(lens, masks, pairs, lo as usize, hi as usize, lo_len, hi_len, qm, qp, maxd, &mut passed);
+        match masks {
+            Masks::Wide(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm, qp, maxd, &mut passed),
+            Masks::Folded(m) => scan::typo(lens, m, pairs, lo as usize, hi as usize, lo_len, hi_len, qm_folded, qp, maxd, &mut passed),
+        }
         dict.walk(&passed, &mut buf, |i, word| {
             if let Some(d) = text::word_distance(w, word, maxd) {
                 if d > 0 {
@@ -400,7 +431,10 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
             if hi - lo <= 200_000 {
                 let longer = nchars.min(254) as u8;
                 passed.clear();
-                scan::prefix(lens, masks, pairs, lo as usize, hi as usize, longer, qm, qp, &mut passed);
+                match masks {
+                    Masks::Wide(m) => scan::prefix(lens, m, pairs, lo as usize, hi as usize, longer, qm, qp, &mut passed),
+                    Masks::Folded(m) => scan::prefix(lens, m, pairs, lo as usize, hi as usize, longer, qm_folded, qp, &mut passed),
+                }
                 dict.walk(&passed, &mut buf, |i, word| {
                     let cut = word.char_indices().nth(nchars).map_or(word.len(), |c| c.0);
                     let head = &word[..cut];
@@ -461,22 +495,30 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
 /// The entries of a set that lie around a point: cell by cell outwards until there are enough.
 fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cands: &mut Vec<u32>) {
     let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
-    let mut found = 0usize;
-    for r in 0..=15i32 {
-        for dx in -r..=r {
-            for dy in -r..=r {
-                if dx.abs() != r && dy.abs() != r {
-                    continue;
-                }
-                s.cell(cx + dx, cy + dy, |id| {
-                    if set.has(id) {
-                        cands.push(id);
-                        found += 1;
-                    }
-                });
-            }
+    let grid = s.grid_view();
+    let start = cands.len();
+    grid.cell(cx, cy, |id| {
+        if set.has(id) {
+            cands.push(id);
         }
-        if found >= 300 {
+    });
+    if cands.len() - start >= 300 {
+        return;
+    }
+    for r in 1..=15i32 {
+        // Left and right vertical columns of ring `r` are contiguous in `GridKeys` (1 binary search each).
+        let mut push = |id: u32| {
+            if set.has(id) {
+                cands.push(id);
+            }
+        };
+        grid.col_range(cx - r, cy - r, cy + r, &mut push);
+        grid.col_range(cx + r, cy - r, cy + r, &mut push);
+        for dx in (-r + 1)..r {
+            grid.cell(cx + dx, cy - r, &mut push);
+            grid.cell(cx + dx, cy + r, &mut push);
+        }
+        if cands.len() - start >= 300 {
             return;
         }
     }
@@ -500,18 +542,17 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
     }
     let scan_all = !complete && cells <= 9;
     let cap = if scan_all { 4000 } else { 1000 };
+    let grid = s.grid_view();
     let mut found = 0usize;
     for cx in x0..=x1 {
-        for cy in y0..=y1 {
-            s.cell(cx, cy, |id| {
-                if found < cap && (scan_all || set.has(id)) {
-                    cands.push(id);
-                    found += 1;
-                }
-            });
-            if found >= cap {
-                return;
+        grid.col_range(cx, y0, y1, |id| {
+            if found < cap && (scan_all || set.has(id)) {
+                cands.push(id);
+                found += 1;
             }
+        });
+        if found >= cap {
+            return;
         }
     }
 }
@@ -589,7 +630,7 @@ pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (V
     out
 }
 
-type WordsEntry = (u32, std::rc::Rc<Vec<String>>, Option<usize>);
+type WordsEntry = (u64, std::rc::Rc<Vec<String>>, Option<usize>);
 struct WordsSlot {
     q: String,
     comma_at: Option<usize>,
@@ -602,33 +643,32 @@ struct WordsCache {
 }
 struct ParsedCache {
     q: String,
-    plain: Option<std::rc::Rc<text::Parsed>>,
-    nl: Option<std::rc::Rc<text::Parsed>>,
+    slots: [Option<std::rc::Rc<text::Parsed>>; text::PostcodeMode::COUNT],
 }
 
 thread_local! {
     /// Cached word splits for the active query: holds up to 4 inputs so `p.q` and `parsed.text`
     /// do not evict each other across shards of a multi-shard query.
     static WORDS: RefCell<WordsCache> = const { RefCell::new(WordsCache { slots: Vec::new(), next: 0 }) };
-    static PARSED: RefCell<ParsedCache> = const { RefCell::new(ParsedCache { q: String::new(), plain: None, nl: None }) };
+    static PARSED: RefCell<ParsedCache> = const { RefCell::new(ParsedCache { q: String::new(), slots: [const { None }; text::PostcodeMode::COUNT] }) };
 }
 
 /// `text::parse_for`, remembered for the last query of this thread.
-pub fn parse_of(q: &str, nl_postcodes: bool) -> std::rc::Rc<text::Parsed> {
+pub fn parse_of(q: &str, mode: text::PostcodeMode) -> std::rc::Rc<text::Parsed> {
     PARSED.with(|c| {
         let mut c = c.borrow_mut();
         if c.q != q || c.q.is_empty() {
             c.q.clear();
             c.q.push_str(q);
-            c.plain = None;
-            c.nl = None;
+            c.slots = [const { None }; text::PostcodeMode::COUNT];
         }
-        let slot = if nl_postcodes { &mut c.nl } else { &mut c.plain };
-        slot.get_or_insert_with(|| std::rc::Rc::new(text::parse_for(q, nl_postcodes))).clone()
+        c.slots[mode as usize]
+            .get_or_insert_with(|| std::rc::Rc::new(text::parse_for(q, mode)))
+            .clone()
     })
 }
 
-fn words_cached(q: &str, comma_at: Option<usize>, langs: u32, preserve_last: bool) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
+fn words_cached(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: bool) -> (std::rc::Rc<Vec<String>>, Option<usize>) {
     const CAP: usize = 4;
     WORDS.with(|c| {
         let mut c = c.borrow_mut();
@@ -660,7 +700,7 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u32, preserve_last: boo
     })
 }
 
-fn split_words_at(q: &str, comma_at: Option<usize>, langs: u32, preserve_last: bool) -> (Vec<String>, Option<usize>) {
+fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: bool) -> (Vec<String>, Option<usize>) {
     match comma_at {
         Some(at) => {
             let tail = text::words_query(&q[at..], langs, preserve_last);
@@ -674,12 +714,12 @@ fn split_words_at(q: &str, comma_at: Option<usize>, langs: u32, preserve_last: b
 }
 
 /// `text::words`, remembered for the current query of this thread.
-pub fn words_of(q: &str, langs: u32) -> std::rc::Rc<Vec<String>> {
+pub fn words_of(q: &str, langs: u64) -> std::rc::Rc<Vec<String>> {
     words_cached(q, None, langs, false).0
 }
 
 /// Like `words_of`, keeping a live trailing prefix unexpanded across short->long abbreviations when `preserve_last` is true.
-pub fn words_query_of(q: &str, langs: u32, preserve_last: bool) -> std::rc::Rc<Vec<String>> {
+pub fn words_query_of(q: &str, langs: u64, preserve_last: bool) -> std::rc::Rc<Vec<String>> {
     words_cached(q, None, langs, preserve_last).0
 }
 
@@ -707,7 +747,7 @@ fn word_in_dict(dict: crate::format::Fc<'_>, w: &str, prefix: bool) -> bool {
 fn split_compound_words<'a>(
     s: &Shard,
     words: &[&'a str],
-    langs: u32,
+    langs: u64,
     after_comma_mask: u32,
     last_text: bool,
     mode: SplitMode,
@@ -797,7 +837,7 @@ fn merge_split_hits(base: &mut Vec<Hit>, extra: Vec<Hit>, limit: usize) {
 /// e.g. `"Maria Theresienstraße"`) is a splittable compound whose stem exists in `s`, and either the top hit is
 /// weak (`score < 4.0`) or only a single rare street matched (`hits.len() == 1 && post_bytes < 64`). Normal
 /// `<street> <city>` queries have their compound at `words[0]` and return `false` without touching the dictionary.
-fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u32) -> bool {
+fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u64) -> bool {
     if hits.len() > 2 || langs & (text::DE | text::NL) == 0 || words.len() < 2 {
         return false;
     }
@@ -915,7 +955,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // House numbers are read from the query as typed, so "4/2" and "12-14" stay one house number: its digits and
     // letters, and how many of them are the leading number. A number inside a name ("国道266号", "US-101") is a
     // word of the text like any other.
-    let parsed = parse_of(&p.q, s.meta.cc == "nl");
+    let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !p.q.trim_end().ends_with('.');
     let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
@@ -1125,14 +1165,15 @@ fn score_class_words(
     let mut cb = [0.0f32; MAX_WORDS];
     let mut cm = 0u32;
     let mut any = false;
+    let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
     s.class(class_id).words(|t| {
         let pre = begins(t);
-        let row = m.get(t);
-        if row.is_none() && pre == 0.0 {
-            return;
-        }
-        for i in 0..nt {
-            let mut r = row.map_or(0.0, |r| r[i]);
+        let hit = m.get(t);
+        let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let mut r = hit.map_or(0.0, |(_, row)| row[i]);
             if i == nt - 1 {
                 r = r.max(pre);
             }
@@ -1146,6 +1187,20 @@ fn score_class_words(
         }
     });
     (any, cm, cb)
+}
+
+#[inline(always)]
+fn walk_names(post_off: &[u32], post_data: &[u8], ex: &Ex, mut each: impl FnMut(u32) -> bool) {
+    for &(id, _) in &ex.ids {
+        if !Shard::walk_postings_raw(post_off, post_data, id, &mut each) {
+            return;
+        }
+    }
+    for id in ex.range.0..ex.range.1 {
+        if !Shard::walk_postings_raw(post_off, post_data, id, &mut each) {
+            return;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1257,22 +1312,8 @@ fn run(
 
     // ---- the entries to check: every entry of a word that is not too common; else the most important ones of
     // the rarest word and those around the centre of the map
-    let names = |i: usize, each: &mut dyn FnMut(u32) -> bool| {
-        for &(id, _) in &exp[i].ids {
-            for e in s.postings(id) {
-                if !each(e) {
-                    return;
-                }
-            }
-        }
-        for id in exp[i].range.0..exp[i].range.1 {
-            for e in s.postings(id) {
-                if !each(e) {
-                    return;
-                }
-            }
-        }
-    };
+    let (post_off, post_data) = s.post_slices();
+    let (adm_off, adm_data) = s.adm_mem_slices();
     // Every answer names or lies in every word of the query (all but one, from three words on). So it is enough
     // to start from the rarest word: the entries that carry it in their name, and the entries of the places it
     // names that carry another word of the query. When typos are tried the second rarest too, should the rarest
@@ -1300,7 +1341,7 @@ fn run(
                 skipped_pivot = true;
                 continue;
             }
-            names(i, &mut |e| {
+            walk_names(post_off, post_data, &exp[i], |e| {
                 cands.push(e);
                 true
             });
@@ -1309,16 +1350,16 @@ fn run(
             }
             if exp[i].place_bytes <= SMALL_PLACE {
                 for &a in &exp[i].places {
-                    s.adm_members(a, |e| cands.push(e));
+                    Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| cands.push(e));
                 }
                 continue;
             }
             set.clear();
             for &a in &exp[i].places {
-                s.adm_members(a, |e| set.add(e));
+                Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| set.add(e));
             }
             for k in (0..nt).filter(|&k| k != i && exp[k].bytes <= WALK_BYTES) {
-                names(k, &mut |e| {
+                walk_names(post_off, post_data, &exp[k], |e| {
                     if set.has(e) {
                         cands.push(e);
                     }
@@ -1338,13 +1379,13 @@ fn run(
                 }
                 set.clear();
                 let mut held = 0;
-                names(u, &mut |e| {
+                walk_names(post_off, post_data, &exp[u], |e| {
                     set.add(e);
                     held += 1;
                     held < SET_IDS
                 });
                 if both && exp[v].bytes <= COMMON_WALK {
-                    names(v, &mut |e| {
+                    walk_names(post_off, post_data, &exp[v], |e| {
                         if set.has(e) {
                             cands.push(e);
                         }
@@ -1353,7 +1394,7 @@ fn run(
                 }
                 if exp[v].place_bytes <= 2 * COMMON_WALK {
                     for &t in &exp[v].places {
-                        s.adm_members(t, |e| {
+                        Shard::walk_adm_members_raw(adm_off, adm_data, t, |e| {
                             if set.has(e) {
                                 cands.push(e);
                             }
@@ -1373,12 +1414,12 @@ fn run(
                 !is_last_pfx && !is_kind && exp[k].bytes.saturating_add(exp[k].place_bytes) <= max_walk
             }) {
                 set.clear();
-                names(k, &mut |e| {
+                walk_names(post_off, post_data, &exp[k], |e| {
                     set.add(e);
                     true
                 });
                 for &a in &exp[k].places {
-                    s.adm_members(a, |e| set.add(e));
+                    Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| set.add(e));
                 }
                 if set.used < SET_MAX {
                     cands.retain(|&e| set.has(e));
@@ -1396,13 +1437,13 @@ fn run(
             }
             set.clear();
             let mut held = 0;
-            names(u, &mut |e| {
+            walk_names(post_off, post_data, &exp[u], |e| {
                 set.add(e);
                 held += 1;
                 held < SET_IDS
             });
             if both && exp[v].bytes <= COMMON_WALK {
-                names(v, &mut |e| {
+                walk_names(post_off, post_data, &exp[v], |e| {
                     if set.has(e) {
                         cands.push(e);
                     }
@@ -1411,7 +1452,7 @@ fn run(
             }
             if exp[v].place_bytes <= 2 * COMMON_WALK {
                 for &t in &exp[v].places {
-                    s.adm_members(t, |e| {
+                    Shard::walk_adm_members_raw(adm_off, adm_data, t, |e| {
                         if set.has(e) {
                             cands.push(e);
                         }
@@ -1426,7 +1467,7 @@ fn run(
                     around(s, lon, lat, set, near);
                 } else {
                     let mut n = 0;
-                    names(u, &mut |e| {
+                    walk_names(post_off, post_data, &exp[u], |e| {
                         cands.push(e);
                         n += 1;
                         n < 1500
@@ -1465,7 +1506,7 @@ fn run(
         if p.bbox.is_some() || (p.lon.is_some() && p.lat.is_some()) {
             set.clear();
             let mut held = 0;
-            names(i, &mut |e| {
+            walk_names(post_off, post_data, &exp[i], |e| {
                 set.add(e);
                 held += 1;
                 held < SET_IDS
@@ -1486,13 +1527,19 @@ fn run(
         }
     }
     // (entry numbers are ranks: the first are the most important)
-    cands.sort_unstable();
-    cands.dedup();
-    cands.truncate(MAX_CANDIDATES);
-    if !near.is_empty() {
+    if !near.is_empty() && cands.len() <= MAX_CANDIDATES {
         cands.extend_from_slice(near);
         cands.sort_unstable();
         cands.dedup();
+    } else {
+        cands.sort_unstable();
+        cands.dedup();
+        cands.truncate(MAX_CANDIDATES);
+        if !near.is_empty() {
+            cands.extend_from_slice(near);
+            cands.sort_unstable();
+            cands.dedup();
+        }
     }
     let t2 = std::time::Instant::now();
     stage::add_nanos(Stage::Gather, (t2 - t1).as_nanos() as u64);
@@ -1524,6 +1571,8 @@ fn run(
                     && text::split_suffix(w, s.meta.langs).is_some_and(|(_, suf)| text::is_street_kind(suf, s.meta.langs))
             }));
     let mut cursor = (usize::MAX, 0usize, 0usize);
+    let hot = s.hot_view();
+    let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
     let pos_geo = p.lon.zip(p.lat).map(|(lon, lat)| {
         let kx = 111_320.0 * lat.to_radians().cos();
         let kind_scale = (crate::world::view_km(lat, p.zoom) / 4.0).max(0.5) as f32;
@@ -1532,9 +1581,17 @@ fn run(
     let ncands = cands.len();
     for (ci, &id) in cands.iter().enumerate() {
         if ci + 4 < ncands {
-            s.prefetch_ent(cands[ci + 4], cands[(ci + 12).min(ncands - 1)]);
+            let near_id = cands[ci + 4];
+            let far_id = cands[(ci + 12).min(ncands - 1)];
+            match &hot {
+                Some(h) => h.prefetch(near_id, far_id),
+                None => s.prefetch_ent(near_id, far_id),
+            }
         }
-        let (e, n) = s.ent_tokens(id, &mut toks, &mut cursor);
+        let (mut e, n) = match &hot {
+            Some(h) => h.ent_hot(id, Some(&mut toks)),
+            None => s.ent_tokens(id, &mut toks, &mut cursor),
+        };
         // Apply Photon filter before token/adm/house scoring so excluded layers and tags never crowd out
         // matching hits or waste scoring work.
         let (mut entry_ok, mut cc_ok) = (true, true);
@@ -1593,15 +1650,8 @@ fn run(
         let (mut name_mask, mut exact_name_mask, mut clean_name_mask, mut alt_mask, mut alt_any_mask) = (0u32, 0u32, 0u32, 0u32, 0u32);
         let named = nn + e.nx as usize;
         for (j, &t) in toks[..n].iter().enumerate() {
-            let role = if j < nw {
-                1.0
-            } else if j < named {
-                0.92
-            } else {
-                0.7
-            };
             let pre = begins(t);
-            let row = m.get(t);
+            let hit = m.get(t);
             if has_num_word && j < nn {
                 for (k, &word) in num_word.iter().enumerate().take(32) {
                     if word == t {
@@ -1613,11 +1663,21 @@ fn run(
                     }
                 }
             }
-            if row.is_none() && pre == 0.0 {
+            let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+            if bits == 0 {
                 continue;
             }
-            for i in 0..nt {
-                let mut r = row.map_or(0.0, |r| r[i]);
+            let role = if j < nw {
+                1.0
+            } else if j < named {
+                0.92
+            } else {
+                0.7
+            };
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let mut r = hit.map_or(0.0, |(_, row)| row[i]);
                 if i == nt - 1 {
                     r = r.max(pre);
                 }
@@ -1660,8 +1720,7 @@ fn run(
         }
         // what its kind is called (decoded at most once per class per query via bounded epoch-stamped table)
         let cid = e.class as usize;
-        let mut cls = [false; MAX_WORDS];
-        let any_cls;
+        let cls_cm: u32;
         if cid < cls_cache.stamp.len() {
             if cls_cache.stamp[cid] != cls_cache.epoch {
                 let (any, cm, cb) = score_class_words(s, e.class, nt, pchars, m, &begins);
@@ -1672,8 +1731,7 @@ fn run(
                     cls_cache.cb[cid] = cb;
                 }
             }
-            let cls_cm = cls_cache.cm[cid];
-            any_cls = cls_cm != 0;
+            cls_cm = cls_cache.cm[cid];
             if cls_cache.any[cid] != 0 {
                 by_name = true;
                 let cb = &cls_cache.cb[cid];
@@ -1681,27 +1739,22 @@ fn run(
                     if cb[i] > 0.0 {
                         best[i] = best[i].max(cb[i]);
                     }
-                    if i < 32 && cls_cm & (1 << i) != 0 {
-                        cls[i] = true;
-                    }
                 }
             }
         } else {
             let (any, cm, cb) = score_class_words(s, e.class, nt, pchars, m, &begins);
-            any_cls = cm != 0;
+            cls_cm = cm;
             if any {
                 by_name = true;
                 for i in 0..nt {
                     if cb[i] > 0.0 {
                         best[i] = best[i].max(cb[i]);
                     }
-                    if i < 32 && cm & (1 << i) != 0 {
-                        cls[i] = true;
-                    }
                 }
             }
         }
-        let kind_hit = any_cls && nums.is_empty() && cls[..nt].iter().all(|&c| c);
+        let any_cls = cls_cm != 0;
+        let kind_hit = any_cls && nums.is_empty() && (cls_cm & query_mask) == query_mask;
         // the kind and a town ("Apotheke Mödling"): words for what it is, the others where it lies (not its name)
         let named_before = name_mask;
         // (a street whose name is a number, as blocks in Japan: named by a number of the query)
@@ -1716,67 +1769,73 @@ fn run(
             if meta.stamp != adm_cache.epoch || meta.adm != e.adm {
                 let a = s.adm(e.adm);
                 let (mut nb, mut fb) = ([0.0f32; MAX_WORDS], [0.0f32; MAX_WORDS]);
-                let (mut ne, mut fe) = (0u32, 0u32);
-                let mut has_any = false;
+                let (mut ne, mut fe) = (0u16, 0u16);
+                let (mut nb_mask, mut fb_mask) = (0u16, 0u16);
                 a.near(|t| {
                     let pre = begins(t);
-                    let row = m.get(t);
-                    if row.is_none() && pre == 0.0 {
-                        return;
-                    }
-                    for i in 0..nt {
-                        let mut r = row.map_or(0.0, |r| r[i]);
+                    let hit = m.get(t);
+                    let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut r = hit.map_or(0.0, |(_, row)| row[i]);
                         if i == nt - 1 {
                             r = r.max(pre);
                         }
                         if r > 0.0 {
-                            has_any = true;
+                            nb_mask |= 1u16 << i;
                             nb[i] = nb[i].max(r);
-                            if r >= 0.999 && i < 32 {
-                                ne |= 1 << i;
+                            if r >= 0.999 {
+                                ne |= 1u16 << i;
                             }
                         }
                     }
                 });
                 a.far(|t| {
                     let pre = begins(t);
-                    let row = m.get(t);
-                    if row.is_none() && pre == 0.0 {
-                        return;
-                    }
-                    for i in 0..nt {
-                        let mut r = row.map_or(0.0, |r| r[i]);
+                    let hit = m.get(t);
+                    let mut bits = hit.map_or(0u16, |(mk, _)| mk) | if pre > 0.0 { last_bit } else { 0 };
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut r = hit.map_or(0.0, |(_, row)| row[i]);
                         if i == nt - 1 {
                             r = r.max(pre);
                         }
                         if r > 0.0 {
-                            has_any = true;
+                            fb_mask |= 1u16 << i;
                             fb[i] = fb[i].max(r);
-                            if r >= 0.999 && i < 32 {
-                                fe |= 1 << i;
+                            if r >= 0.999 {
+                                fe |= 1u16 << i;
                             }
                         }
                     }
                 });
                 meta.stamp = adm_cache.epoch;
                 meta.adm = e.adm;
+                meta.nb_mask = nb_mask;
+                meta.fb_mask = fb_mask;
                 meta.near_exact = ne;
                 meta.all_exact = ne | fe;
-                meta.has_any = has_any as u8;
-                if has_any {
+                if (nb_mask | fb_mask) != 0 {
                     adm_cache.scores[slot_idx] = AdmScores { nb, fb };
                 }
             }
-            adm_near_exact = meta.near_exact;
-            adm_all_exact = meta.all_exact;
-            if meta.has_any != 0 {
+            adm_near_exact = meta.near_exact as u32;
+            adm_all_exact = meta.all_exact as u32;
+            let (mut nb_m, mut fb_m) = (meta.nb_mask, meta.fb_mask);
+            if (nb_m | fb_m) != 0 {
                 let sc = &adm_cache.scores[slot_idx];
-                let far_role = if e.kind == 0 { 0.7 } else { FAR_ROLE };
-                for i in 0..nt {
-                    if sc.nb[i] > 0.0 {
-                        best[i] = best[i].max(sc.nb[i] * 0.7);
-                    }
-                    if sc.fb[i] > 0.0 {
+                while nb_m != 0 {
+                    let i = nb_m.trailing_zeros() as usize;
+                    nb_m &= nb_m - 1;
+                    best[i] = best[i].max(sc.nb[i] * 0.7);
+                }
+                if fb_m != 0 {
+                    let far_role = if e.kind == 0 { 0.7 } else { FAR_ROLE };
+                    while fb_m != 0 {
+                        let i = fb_m.trailing_zeros() as usize;
+                        fb_m &= fb_m - 1;
                         best[i] = best[i].max(sc.fb[i] * far_role);
                     }
                 }
@@ -1809,14 +1868,18 @@ fn run(
         if unmatched > partial.map_or(allowed, |spare| spare.min(allowed)) {
             continue;
         }
-        let unmatched_non_kind = (0..nt).filter(|&i| best[i] <= 0.0 && (i >= 32 || kind_mask & (1 << i) == 0)).count();
+        let unmatched_non_kind = if unmatched == 0 {
+            0
+        } else {
+            (0..nt).filter(|&i| best[i] <= 0.0 && (i >= 32 || kind_mask & (1 << i) == 0)).count()
+        };
         let kind_town = !kind_hit
             && any_cls
             && nums.is_empty()
             && nt >= 2
             && unmatched == 0
             && e.adm != NONE
-            && (0..nt).all(|i| cls[i] || (named_before & (1 << i) == 0 && (adm_all_exact & (1 << i) != 0)));
+            && ((cls_cm | (!named_before & adm_all_exact)) & query_mask) == query_mask;
         // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
         // strictly before the comma, a candidate street matching only post-comma words in its display name has
         // swapped street and city across the comma: never treat it as a full match (which would short-circuit typo
@@ -1849,6 +1912,8 @@ fn run(
             && unmatched == 0
             && !full_exact
         {
+            // (v4: the names are in the cold record)
+            s.ent_cold(&mut e);
             let matches_full = |sid: u32, buf: &mut String| -> bool {
                 if sid == NONE || sid == e.name {
                     return false;
@@ -1856,11 +1921,10 @@ fn run(
                 let aw = text::words(s.strs().get(sid, buf), langs);
                 !aw.is_empty() && aw.len() <= nt && aw.iter().all(|w| words.iter().any(|qw| qw == w))
             };
-            let mut alt_buf = String::new();
-            let mut matched_translated = matches_full(e.name_en, &mut alt_buf);
+            let mut matched_translated = matches_full(e.name_en, &mut buf);
             if !matched_translated {
                 s.for_each_lang_name(id, |_, sid| {
-                    if matches_full(sid, &mut alt_buf) {
+                    if matches_full(sid, &mut buf) {
                         matched_translated = true;
                         return false;
                     }
@@ -1879,7 +1943,11 @@ fn run(
         }
         let text_avg = best[..nt].iter().sum::<f32>() / nt as f32;
         // (a missing pair of characters costs less than a missing word)
-        let missing_cost: f32 = (0..nt).filter(|&i| best[i] <= 0.0).map(|i| if is_pair[i] { 0.5 } else { 2.0 }).sum();
+        let missing_cost: f32 = if unmatched == 0 {
+            0.0
+        } else {
+            (0..nt).filter(|&i| best[i] <= 0.0).map(|i| if is_pair[i] { 0.5 } else { 2.0 }).sum()
+        };
         let name_typo = name_mask != 0 && (name_mask & !clean_name_mask) != 0;
         let mut score = 3.0 * text_avg + 1.2 * cov + 2.5 * (e.imp as f32 / 255.0) - missing_cost - 0.50 * kind_swaps as f32;
         if name_typo {
@@ -1909,7 +1977,7 @@ fn run(
             // (an object of that kind in that town, before one that only has the word in its name;
             // scaled down when only a distant county/state matches and kept below an exact full-name
             // landmark like "Central Park" or "Temple Bar")
-            let near_town = (0..nt).any(|i| !cls[i] && (adm_near_exact & (1 << i) != 0));
+            let near_town = (!cls_cm & adm_near_exact & query_mask) != 0;
             score += if near_town { 1.4 } else { 1.1 };
         }
         score += match (e.kind, e.rank >> 4) {
@@ -1925,11 +1993,17 @@ fn run(
 
         // ---- house numbers and postcodes
         let mut num = NONE;
+        let mut interp = 0u32;
         let (mut hx, mut hy) = (e.x, e.y);
         let mut missing = 0;
         // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
         // same first two digits)
         let (mut area_named, mut in_area) = (false, false);
+        // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
+        // candidates that have none of those fields according to their hot row)
+        if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr()) {
+            s.ent_cold(&mut e);
+        }
         // (a postcode is normalised once a query, however many candidates share it)
         let postcode: &str = if e.postcode != NONE && !nums.is_empty() {
             postcodes.entry(e.postcode).or_insert_with(|| norm_num(s.strs().get(e.postcode, &mut buf)))
@@ -1956,11 +2030,19 @@ fn run(
             let digits = *digits;
             let typing = !last_text && k == nums.len() - 1;
             if digits == 0 {
-                // a UK (`EC3R 7LP`, 3-char inward tail) or NL (`3521 CB`, 2-char letter tail) postcode
-                // (`text::parse_for` gives it no leading digits): a full one names a few dozen houses, and its
-                // district a few streets, so an entry in another district is rejected or penalized. Many entries
-                // carry no postcode: they neither gain nor lose. A house number is never read from it.
-                let tail = if q.len() == 6 && q.as_bytes()[..4].iter().all(u8::is_ascii_digit) { 2 } else { 3 };
+                // Country-shaped postcode (`text::parse_for` gives it no leading digits):
+                // UK (`EC3R 7LP`, 3-char inward), NL (`3521 CB`, 2-char letter tail), CA (`K1A 0B1`, 3-char LDU),
+                // IE Eircode (`D02 X285`, 4-char unique ID after 3-char routing key), PL/CZ/SK/SE (`31019`, 3-char
+                // local tail), PT (`1000001`, 3-char tail), BR (`01310100`, 3-char tail).
+                // A house number is never read from it; entries without a postcode neither gain nor lose.
+                let qb = q.as_bytes();
+                let tail = if qb.len() == 6 && qb[..4].iter().all(u8::is_ascii_digit) {
+                    2
+                } else if qb.len() == 7 && qb[0].is_ascii_alphabetic() && qb[1].is_ascii_digit() {
+                    4
+                } else {
+                    3
+                };
                 area_named = true;
                 if postcode.is_empty() {
                 } else if postcode == q.as_str() {
@@ -1986,9 +2068,14 @@ fn run(
                 score += 0.5;
                 continue;
             }
-            if allow_street_house && num == NONE && e.nnum > 0 {
+            if allow_street_house && num == NONE && interp == 0 && e.nnum > 0 {
                 let lead: u32 = q[..digits].parse().unwrap_or(u32::MAX);
                 let rest = &q[digits..];
+                let want_interp = p.interpolate && !typing && rest.is_empty() && lead > 0 && lead < u32::MAX && e.nnum >= 2;
+                let mut same_lo: Option<(u32, i32, i32)> = None;
+                let mut same_hi: Option<(u32, i32, i32)> = None;
+                let mut any_lo: Option<(u32, i32, i32)> = None;
+                let mut any_hi: Option<(u32, i32, i32)> = None;
                 // the number itself, else one that begins with it ("12-16", "12a"), else a range on the house
                 // that holds it ("5" of "3-5", "7" of "3-9" on the same side), else, while it is still being
                 // typed, the first that begins so ("12" of "121")
@@ -2013,9 +2100,25 @@ fn run(
                         if found.is_none() && !block && in_range(h.rest, h.n, lead) {
                             found = Some((i, 0.8, h.x, h.y));
                         }
+                        if want_interp && h.n > 0 {
+                            any_lo = Some((h.n, h.x, h.y));
+                            if (h.n & 1) == (lead & 1) {
+                                same_lo = Some((h.n, h.x, h.y));
+                            }
+                        }
                     } else if typing && found.is_none() {
                         if norm_num(&h.text()).starts_with(q.as_str()) {
                             found = Some((i, 0.6, h.x, h.y));
+                            return false;
+                        }
+                    } else if want_interp && found.is_none() {
+                        if any_hi.is_none() {
+                            any_hi = Some((h.n, h.x, h.y));
+                        }
+                        if same_hi.is_none() && (h.n & 1) == (lead & 1) {
+                            same_hi = Some((h.n, h.x, h.y));
+                        }
+                        if same_lo.is_none() || same_hi.is_some() {
                             return false;
                         }
                     } else if !typing {
@@ -2028,6 +2131,24 @@ fn run(
                     (hx, hy) = (x, y);
                     score += if street_typo { bonus * 0.4 } else { bonus };
                     continue;
+                }
+                if want_interp {
+                    type NumPt = (u32, i32, i32);
+                    let bracket = |lo: Option<NumPt>, hi: Option<NumPt>| -> Option<(NumPt, NumPt)> {
+                        let (l, h) = (lo?, hi?);
+                        let span = h.0.saturating_sub(l.0);
+                        let dx = (h.1 as i64 - l.1 as i64).abs();
+                        let dy = (h.2 as i64 - l.2 as i64).abs();
+                        (span > 0 && span <= 100 && dx <= 200_000 && dy <= 200_000).then_some((l, h))
+                    };
+                    if let Some((lo, hi)) = bracket(same_lo, same_hi).or_else(|| bracket(any_lo, any_hi)) {
+                        let t = (lead - lo.0) as f64 / (hi.0 - lo.0) as f64;
+                        hx = (lo.1 as f64 + t * (hi.1 - lo.1) as f64).round() as i32;
+                        hy = (lo.2 as f64 + t * (hi.2 - lo.2) as f64).round() as i32;
+                        interp = lead;
+                        score += if street_typo { 0.2 } else { 0.5 };
+                        continue;
+                    }
                 }
             }
             if e.hnr != NONE && eq_norm_num(s.strs().get(e.hnr, &mut buf), q) {
@@ -2072,15 +2193,16 @@ fn run(
                 continue;
             }
         }
+        let is_house = num != NONE || interp != 0;
         if has_filter {
-            let kept = if num != NONE { allow_houses && cc_ok } else { entry_ok };
+            let kept = if is_house { allow_houses && cc_ok } else { entry_ok };
             if !kept {
                 continue;
             }
         }
         if missing > 0 {
             // a number the street does not have: the street itself, further down
-            score -= if num != NONE {
+            score -= if is_house {
                 0.2
             } else if e.nnum > 0 {
                 0.5
@@ -2091,10 +2213,10 @@ fn run(
         if let Some((lon, lat, kx, kind_scale)) = pos_geo {
             // near the centre of the map first: use exact house coordinates for houses, and nearest point on the
             // bounding box for streets so long highways/avenues are not penalized by a far centroid
-            let (px, py) = if num != NONE {
+            let (px, py) = if is_house {
                 (hx as f64 / UNIT, hy as f64 / UNIT)
-            } else if let Some([w, n, ea, s]) = e.ext {
-                if e.kind == 1 {
+            } else if e.kind == 1 {
+                if let Some([w, n, ea, s]) = hot.map_or(e.ext, |h| h.street_ext(&e)) {
                     (lon.clamp(w as f64 / UNIT, ea as f64 / UNIT), lat.clamp(s as f64 / UNIT, n as f64 / UNIT))
                 } else {
                     (e.lon(), e.lat())
@@ -2110,7 +2232,9 @@ fn run(
                 score += 3.0 + 3.0 / (1.0 + km as f32 / kind_scale);
             }
         }
-        hits.push((Hit { shard, ent: id, num, score, x: hx, y: hy }, e.name, e.kind));
+        // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
+        let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
+        hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind));
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {
@@ -2148,11 +2272,12 @@ fn run(
     let mut kept: Vec<(u32, u32, i32, i32, u8)> = Vec::new();
     let mut push_dedup = |slice: &[(Hit, u32, u8)]| {
         for &(h, name, kind) in slice {
+            let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };
             let near_hit = |k: &(u32, u32, i32, i32, u8)| metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0;
-            if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == (h.num == NONE) && near_hit(k)) {
+            if kept.iter().any(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == !h.is_street_house() && near_hit(k)) {
                 continue;
             }
-            kept.push((name, h.num, h.x, h.y, kind));
+            kept.push((name, if h.is_street_house() { 0 } else { NONE }, h.x, h.y, kind));
             out.push(h);
             if out.len() >= p.limit {
                 return true;
@@ -2201,7 +2326,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let langs = s.effective_langs();
     let all = words_of(q_str, langs);
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
-    let parsed = parse_of(q_str, s.meta.cc == "nl");
+    let parsed = parse_of(q_str, text::PostcodeMode::from_cc(&s.meta.cc));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !q_str.trim_end().ends_with('.');
     let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
@@ -2397,7 +2522,13 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         String::new()
     };
     let mut postcode_match: Option<&'static str> = None;
-    let mut housenumber_match: Option<&'static str> = if hit.num != NONE { Some("exact") } else { None };
+    let mut housenumber_match: Option<&'static str> = if hit.num != NONE {
+        Some("exact")
+    } else if hit.interp != 0 {
+        Some("interpolated")
+    } else {
+        None
+    };
     let mut unmatched_num = false;
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
@@ -2455,7 +2586,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     if matches!(postcode_match, Some("exact" | "prefix" | "leading_zero")) {
         push_field("postcode");
     }
-    if housenumber_match == Some("exact") {
+    if matches!(housenumber_match, Some("exact" | "interpolated")) {
         push_field("housenumber");
     } else if unmatched_num && housenumber_match.is_none() {
         housenumber_match = Some("missing");

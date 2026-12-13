@@ -207,10 +207,10 @@ fn cache_key(path: &str, ps: &[(String, String)]) -> String {
     let single: &[&str] = if ep == "/structured" {
         &[
             "street", "housenumber", "postcode", "city", "district", "county", "state", "countrycode", "lat", "lon", "limit", "zoom", "lang",
-            "bbox", "location_bias_scale", "dedupe", "debug",
+            "bbox", "location_bias_scale", "dedupe", "debug", "interpolate",
         ]
     } else {
-        &["q", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale", "dedupe", "debug"]
+        &["q", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale", "dedupe", "debug", "interpolate"]
     };
     for &name in single {
         if let Some((_, v)) = ps.iter().find(|(a, _)| a == name) {
@@ -235,8 +235,36 @@ fn cache_key(path: &str, ps: &[(String, String)]) -> String {
     k
 }
 
+/// Maximum HTTP request body accepted by `POST /batch` (64 KB).
+const MAX_BATCH_BODY: usize = 65_536;
+/// Maximum number of queries accepted in a single `POST /batch` JSON array.
+const MAX_BATCH_ITEMS: usize = 100;
+
+#[derive(serde::Deserialize)]
+struct BatchItem {
+    #[serde(default)]
+    q: String,
+    lon: Option<f64>,
+    lat: Option<f64>,
+    zoom: Option<f64>,
+    limit: Option<usize>,
+    #[serde(default)]
+    lang: String,
+    bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    layer: Vec<String>,
+    #[serde(default)]
+    osm_tag: Vec<String>,
+    #[serde(default)]
+    interpolate: bool,
+    #[serde(default)]
+    reverse: bool,
+    radius: Option<f64>,
+}
+
 struct Job {
     target: String,
+    body: Option<Vec<u8>>,
     came: Instant,
     reply: mpsc::SyncSender<Answer>,
     /// the session a request belongs to (`session=`), whose newer keystroke replaces it while it waits
@@ -344,7 +372,13 @@ fn worker(sh: &Shared, extra: bool) {
         let i = Stage::Queue as usize;
         sh.stats.stage_ns[i].fetch_add(job.came.elapsed().as_nanos() as u64, Relaxed);
         sh.stats.stage_calls[i].fetch_add(1, Relaxed);
-        let a = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(sh, &job.target))) {
+        let a = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(body) = job.body {
+                handle_batch(sh, &body)
+            } else {
+                handle(sh, &job.target)
+            }
+        })) {
             Ok(a) => a,
             Err(_) => {
                 sh.stats.errors.fetch_add(1, Relaxed);
@@ -358,12 +392,23 @@ fn worker(sh: &Shared, extra: bool) {
 
 /// A search through the workers, or anything else at once.
 fn dispatch(sh: &Shared, target: &str) -> Answer {
-    let search = target.starts_with("/api") || target.starts_with("/reverse") || target.starts_with("/structured");
+    dispatch_job(sh, target, None)
+}
+
+fn dispatch_batch(sh: &Shared, body: Vec<u8>) -> Answer {
+    dispatch_job(sh, "/batch", Some(body))
+}
+
+fn dispatch_job(sh: &Shared, target: &str, body: Option<Vec<u8>>) -> Answer {
+    let search = body.is_some() || target.starts_with("/api") || target.starts_with("/reverse") || target.starts_with("/structured");
     if !search || sh.workers == 0 {
-        return handle(sh, target);
+        return match body {
+            Some(b) => handle_batch(sh, &b),
+            None => handle(sh, target),
+        };
     }
     let (tx, rx) = mpsc::sync_channel(1);
-    let session = session_of(target);
+    let session = if body.is_none() { session_of(target) } else { None };
     {
         let mut q = sh.queue.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sid) = session {
@@ -383,10 +428,88 @@ fn dispatch(sh: &Shared, target: &str) -> Answer {
                 }
             }
         }
-        q.push_back(Job { target: target.to_string(), came: Instant::now(), reply: tx, session });
+        q.push_back(Job { target: target.to_string(), body, came: Instant::now(), reply: tx, session });
     }
     sh.ready.notify_one();
     rx.recv().unwrap_or_else(|_| answer(500, "application/json", r#"{"message":"error"}"#.into()))
+}
+
+fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
+    let st = &sh.stats;
+    st.requests.fetch_add(1, Relaxed);
+    let t = Instant::now();
+    let items: Vec<BatchItem> = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            st.bad.fetch_add(1, Relaxed);
+            return answer(400, "application/json", r#"{"message":"invalid json array"}"#.into());
+        }
+    };
+    if items.len() > MAX_BATCH_ITEMS {
+        st.bad.fetch_add(1, Relaxed);
+        return answer(400, "application/json", r#"{"message":"too many batch items (max 100)"}"#.into());
+    }
+    let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = String::with_capacity(2 + items.len() * 256);
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let lon = item.lon.filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+        let lat = item.lat.filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
+        let tags: Vec<&str> = item.osm_tag.iter().take(MAX_FILTER_ITEMS).map(String::as_str).collect();
+        let layers: Vec<&str> = item.layer.iter().take(MAX_FILTER_ITEMS).map(String::as_str).collect();
+        let filter = Filter::parse(&tags, &layers);
+        let active_filter = (!filter.is_empty()).then(|| Arc::new(filter));
+        let limit = item.limit.unwrap_or(1).clamp(1, 50);
+        if item.reverse {
+            if let (Some(x), Some(y)) = (lon, lat) {
+                let rad = item.radius.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0).clamp(0.001, 50.0);
+                let hits = w.reverse_filtered(x, y, limit, rad, active_filter.as_deref());
+                out.push_str(&w.photon_json(&hits, &item.lang));
+            } else {
+                out.push_str(r#"{"features":[],"type":"FeatureCollection"}"#);
+            }
+            continue;
+        }
+        let q: String = item.q.trim().chars().take(200).collect();
+        if q.is_empty() {
+            out.push_str(r#"{"features":[],"type":"FeatureCollection"}"#);
+            continue;
+        }
+        let bbox = item.bbox.filter(|b| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3]);
+        let zoom = item.zoom.filter(|z| z.is_finite()).map(|z| z.clamp(0.0, 22.0));
+        let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
+        let (lon_opt, lat_opt) = match (lon, lat) {
+            (Some(x), Some(y)) => (Some(x), Some(y)),
+            _ => (None, None),
+        };
+        let p = Query {
+            q,
+            lon: lon_opt,
+            lat: lat_opt,
+            limit: ask,
+            bbox,
+            typos: true,
+            zoom,
+            filter: active_filter.clone(),
+            interpolate: item.interpolate,
+        };
+        let mut hits = w.search(&p);
+        if let Some(flt) = active_filter.as_deref() {
+            hits.retain(|h| w.keeps(flt, h));
+            hits.truncate(limit);
+        }
+        out.push_str(&w.photon_json(&hits, &item.lang));
+    }
+    out.push(']');
+    let us = t.elapsed().as_micros() as u64;
+    st.answered.fetch_add(1, Relaxed);
+    st.micros.fetch_add(us, Relaxed);
+    st.buckets[BUCKETS.iter().position(|&x| us <= x).unwrap_or(BUCKETS.len())].fetch_add(1, Relaxed);
+    st.recent.push(us);
+    answer(200, "application/json; charset=utf-8", out)
 }
 
 fn handle(sh: &Shared, target: &str) -> Answer {
@@ -452,7 +575,8 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             let active_filter = (!filter.is_empty()).then(|| Arc::new(filter));
             // Filter runs inside search::run, so we only need a modest buffer for cross-shard dedup.
             let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
-            let p = Query { q, lon: f("lon"), lat: f("lat"), limit: ask, bbox, typos: true, zoom, filter: active_filter.clone() };
+            let interpolate = matches!(get("interpolate"), Some("1" | "true" | "yes"));
+            let p = Query { q, lon: f("lon"), lat: f("lat"), limit: ask, bbox, typos: true, zoom, filter: active_filter.clone(), interpolate };
             let lang = get("lang").unwrap_or("").to_string();
             let debug = matches!(get("debug"), Some("1" | "true" | "yes"));
             stage::add(Stage::Parse, t_parse);
@@ -690,6 +814,8 @@ fn reason(s: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
         414 => "URI Too Long",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -814,6 +940,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
         let mut close = version != "HTTP/1.1";
         let mut force_close = false;
         let mut accepts_gzip = false;
+        let mut content_length: Option<usize> = None;
+        let mut bad_cl = false;
         loop {
             let Some(left) = header_deadline.checked_duration_since(Instant::now()) else { return };
             let _ = rd.get_ref().set_read_timeout(Some(left.max(Duration::from_millis(1))));
@@ -852,9 +980,19 @@ fn connection(sh: &Shared, stream: TcpStream) {
                         close = false;
                     }
                 }
-                // (a body is never expected: a request with one is answered and the connection closed regardless of Connection header order)
-                if k.eq_ignore_ascii_case("content-length") && v.trim() != "0" {
-                    force_close = true;
+                if k.eq_ignore_ascii_case("content-length") {
+                    match v.trim().parse::<usize>() {
+                        Ok(cl) => {
+                            if let Some(prev) = content_length {
+                                if prev != cl {
+                                    bad_cl = true;
+                                }
+                            } else {
+                                content_length = Some(cl);
+                            }
+                        }
+                        Err(_) => bad_cl = true,
+                    }
                 }
                 if k.eq_ignore_ascii_case("accept-encoding")
                     && v.split(',').any(|t| t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("gzip"))
@@ -863,20 +1001,48 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 }
             }
         }
-        let close = close || force_close;
+        if bad_cl {
+            let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let path_only = target.split_once('?').map_or(target, |(p, _)| p);
+        let is_post_batch = method == "POST" && matches!(path_only, "/batch" | "/batch/");
+        if !is_post_batch && content_length.is_some_and(|n| n > 0) {
+            force_close = true;
+        }
         let a = if method == "GET" || method == "HEAD" {
             dispatch(sh, target)
+        } else if is_post_batch {
+            match content_length {
+                None => {
+                    force_close = true;
+                    answer(411, "application/json", r#"{"message":"content-length required"}"#.into())
+                }
+                Some(cl) if cl > MAX_BATCH_BODY => {
+                    force_close = true;
+                    answer(413, "application/json", r#"{"message":"payload too large (max 64 KB)"}"#.into())
+                }
+                Some(cl) => {
+                    let mut body = vec![0u8; cl];
+                    let _ = rd.get_ref().set_read_timeout(Some(HEADER_TIMEOUT));
+                    if rd.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    dispatch_batch(sh, body)
+                }
+            }
         } else if method == "OPTIONS" && cors {
             Answer {
                 status: 204,
                 ctype: "text/plain",
                 body: String::new(),
-                extra: "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Max-Age: 86400\r\n".into(),
+                extra: "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\n".into(),
             }
         } else {
             let allow = if cors { "Allow: GET, HEAD, OPTIONS\r\n" } else { "Allow: GET, HEAD\r\n" };
             Answer { status: 405, ctype: "text/plain", body: "GET only".into(), extra: allow.into() }
         };
+        let close = close || force_close;
         let t_write = Instant::now();
         let written = write_http_response(
             &mut resp,
@@ -905,9 +1071,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
     }
 }
 
-/// What the data looks like on disk right now: its real path and every shard's inode, size and time (sec + nsec).
+/// What the data looks like on disk right now: its real path and every shard's identity (inode, size and mtime).
 fn fingerprint(p: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     let real = std::fs::canonicalize(p).ok()?;
     let mut out = real.display().to_string();
     let mut files = vec![];
@@ -924,7 +1089,8 @@ fn fingerprint(p: &std::path::Path) -> Option<String> {
     }
     for f in files {
         let m = std::fs::metadata(&f).ok()?;
-        out.push_str(&format!("|{}:{}:{}:{}:{}", f.display(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
+        let (path, ino, len, sec, nsec) = crate::format::file_ident(&f, &m);
+        out.push_str(&format!("|{}:{ino}:{len}:{sec}:{nsec}", path.display()));
     }
     Some(out)
 }

@@ -10,7 +10,9 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub const MAGIC: &[u8; 8] = b"TACHYON\x03";
+pub const MAGIC: &[u8; 8] = b"TACHYON\x04";
+/// The format before: every entry one varint record (`EntData`). Still read.
+pub const MAGIC_V3: &[u8; 8] = b"TACHYON\x03";
 /// Legacy v3 shard magic accepted on read.
 pub const MAGIC_LEGACY: &[u8; 8] = b"ORTOLAN\x03";
 pub const NONE: u32 = u32::MAX;
@@ -18,6 +20,20 @@ pub const NONE: u32 = u32::MAX;
 pub const FC_BLOCK: usize = 16;
 /// Entry records are addressed in blocks of this many.
 pub const ENT_BLOCK: usize = 8;
+/// Hot rows and cold records (v4) are addressed in blocks of this many.
+pub const HOT_BLOCK: usize = 16;
+/// Street lines (v4) are addressed in blocks of this many streets.
+pub const GEOM_BLOCK: usize = 16;
+/// The layout of a v4 shard this build writes and reads (`Meta::rev`). 1: house OSM ids are found through the
+/// cold record (no `NumOsmOff`), house number offsets count from a base at the head of the cold block, and
+/// `GeomOff` has one entry a block of `GEOM_BLOCK` streets. 2: as 1, with every field of a hot row and every
+/// word number bit-packed at the bits this shard's largest value needs (`Hot` holds bits, not bytes), and the
+/// word masks folded onto 32 bits (`Masks::Folded`).
+pub const V4_REV: u8 = 2;
+/// The oldest layout of a v4 shard still read.
+pub const V4_REV_MIN: u8 = 1;
+/// No offset: an entry without house OSM ids (`Ent::num_osm_off`).
+pub const NONE_OFF: u64 = u64::MAX;
 /// Coordinates are kept in units of 1e-5 degrees (about a metre).
 pub const UNIT: f64 = 1e5;
 /// The grid's cells are this many units wide: 0.01 degrees, about a kilometre.
@@ -65,14 +81,192 @@ pub enum Sec {
     AdmLangNames,
     NumOsmOff,
     NumOsmData,
+    EntHot,
+    EntHotOff,
+    EntCold,
+    EntColdOff,
 }
-const N_SEC: usize = 35;
+const N_SEC: usize = 39;
+
+/// How wide a hot row's (v4) fields are where that depends on the shard; all 0 in a v3 shard. Layout revision 1:
+/// `class`, `adm`, `x`, `y` and `word` in bytes, the rest unused. Revision 2: every field in bits.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hot {
+    pub class: u8,
+    pub adm: u8,
+    pub x: u8,
+    pub y: u8,
+    pub word: u8,
+    /// the word counts `nw`, `nn`, `nx`, `nc` (revision 2)
+    #[serde(default, skip_serializing_if = "is_zero4")]
+    pub counts: [u8; 4],
+    /// where the entry's words begin behind its block's rows, and its cold record in the block's, in bytes
+    /// (revision 2; a `u16` each in revision 1)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub word_at: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cold_at: u8,
+}
+fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero4(v: &[u8; 4]) -> bool {
+    *v == [0; 4]
+}
+impl Hot {
+    /// The fixed part of a row: flags, importance, rank, the four word counts (revision 1).
+    pub const FIXED: usize = 7;
+    /// After the fields: where the entry's words begin behind its block's rows, and its cold record in the
+    /// block's (a `u16` each, in bytes; revision 1).
+    pub const TAIL: usize = 4;
+    /// A row's length in bytes (revision 1).
+    pub fn row(&self) -> usize {
+        Hot::FIXED + self.class as usize + self.adm as usize + self.x as usize + self.y as usize + Hot::TAIL
+    }
+    /// The fewest bytes that hold `max`.
+    pub fn width(max: u64) -> u8 {
+        assert!(max <= u32::MAX as u64, "a hot field over 32 bits");
+        (1 + (max >= 1 << 8) as u8) + (max >= 1 << 16) as u8 + (max >= 1 << 24) as u8
+    }
+    /// The fewest bits that hold `max` (0 for 0).
+    pub fn bits(max: u64) -> u8 {
+        assert!(max <= u32::MAX as u64, "a hot field over 32 bits");
+        (64 - max.leading_zeros()) as u8
+    }
+}
+
+/// The fields of a hot row, in the order they are stored.
+pub mod hf {
+    pub const FLAGS: usize = 0;
+    pub const IMP: usize = 1;
+    pub const RANK: usize = 2;
+    pub const NW: usize = 3;
+    pub const NN: usize = 4;
+    pub const NX: usize = 5;
+    pub const NC: usize = 6;
+    pub const CLASS: usize = 7;
+    pub const ADM: usize = 8;
+    pub const X: usize = 9;
+    pub const Y: usize = 10;
+    pub const WORD_AT: usize = 11;
+    pub const COLD_AT: usize = 12;
+    pub const N: usize = 13;
+}
+
+/// A v4 shard's hot rows as bit positions, for either layout revision: a revision-1 row is the case of every
+/// field a whole number of bytes. Little-endian bit order: field `k` of row `i` of a block starting at byte `b`
+/// is the `width[k]` bits from bit `8 * b + i * row + at[k]`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub width: [u8; hf::N],
+    pub at: [u16; hf::N],
+    mask: [u32; hf::N],
+    /// a row's length in bits
+    pub row: usize,
+    /// the bits of a word number
+    pub word: u32,
+    word_mask: u32,
+}
+impl Layout {
+    pub fn new(width: [u8; hf::N], word: u8) -> Layout {
+        let mut l = Layout { width, word: word as u32, word_mask: mask(word), ..Default::default() };
+        // (a row is at most 3 * 8 + 4 * 8 + 6 * 32 bits)
+        let mut at = 0;
+        for (k, &w) in width.iter().enumerate() {
+            l.at[k] = at;
+            l.mask[k] = mask(w);
+            at += w as u16;
+        }
+        l.row = at as usize;
+        l
+    }
+    /// The layout `meta.hot` describes in layout revision `rev`.
+    pub fn of(h: &Hot, rev: u8) -> Result<Layout, String> {
+        match rev {
+            1 => {
+                if [h.class, h.adm, h.x, h.y, h.word].iter().any(|w| !(1..=4).contains(w)) {
+                    return Err(format!("hot row field widths out of range ({h:?})"));
+                }
+                let b = |w: u8| 8 * w;
+                Ok(Layout::new([8, 8, 8, 8, 8, 8, 8, b(h.class), b(h.adm), b(h.x), b(h.y), 16, 16], b(h.word)))
+            }
+            2 => {
+                let w = [8, 8, 8, h.counts[0], h.counts[1], h.counts[2], h.counts[3], h.class, h.adm, h.x, h.y, h.word_at, h.cold_at];
+                if h.counts.iter().any(|&c| c > 8) || w.iter().any(|&b| b > 32) || !(1..=32).contains(&h.word) {
+                    return Err(format!("hot row field widths out of range ({h:?})"));
+                }
+                Ok(Layout::new(w, h.word))
+            }
+            _ => Err(format!("layout revision {rev}")),
+        }
+    }
+    /// Bytes the rows of a block of `rows` entries take (its words begin behind them).
+    #[inline(always)]
+    pub fn rows_len(&self, rows: usize) -> usize {
+        (rows * self.row).div_ceil(8)
+    }
+    /// Bytes `n` word numbers take.
+    #[inline(always)]
+    pub fn words_len(&self, n: usize) -> usize {
+        (n * self.word as usize).div_ceil(8)
+    }
+}
+#[inline(always)]
+fn mask(bits: u8) -> u32 {
+    if bits == 0 {
+        0
+    } else {
+        u32::MAX >> (32 - bits as u32)
+    }
+}
+/// The 64 bits from bit `bit` of `b` on, of which the low 57 are whole (eight bytes must be readable).
+#[inline(always)]
+fn load(b: &[u8], bit: usize) -> u64 {
+    let at = bit >> 3;
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) >> (bit & 7)
+}
+
+/// The words' letter masks (`Shard::masks`).
+#[derive(Clone, Copy)]
+pub enum Masks<'a> {
+    Wide(&'a [u64]),
+    Folded(&'a [u32]),
+}
+
+/// Writes numbers at a given number of bits each, little-endian bit order (the hot rows and word numbers of a
+/// v4 shard).
+#[derive(Default)]
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+impl BitWriter {
+    #[inline]
+    pub fn push(&mut self, v: u32, bits: u8) {
+        assert!(v as u64 <= mask(bits) as u64, "{v} does not fit in {bits} bits");
+        self.acc |= (v as u64) << self.n;
+        self.n += bits as u32;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+    /// Fills the last byte with zeros.
+    pub fn align(&mut self) {
+        if self.n > 0 {
+            self.out.push(self.acc as u8);
+            (self.acc, self.n) = (0, 0);
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Meta {
     /// ISO country code in lower case, or "world" for the shard of places known everywhere
     pub cc: String,
-    pub langs: u32,
+    pub langs: u64,
     pub built: String,
     pub data_date: String,
     pub sources: Vec<String>,
@@ -86,6 +280,12 @@ pub struct Meta {
     pub origin: [i32; 2],
     /// country code -> its name, and its names by language
     pub countries: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// the field widths of the hot rows (v4)
+    #[serde(default)]
+    pub hot: Hot,
+    /// the layout revision of a v4 shard (`V4_REV`); 0 in a v3 shard and in the first v4 shards
+    #[serde(default)]
+    pub rev: u8,
     /// optional custom `(abbr, canonical)` street-type synonyms loaded via `--street-synonyms` at build time
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub synonyms: Vec<(String, String)>,
@@ -197,6 +397,7 @@ pub struct Writer {
     pos: u64,
     table: Vec<(u32, u64, u64)>,
     open: Option<(u32, u64)>,
+    magic: &'static [u8; 8],
 }
 const HEADER: u64 = 16 + (N_SEC as u64) * 24;
 
@@ -283,7 +484,12 @@ impl Writer {
     pub fn create(path: &Path) -> io::Result<Writer> {
         let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
         w.write_all(&vec![0u8; HEADER as usize])?;
-        Ok(Writer { w, pos: HEADER, table: Vec::new(), open: None })
+        Ok(Writer { w, pos: HEADER, table: Vec::new(), open: None, magic: MAGIC })
+    }
+    /// For a shard in the format before (`EntData`, `EntBlocks`).
+    pub fn v3(mut self) -> Writer {
+        self.magic = MAGIC_V3;
+        self
     }
     /// Writes `s` as if its sections had been written here directly.
     pub fn append(&mut self, s: Sections) -> io::Result<()> {
@@ -300,7 +506,7 @@ impl Writer {
         let mut f = self.w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         let mut head = Vec::with_capacity(HEADER as usize);
-        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(self.magic);
         head.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
         for (id, off, len) in &self.table {
             head.extend_from_slice(&(*id as u64).to_le_bytes());
@@ -437,11 +643,12 @@ pub struct Fc<'a> {
 }
 
 impl<'a> Fc<'a> {
-    fn head(&self, b: usize) -> &'a str {
-        let Some(&off) = self.blocks.get(b) else { return "" };
+    #[inline(always)]
+    fn head_bytes(&self, b: usize) -> &'a [u8] {
+        let Some(&off) = self.blocks.get(b) else { return b"" };
         let mut p = off as usize;
         let n = get(self.data, &mut p) as usize;
-        self.data.get(p..p.saturating_add(n)).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("")
+        self.data.get(p..p.saturating_add(n)).unwrap_or(b"")
     }
     /// The string with this number, written into `buf`.
     pub fn get<'b>(&self, id: u32, buf: &'b mut String) -> &'b str {
@@ -473,42 +680,79 @@ impl<'a> Fc<'a> {
         s
     }
     /// The number of the first string that is not below `s`.
+    #[inline]
     pub fn lower_bound(&self, s: &str) -> u32 {
-        // the last block whose first string is not above s
+        self.lower_bound_bytes(s.as_bytes())
+    }
+    /// Exact lookup in one binary search and one stack-buffered block walk (zero heap allocation).
+    pub fn find(&self, s: &str) -> Option<u32> {
+        let target = s.as_bytes();
         let (mut lo, mut hi) = (0usize, self.blocks.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.head(mid) <= s {
+            if self.head_bytes(mid) <= target {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         if lo == 0 {
-            return 0;
+            return None;
         }
         let b = lo - 1;
-        let mut found = self.len.min(((b + 1) * FC_BLOCK) as u32);
-        let mut buf = String::new();
-        self.scan((b * FC_BLOCK) as u32, found, &mut buf, |id, w| {
-            if w >= s {
-                found = id;
-                return false;
+        let start = (b * FC_BLOCK) as u32;
+        let end = self.len.min(((b + 1) * FC_BLOCK) as u32);
+        let &off = self.blocks.get(b)?;
+        let mut p = off as usize;
+        let n = get(self.data, &mut p) as usize;
+        let first = self.data.get(p..p.saturating_add(n))?;
+        match first.cmp(target) {
+            std::cmp::Ordering::Equal => return Some(start),
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Less => {}
+        }
+        let mut v = FcBuf::new();
+        v.extend(first);
+        p += n;
+        for id in start + 1..end {
+            let lcp = get(self.data, &mut p) as usize;
+            let n = get(self.data, &mut p) as usize;
+            let rest = self.data.get(p..p.saturating_add(n))?;
+            v.truncate(lcp);
+            v.extend(rest);
+            p += n;
+            match v.as_bytes().cmp(target) {
+                std::cmp::Ordering::Equal => return Some(id),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => {}
             }
-            true
-        });
-        found
-    }
-    pub fn find(&self, s: &str) -> Option<u32> {
-        let i = self.lower_bound(s);
-        let mut buf = String::new();
-        (i < self.len && self.get(i, &mut buf) == s).then_some(i)
+        }
+        None
     }
     /// The numbers [lo, hi) of the strings that begin with `p`.
     pub fn prefix_range(&self, p: &str) -> (u32, u32) {
-        let lo = self.lower_bound(p);
-        let mut end = p.as_bytes().to_vec();
-        // the smallest string above everything that begins with p
+        let pb = p.as_bytes();
+        let lo = self.lower_bound_bytes(pb);
+        if pb.len() <= 64 {
+            let mut end = [0u8; 64];
+            let mut len = pb.len();
+            end[..len].copy_from_slice(pb);
+            // the smallest byte string above everything that begins with p
+            while len > 0 {
+                len -= 1;
+                if end[len] < 0xFF {
+                    end[len] += 1;
+                    len += 1;
+                    break;
+                }
+            }
+            if len == 0 {
+                return (lo, self.len);
+            }
+            let hi = self.lower_bound_bytes(&end[..len]);
+            return (lo, hi.max(lo));
+        }
+        let mut end = pb.to_vec();
         while let Some(last) = end.pop() {
             if last < 0xFF {
                 end.push(last + 1);
@@ -526,7 +770,7 @@ impl<'a> Fc<'a> {
         let (mut lo, mut hi) = (0usize, self.blocks.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.head(mid).as_bytes() <= s {
+            if self.head_bytes(mid) <= s {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -536,16 +780,30 @@ impl<'a> Fc<'a> {
             return 0;
         }
         let b = lo - 1;
-        let mut found = self.len.min(((b + 1) * FC_BLOCK) as u32);
-        let mut buf = String::new();
-        self.scan((b * FC_BLOCK) as u32, found, &mut buf, |id, w| {
-            if w.as_bytes() >= s {
-                found = id;
-                return false;
+        let start = (b * FC_BLOCK) as u32;
+        let end = self.len.min(((b + 1) * FC_BLOCK) as u32);
+        let Some(&off) = self.blocks.get(b) else { return end };
+        let mut p = off as usize;
+        let n = get(self.data, &mut p) as usize;
+        let Some(first) = self.data.get(p..p.saturating_add(n)) else { return end };
+        if first >= s {
+            return start;
+        }
+        let mut v = FcBuf::new();
+        v.extend(first);
+        p += n;
+        for id in start + 1..end {
+            let lcp = get(self.data, &mut p) as usize;
+            let n = get(self.data, &mut p) as usize;
+            let Some(rest) = self.data.get(p..p.saturating_add(n)) else { return end };
+            v.truncate(lcp);
+            v.extend(rest);
+            p += n;
+            if v.as_bytes() >= s {
+                return id;
             }
-            true
-        });
-        found
+        }
+        end
     }
     /// The strings with these numbers (in ascending order), each given to `each`: the strings of one block are
     /// decoded in one walk, not one walk each.
@@ -641,8 +899,10 @@ pub struct Ent<'a> {
     /// west, north, east, south
     pub ext: Option<[i32; 4]>,
     pub imp: u8,
-    /// low four bits: what it is as an address (`atype`), high four: how large a place (`psize`)
+    /// low four bits: what it is as an address (`atype`), bits 4..6: how large a place (`psize`)
     pub rank: u8,
+    /// whether the entry carries a postcode (in v4: bit 7 of the stored rank byte)
+    pub has_pc: bool,
     pub osm_type: u8,
     pub osm_id: u64,
     /// how many of the name words are the display name's
@@ -652,8 +912,43 @@ pub struct Ent<'a> {
     /// words of the street a named object stands on
     pub nc: u8,
     toks: &'a [u8],
+    /// bits a word number takes in `toks` (v4), 0 for varints (v3)
+    tw: u8,
+    flags: u8,
+    /// whether the fields of the cold record are filled (always in v3)
+    cold: bool,
+    /// where its cold record begins in its block (v4)
+    cold_rel: u32,
+    /// byte offset of a street's extent inside `EntHot` (v4, 0 if none)
+    ext_off: usize,
+    id: u32,
+    /// where its house numbers begin; with `nnum` only right once the cold record is read (`Shard::ent_cold`),
+    /// before that `nnum` says only whether there are any
     pub num_off: u64,
     pub nnum: u32,
+    /// where the OSM ids of its house numbers begin in `NumOsmData` (v4, once the cold record is read), or
+    /// `NONE_OFF`: none are stored, or a v3 shard, which finds them by the entry's number (`Shard::num_osm`)
+    pub num_osm_off: u64,
+}
+/// An extent of a v4 shard around the point (`x`, `y`): how far west, with a bit that says whether north, east
+/// and south follow (a point's extent is one byte).
+#[inline]
+fn get_ext(b: &[u8], p: &mut usize, x: i32, y: i32) -> [i32; 4] {
+    let v = get(b, p);
+    let w = x - (v >> 1) as i32;
+    let (mut n, mut ea, mut s) = (y, x, y);
+    if v & 1 != 0 {
+        n += get(b, p) as i32;
+        ea += get(b, p) as i32;
+        s -= get(b, p) as i32;
+    }
+    [w, n, ea, s]
+}
+/// `w` bytes at `at` as a number (little-endian, 1 to 4 bytes; four bytes must be readable).
+#[cfg(test)]
+#[inline(always)]
+fn rd(b: &[u8], at: usize, w: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) & (u32::MAX >> (32 - 8 * w as u32))
 }
 /// What an entry is as part of an address (Photon's `type`).
 pub const ATYPE: [&str; 9] = ["house", "street", "locality", "district", "city", "county", "state", "country", "other"];
@@ -677,12 +972,43 @@ pub const F_OSM: u8 = 16;
 pub const F_EN: u8 = 32;
 pub const F_ADDR: u8 = 64;
 pub const F_JOINED: u8 = 128;
+/// High bit of the stored `rank` byte in v4: whether the cold record carries a postcode.
+pub const R_POSTCODE: u8 = 0x80;
+
+/// Word numbers of `bits` bits each (v4; `toks` holds eight readable bytes past the last one's first).
+#[inline(always)]
+fn copy_tokens(toks: &[u8], bits: u32, out: &mut [u32]) {
+    let n = out.len();
+    if n == 0 {
+        return;
+    }
+    let m = mask(bits as u8);
+    // (one bounds check for all of them)
+    let toks = &toks[..(((n - 1) * bits as usize) >> 3) + 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = load(toks, i * bits as usize) as u32 & m;
+    }
+}
 
 impl Ent<'_> {
+    /// Whether the entry carries its own street or house number (`F_ADDR`).
+    #[inline(always)]
+    pub fn has_addr(&self) -> bool {
+        self.flags & F_ADDR != 0
+    }
+    /// Whether the cold fields (`name`, `postcode`, `osm_id`, etc.) are already decoded.
+    #[inline(always)]
+    pub fn is_cold_loaded(&self) -> bool {
+        self.cold
+    }
     /// Its word numbers: names first, then extras, then the words of its street. Returns how many.
     #[inline]
     pub fn tokens(&self, out: &mut [u32; 96]) -> usize {
         let n = (self.nn as usize + self.nx as usize + self.nc as usize).min(96);
+        if self.tw != 0 {
+            copy_tokens(self.toks, self.tw as u32, &mut out[..n]);
+            return n;
+        }
         let mut p = 0;
         for slot in out.iter_mut().take(n) {
             *slot = get(self.toks, &mut p) as u32;
@@ -766,13 +1092,19 @@ pub struct Shard {
     pub meta: Meta,
     pub n_ents: u32,
     pub n_words: u32,
+    /// entries as hot rows and cold records (`TACHYON\x04`), not as one record each
+    pub v4: bool,
+    /// where a hot row's fields are (v4)
+    hot: Layout,
     /// the file it was opened from: path, inode, size, modification time (seconds and nanoseconds)
     pub ident: (std::path::PathBuf, u64, u64, i64, i64),
 }
 
 /// The sections every question touches: the dictionary and its masks, pairs and lengths, where postings and
 /// entries begin, the place words, the grid's keys and the prefix keys (warm start, level 0).
-pub const LEVEL0: [Sec; 18] = [
+pub const LEVEL0: [Sec; 20] = [
+    Sec::EntHotOff,
+    Sec::EntColdOff,
     Sec::Meta,
     Sec::DictBlocks,
     Sec::DictData,
@@ -793,9 +1125,11 @@ pub const LEVEL0: [Sec; 18] = [
     Sec::WordBloom,
 ];
 /// The rest: postings, entries, strings, house numbers, places, the grid, street lines, translated names, house OSM IDs (level 1).
-pub const LEVEL1: [Sec; 16] = [
+pub const LEVEL1: [Sec; 18] = [
     Sec::PostData,
     Sec::EntData,
+    Sec::EntHot,
+    Sec::EntCold,
     Sec::StrBlocks,
     Sec::StrData,
     Sec::AdmData,
@@ -818,6 +1152,25 @@ fn cast<T>(b: &[u8]) -> &[T] {
     mid
 }
 
+/// Stable on-disk identity of a shard file across Unix and Windows for zero-copy reload reuse.
+pub fn file_ident(path: &Path, m: &std::fs::Metadata) -> (std::path::PathBuf, u64, u64, i64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (path.to_path_buf(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let (sec, nsec) = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        (path.to_path_buf(), 0, m.len(), sec, nsec)
+    }
+}
+
 impl Shard {
     pub fn open(path: &Path) -> Result<Shard, String> {
         if cfg!(target_endian = "big") {
@@ -825,14 +1178,14 @@ impl Shard {
         }
         let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let ident = {
-            use std::os::unix::fs::MetadataExt;
             let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-            (path.to_path_buf(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+            file_ident(path, &m)
         };
         let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: {e}", path.display()))?;
-        if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_LEGACY) {
+        if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_V3 && &map[..8] != MAGIC_LEGACY) {
             return Err(format!("{}: not a shard of this version", path.display()));
         }
+        let v4 = &map[..8] == MAGIC;
         let n = u64::from_le_bytes(map[8..16].try_into().unwrap()) as usize;
         if n > 256 || map.len() < 16 + n * 24 {
             return Err(format!("{}: truncated section table", path.display()));
@@ -875,6 +1228,8 @@ impl Shard {
             Sec::LangNames,
             Sec::AdmLangNames,
             Sec::NumOsmOff,
+            Sec::EntHotOff,
+            Sec::EntColdOff,
         ] {
             let (off, len) = sec[s as usize];
             if off % 8 != 0 || len % 8 != 0 {
@@ -895,7 +1250,15 @@ impl Shard {
             meta.synonyms.dedup_by(|a, b| a.0 == b.0);
         }
         let (n_ents, n_words) = (meta.entries as u32, meta.words as u32);
-        let shard = Shard { map, sec, meta, n_ents, n_words, ident };
+        if v4 && !(V4_REV_MIN..=V4_REV).contains(&meta.rev) {
+            return Err(format!(
+                "{}: a format 4 shard of layout revision {}, this version reads revisions {V4_REV_MIN} to {V4_REV}: build it again",
+                path.display(),
+                meta.rev
+            ));
+        }
+        let hot = if v4 { Layout::of(&meta.hot, meta.rev).map_err(|e| format!("{}: {e}", path.display()))? } else { Layout::default() };
+        let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident };
         shard.validate_tables(path)?;
         Ok(shard)
     }
@@ -922,8 +1285,13 @@ impl Shard {
         };
         let nw = self.n_words as usize;
         let ne = self.n_ents as usize;
-        if cast::<u64>(self.s(Sec::DictMask)).len() < nw
-            || cast::<u64>(self.s(Sec::DictPairs)).len() < nw
+        let pairs_len = cast::<u64>(self.s(Sec::DictPairs)).len();
+        let masks_len = match self.masks() {
+            Masks::Wide(m) => m.len(),
+            Masks::Folded(m) => m.len(),
+        };
+        if masks_len < nw
+            || (pairs_len != 0 && pairs_len < nw)
             || self.s(Sec::DictLen).len() < nw
         {
             return Err(format!("{}: word metadata sections shorter than meta.words ({nw})", path.display()));
@@ -936,24 +1304,47 @@ impl Shard {
         check_u32("DictBlocks", Sec::DictBlocks, Sec::DictData, 0)?;
         let n_grid = cast::<u32>(self.s(Sec::GridKeys)).len();
         check_u32("GridOff", Sec::GridOff, Sec::GridData, if n_grid > 0 { n_grid + 1 } else { 0 })?;
-        let ent_blocks: &[u64] = cast(self.s(Sec::EntBlocks));
-        let need_blocks = ne.div_ceil(ENT_BLOCK);
-        let ent_len = self.s(Sec::EntData).len() as u64;
-        if ent_blocks.len() < need_blocks {
-            return Err(format!("{}: EntBlocks truncated ({} < {need_blocks})", path.display(), ent_blocks.len()));
-        }
-        let mut prev_eb = 0u64;
-        for &v in ent_blocks {
-            if v < prev_eb || v > ent_len {
-                return Err(format!("{}: EntBlocks offset out of bounds ({v} > {ent_len})", path.display()));
+        let check_u64 = |name: &str, off_sec: Sec, data_sec: Sec, need: usize, tail: u64| -> Result<(), String> {
+            let offs: &[u64] = cast(self.s(off_sec));
+            let dlen = self.s(data_sec).len() as u64;
+            if offs.len() < need {
+                return Err(format!("{}: {name} truncated ({} < {need})", path.display(), offs.len()));
             }
-            prev_eb = v;
+            let mut prev = 0u64;
+            for &v in offs {
+                if v < prev || v.checked_add(tail).is_none_or(|end| end > dlen) {
+                    return Err(format!("{}: {name} offset out of bounds ({v} > {dlen})", path.display()));
+                }
+                prev = v;
+            }
+            Ok(())
+        };
+        if self.v4 {
+            let need = ne.div_ceil(HOT_BLOCK);
+            check_u64("EntHotOff", Sec::EntHotOff, Sec::EntHot, need, 0)?;
+            check_u64("EntColdOff", Sec::EntColdOff, Sec::EntCold, need, 0)?;
+            // (every block's rows lie inside the section, with eight more bytes for the last field's load)
+            let hot_len = self.s(Sec::EntHot).len();
+            for (blk, &at) in cast::<u64>(self.s(Sec::EntHotOff)).iter().take(need).enumerate() {
+                let rows = (ne - blk * HOT_BLOCK).min(HOT_BLOCK);
+                if at as usize + self.hot.rows_len(rows) + 8 > hot_len {
+                    return Err(format!("{}: EntHot truncated in block {blk}", path.display()));
+                }
+            }
+        } else {
+            check_u64("EntBlocks", Sec::EntBlocks, Sec::EntData, ne.div_ceil(ENT_BLOCK), 0)?;
         }
         let geom_len = self.s(Sec::GeomData).len();
+        let mut prev = None;
         for &entry in cast::<u64>(self.s(Sec::GeomOff)) {
             if (entry & 0xffff_ffff) as usize > geom_len {
                 return Err(format!("{}: GeomOff offset out of bounds", path.display()));
             }
+            // (v4: one entry a block of streets, found by its first street: the blocks are in order)
+            if self.v4 && prev.is_some_and(|p: u64| p >> 32 >= entry >> 32 || p & 0xffff_ffff > entry & 0xffff_ffff) {
+                return Err(format!("{}: GeomOff blocks out of order", path.display()));
+            }
+            prev = Some(entry);
         }
         let num_osm_len = self.s(Sec::NumOsmData).len();
         for &entry in cast::<u64>(self.s(Sec::NumOsmOff)) {
@@ -1015,7 +1406,7 @@ impl Shard {
     /// expand-only street abbreviation rules for `meta.cc` so existing shards built with `langs = 0` work
     /// without rebuilding (#45).
     #[inline]
-    pub fn effective_langs(&self) -> u32 {
+    pub fn effective_langs(&self) -> u64 {
         self.meta.langs | (crate::text::country_langs(&self.meta.cc) & crate::text::EXPAND_ONLY_LANGS)
     }
     /// Whether `w` is a canonical target of a custom `--street-synonyms` entry in this shard.
@@ -1032,8 +1423,14 @@ impl Shard {
     pub fn str(&self, id: u32) -> Option<String> {
         (id != NONE).then(|| self.strs().string(id))
     }
-    pub fn masks(&self) -> &[u64] {
-        cast(self.s(Sec::DictMask))
+    /// Per word, which letters it has (`text::mask`): 64 bits, or folded onto 32 (`text::fold_mask`) in a v4
+    /// shard of layout revision 2.
+    pub fn masks(&self) -> Masks<'_> {
+        if self.v4 && self.meta.rev >= 2 {
+            Masks::Folded(cast(self.s(Sec::DictMask)))
+        } else {
+            Masks::Wide(cast(self.s(Sec::DictMask)))
+        }
     }
     pub fn lens(&self) -> &[u8] {
         self.s(Sec::DictLen)
@@ -1054,18 +1451,51 @@ impl Shard {
         let off: &[u32] = cast(self.s(Sec::AdmMemOff));
         (off[adm as usize + 1] - off[adm as usize]) as usize
     }
-    /// The entries that lie in a place tuple, in rank order.
-    pub fn adm_members(&self, adm: u32, mut each: impl FnMut(u32)) {
-        let off: &[u32] = cast(self.s(Sec::AdmMemOff));
-        let b = &self.s(Sec::AdmMem)[off[adm as usize] as usize..off[adm as usize + 1] as usize];
+    /// Hoisted `(adm_mem_off, adm_mem_data)` slices for fast place-member walks in `search::gather`.
+    #[inline]
+    pub fn adm_mem_slices(&self) -> (&[u32], &[u8]) {
+        (cast(self.s(Sec::AdmMemOff)), self.s(Sec::AdmMem))
+    }
+    /// Walks the entries that lie in a place tuple using pre-fetched slices.
+    #[inline]
+    pub fn walk_adm_members_raw(off: &[u32], data: &[u8], adm: u32, mut each: impl FnMut(u32)) {
+        let b = &data[off[adm as usize] as usize..off[adm as usize + 1] as usize];
         let (mut p, mut id) = (0, 0u32);
         while p < b.len() {
             id += get(b, &mut p) as u32;
             each(id);
         }
     }
+    /// The entries that lie in a place tuple, in rank order.
+    pub fn adm_members(&self, adm: u32, each: impl FnMut(u32)) {
+        let (off, data) = self.adm_mem_slices();
+        Self::walk_adm_members_raw(off, data, adm, each);
+    }
     fn post_off(&self) -> &[u32] {
         cast(self.s(Sec::PostOff))
+    }
+    /// Hoisted `(post_off, post_data)` slices for monomorphized posting walks in `search::gather`.
+    #[inline]
+    pub fn post_slices(&self) -> (&[u32], &[u8]) {
+        (cast(self.s(Sec::PostOff)), self.s(Sec::PostData))
+    }
+    /// Walks word `w`'s postings using pre-fetched slices without repeated section lookups.
+    #[inline(always)]
+    pub fn walk_postings_raw(off: &[u32], data: &[u8], w: u32, mut each: impl FnMut(u32) -> bool) -> bool {
+        let b = &data[off[w as usize] as usize..off[w as usize + 1] as usize];
+        if b.is_empty() {
+            return true;
+        }
+        let mut pos = 0;
+        let left = get(b, &mut pos) as u32;
+        let mut last = 0u32;
+        for _ in 0..left {
+            last += get(b, &mut pos) as u32;
+            if !each(last) {
+                return false;
+            }
+        }
+        true
     }
     /// How many bytes the posting lists of the words [lo, hi) take: a quick measure of how common they are.
     pub fn post_bytes(&self, lo: u32, hi: u32) -> usize {
@@ -1080,24 +1510,150 @@ impl Shard {
         let left = if b.is_empty() { 0 } else { get(b, &mut pos) as u32 };
         Postings { b, pos, left, last: 0 }
     }
+    /// Entry `id` with every field.
     pub fn ent(&self, id: u32) -> Ent<'_> {
+        if let Some(h) = self.hot_view() {
+            let mut e = h.ent_hot(id, None).0;
+            if e.ext_off != 0 {
+                e.ext = h.street_ext(&e);
+            }
+            self.ent_cold(&mut e);
+            return e;
+        }
         let mut cur = (usize::MAX, 0, 0);
         self.ent_raw(id, None, &mut cur).0
     }
-    /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell).
+    /// Hoisted view over v4 hot rows so tight scoring/reverse loops avoid repeated section lookups and casts.
+    #[inline]
+    pub fn hot_view(&self) -> Option<HotView<'_>> {
+        if !self.v4 {
+            return None;
+        }
+        Some(HotView {
+            offs: cast(self.s(Sec::EntHotOff)),
+            data: self.s(Sec::EntHot),
+            n_ents: self.n_ents as usize,
+            origin: self.meta.origin,
+            l: self.hot,
+        })
+    }
+    /// Where a v4 shard's hot row fields are (all 0 in a v3 shard).
+    pub fn hot_layout(&self) -> &Layout {
+        &self.hot
+    }
+    /// Decodes a street's extent lazily (already present in v3; read from `EntHot` on demand in v4).
+    #[inline]
+    pub fn street_ext(&self, e: &Ent<'_>) -> Option<[i32; 4]> {
+        if let Some(ext) = e.ext {
+            return Some(ext);
+        }
+        if self.v4 && e.ext_off != 0 {
+            let mut p = e.ext_off;
+            return Some(get_ext(self.s(Sec::EntHot), &mut p, e.x, e.y));
+        }
+        None
+    }
+    /// The entry's display-name string id, reading only its hot row's cold offset and the first varint of its
+    /// cold record in v4 (avoiding full entry/token/cold decoding during hit deduplication).
+    #[inline]
+    pub fn ent_name(&self, id: u32) -> u32 {
+        if !self.v4 {
+            return self.ent(id).name;
+        }
+        let hot_offs: &[u64] = cast(self.s(Sec::EntHotOff));
+        let hot_data = self.s(Sec::EntHot);
+        let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
+        let l = &self.hot;
+        let base = hot_offs[blk] as usize;
+        let bit = idx * l.row + l.at[hf::COLD_AT] as usize;
+        let cold_rel = (load(&hot_data[base..], bit) as u32 & l.mask[hf::COLD_AT]) as usize;
+        let cold_offs: &[u64] = cast(self.s(Sec::EntColdOff));
+        let cold_data = self.s(Sec::EntCold);
+        let mut p = cold_offs[blk] as usize + cold_rel;
+        get(cold_data, &mut p) as u32
+    }
+    /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell). In a v4 shard
+    /// only the hot fields (kind, class, place, point, importance, rank, word counts, and whether it has house
+    /// numbers or a postcode): `street_ext` decodes a street's extent on demand and `ent_cold` reads the others
+    /// (`nums` does so itself).
     #[inline]
     pub fn ent_cursor(&self, id: u32, cursor: &mut (usize, usize, usize)) -> Ent<'_> {
+        if let Some(h) = self.hot_view() {
+            return h.ent_hot(id, None).0;
+        }
         self.ent_raw(id, None, cursor).0
     }
     /// Decodes entry `id` and its tokens in one pass, advancing `cursor` (`(block, entry_in_block, byte_off)`)
-    /// when called on ascending `id`s so consecutive entries of one `ENT_BLOCK` are walked once.
+    /// when called on ascending `id`s so consecutive entries of one `ENT_BLOCK` are walked once. In a v4 shard
+    /// only the hot fields, as `ent_cursor`.
     pub fn ent_tokens(&self, id: u32, toks: &mut [u32; 96], cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
+        if let Some(h) = self.hot_view() {
+            return h.ent_hot(id, Some(toks));
+        }
         self.ent_raw(id, Some(toks), cursor)
+    }
+    /// Fills the fields of the cold record (names, postcode, OSM id, the extent of what is not a street, address,
+    /// house numbers) into an entry that has only its hot row. Nothing to do in a v3 shard, or a second time.
+    #[inline]
+    pub fn ent_cold(&self, e: &mut Ent<'_>) {
+        if e.cold || !self.v4 {
+            return;
+        }
+        e.cold = true;
+        let offs: &[u64] = cast(self.s(Sec::EntColdOff));
+        let b = self.s(Sec::EntCold);
+        let mut p = offs[e.id as usize / HOT_BLOCK] as usize + e.cold_rel as usize;
+        let flags = e.flags;
+        e.name = get(b, &mut p) as u32;
+        if e.has_pc {
+            e.postcode = get(b, &mut p) as u32;
+        }
+        if flags & F_OSM != 0 {
+            let v = get(b, &mut p);
+            e.osm_id = v >> 2;
+            e.osm_type = match v & 3 {
+                1 => b'N',
+                2 => b'W',
+                3 => b'R',
+                _ => {
+                    // (past the section's end in a damaged file: `get` reads zeros there, and so does this)
+                    p += 1;
+                    b.get(p - 1).copied().unwrap_or(0)
+                }
+            };
+        }
+        if flags & F_EXT != 0 && e.kind != 1 {
+            e.ext = Some(get_ext(b, &mut p, e.x, e.y));
+        }
+        if flags & F_EN != 0 {
+            e.name_en = get(b, &mut p) as u32;
+        }
+        if flags & F_ADDR != 0 {
+            e.street = (get(b, &mut p) as u32).wrapping_sub(1);
+            e.hnr = (get(b, &mut p) as u32).wrapping_sub(1);
+        }
+        if flags & F_NUM != 0 {
+            // (a block with house numbers begins with where its first street's numbers and OSM ids are; its
+            // streets count from there)
+            let mut h = offs[e.id as usize / HOT_BLOCK] as usize;
+            let num_base = get(b, &mut h);
+            let osm_base = get(b, &mut h);
+            e.num_off = num_base.wrapping_add(get(b, &mut p));
+            e.nnum = get(b, &mut p) as u32;
+            e.num_osm_off = match get(b, &mut p) {
+                0 => NONE_OFF,
+                v => osm_base.wrapping_add(v - 1),
+            };
+        }
     }
     /// Two-stage software prefetch for ascending candidate scoring: warms `EntBlocks` for `far_id` and
     /// `EntData` for `near_id` into L1 so random accesses across large shards overlap DRAM latency.
     #[inline(always)]
     pub fn prefetch_ent(&self, near_id: u32, far_id: u32) {
+        if let Some(h) = self.hot_view() {
+            h.prefetch(near_id, far_id);
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
@@ -1146,11 +1702,13 @@ impl Shard {
         let b = data;
         let flags = b[p];
         p += 1;
-        let mut e = Ent { kind: flags & 3, joined: flags & F_JOINED != 0, ..Default::default() };
+        let mut e =
+            Ent { kind: flags & 3, joined: flags & F_JOINED != 0, flags, cold: true, id, num_osm_off: NONE_OFF, ..Default::default() };
         e.class = get(b, &mut p) as u32;
         e.name = get(b, &mut p) as u32;
         e.adm = (get(b, &mut p) as u32).wrapping_sub(1);
         e.postcode = (get(b, &mut p) as u32).wrapping_sub(1);
+        e.has_pc = e.postcode != NONE;
         e.x = get(b, &mut p) as i32 + self.meta.origin[0];
         e.y = get(b, &mut p) as i32 + self.meta.origin[1];
         e.imp = b[p];
@@ -1230,7 +1788,12 @@ impl Shard {
         if e.nnum == 0 {
             return;
         }
-        let b = &self.s(Sec::NumData)[e.num_off as usize..];
+        // (an entry with only its hot row: where its numbers are is in the cold record)
+        let mut full = *e;
+        self.ent_cold(&mut full);
+        let e = &full;
+        // (a cold record of a damaged file may point outside the section: such a street has no numbers)
+        let Some(b) = usize::try_from(e.num_off).ok().and_then(|at| self.s(Sec::NumData).get(at..)) else { return };
         let mut p = 0;
         let (mut n, mut x, mut y) = (0u32, e.x, e.y);
         for i in 0..e.nnum {
@@ -1256,6 +1819,34 @@ impl Shard {
             }
         }
     }
+    /// Walks a street's house number coordinates `(index, x, y)` without decoding number strings or UTF-8 suffixes.
+    /// Used on the reverse geocoding hot path where only spatial distance is needed.
+    #[inline]
+    pub fn num_coords(&self, e: &Ent, mut each: impl FnMut(u32, i32, i32)) {
+        if e.nnum == 0 {
+            return;
+        }
+        let mut full = *e;
+        self.ent_cold(&mut full);
+        let e = &full;
+        let Some(b) = usize::try_from(e.num_off).ok().and_then(|at| self.s(Sec::NumData).get(at..)) else { return };
+        let mut p = 0;
+        let (mut x, mut y) = (e.x, e.y);
+        for i in 0..e.nnum {
+            let v = get(b, &mut p);
+            if v & 1 != 0 {
+                let Some(&len) = b.get(p) else { return };
+                let next = p + 1 + len as usize;
+                if next > b.len() {
+                    return;
+                }
+                p = next;
+            }
+            x += get_signed(b, &mut p) as i32;
+            y += get_signed(b, &mut p) as i32;
+            each(i, x, y);
+        }
+    }
     pub fn num(&self, e: &Ent, i: u32) -> Option<(String, i32, i32)> {
         let mut out = None;
         self.nums(e, |k, n| {
@@ -1270,6 +1861,12 @@ impl Shard {
     /// OpenStreetMap `(osm_type, osm_id)` of a street's `num_idx`-th house number, if stored.
     /// Returns `None` on older shards without `NumOsmData` or for register-only house numbers.
     pub fn num_osm(&self, id: u32, num_idx: u32) -> Option<(u8, u64)> {
+        if let Some(h) = self.hot_view() {
+            if id >= self.n_ents {
+                return None;
+            }
+            return self.num_osm_ent(&h.ent_hot(id, None).0, num_idx);
+        }
         let idx: &[u64] = cast(self.s(Sec::NumOsmOff));
         if idx.is_empty() {
             return None;
@@ -1279,11 +1876,30 @@ impl Shard {
         if (entry >> 32) as u32 != id {
             return None;
         }
-        let data = self.s(Sec::NumOsmData);
-        let mut p = (entry as u32) as usize;
-        if p >= data.len() {
+        self.num_osm_at(entry & 0xffff_ffff, num_idx)
+    }
+    /// As `num_osm`, of an entry already read. In a v4 shard its cold record says where the street's OSM ids
+    /// are (it is read here if the entry has only its hot row), so nothing is searched; a v3 shard looks the
+    /// entry up in `NumOsmOff`.
+    pub fn num_osm_ent(&self, e: &Ent, num_idx: u32) -> Option<(u8, u64)> {
+        if !self.v4 {
+            return self.num_osm(e.id, num_idx);
+        }
+        if e.nnum == 0 {
             return None;
         }
+        let mut full = *e;
+        self.ent_cold(&mut full);
+        if full.num_osm_off == NONE_OFF || num_idx >= full.nnum {
+            return None;
+        }
+        self.num_osm_at(full.num_osm_off, num_idx)
+    }
+    /// The `num_idx`-th of the house OSM ids that begin at `off` in `NumOsmData`.
+    fn num_osm_at(&self, off: u64, num_idx: u32) -> Option<(u8, u64)> {
+        let data = self.s(Sec::NumOsmData);
+        // (an offset of a damaged file may point outside the section)
+        let mut p = usize::try_from(off).ok().filter(|&p| p < data.len())?;
         let mut prev = [0i64; 4];
         for k in 0..=num_idx {
             if p >= data.len() {
@@ -1313,22 +1929,20 @@ impl Shard {
         }
         None
     }
+    /// Hoisted view over this shard's spatial grid for ring and box scans without repeated section lookups.
+    #[inline]
+    pub fn grid_view(&self) -> GridView<'_> {
+        GridView {
+            keys: cast(self.s(Sec::GridKeys)),
+            off: cast(self.s(Sec::GridOff)),
+            data: self.s(Sec::GridData),
+            ox: self.meta.origin[0].div_euclid(CELL),
+            oy: self.meta.origin[1].div_euclid(CELL),
+        }
+    }
     /// The entries in the grid cell around a point (in units), most important first.
-    pub fn cell(&self, cx: i32, cy: i32, mut each: impl FnMut(u32)) {
-        let (cx, cy) = (cx - self.meta.origin[0].div_euclid(CELL), cy - self.meta.origin[1].div_euclid(CELL));
-        if !(0..65536).contains(&cx) || !(0..65536).contains(&cy) {
-            return;
-        }
-        let key = (cx as u32) << 16 | cy as u32;
-        let keys: &[u32] = cast(self.s(Sec::GridKeys));
-        let Ok(i) = keys.binary_search(&key) else { return };
-        let off: &[u32] = cast(self.s(Sec::GridOff));
-        let b = &self.s(Sec::GridData)[off[i] as usize..off[i + 1] as usize];
-        let (mut p, mut id) = (0, 0u32);
-        while p < b.len() {
-            id += get(b, &mut p) as u32;
-            each(id);
-        }
+    pub fn cell(&self, cx: i32, cy: i32, each: impl FnMut(u32)) {
+        self.grid_view().cell(cx, cy, each);
     }
     /// The dictionary words with this phonetic code.
     pub fn phon(&self, hash: u32, mut each: impl FnMut(u32)) {
@@ -1372,41 +1986,19 @@ impl Shard {
     pub fn cover(&self) -> &[u8] {
         self.s(Sec::Cover)
     }
+    /// Hoisted view over this shard's street polylines so reverse geocoding avoids repeated section lookups.
+    #[inline]
+    pub fn geom_view(&self) -> GeomView<'_> {
+        GeomView {
+            idx: cast(self.s(Sec::GeomOff)),
+            data: self.s(Sec::GeomData),
+            v4: self.v4,
+        }
+    }
     /// Simplified polylines of a street (each polyline as `(x, y)` in units of 1e-5 degrees).
     /// Returns true if the street had stored geometry.
-    pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, mut each: impl FnMut(&[(i32, i32)])) -> bool {
-        let idx: &[u64] = cast(self.s(Sec::GeomOff));
-        if idx.is_empty() {
-            return false;
-        }
-        let pos = idx.partition_point(|&v| (v >> 32) < id as u64);
-        let Some(&entry) = idx.get(pos) else { return false };
-        if (entry >> 32) as u32 != id {
-            return false;
-        }
-        let data = self.s(Sec::GeomData);
-        let mut p = (entry as u32) as usize;
-        if p >= data.len() {
-            return false;
-        }
-        let n_lines = get(data, &mut p) as usize;
-        for _ in 0..n_lines.min(64) {
-            let n_pts = get(data, &mut p) as usize;
-            pts.clear();
-            let (mut x, mut y) = (ex, ey);
-            for _ in 0..n_pts.min(256) {
-                if p >= data.len() {
-                    break;
-                }
-                x += get_signed(data, &mut p) as i32;
-                y += get_signed(data, &mut p) as i32;
-                pts.push((x, y));
-            }
-            if pts.len() >= 2 {
-                each(pts);
-            }
-        }
-        true
+    pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, each: impl FnMut(&[(i32, i32)])) -> bool {
+        self.geom_view().geom(id, ex, ey, pts, each)
     }
     /// Translated display name string id for `lang` (`de`, `fr`, `it`, or any code in `Meta.name_langs`), if stored.
     pub fn lang_name(&self, id: u32, lang: &str) -> Option<u32> {
@@ -1532,6 +2124,129 @@ impl Shard {
     }
 }
 
+/// Hoisted view over a v4 shard's hot rows, avoiding per-candidate section lookups and width shifts.
+#[derive(Clone, Copy)]
+pub struct HotView<'a> {
+    offs: &'a [u64],
+    data: &'a [u8],
+    n_ents: usize,
+    origin: [i32; 2],
+    l: Layout,
+}
+impl<'a> HotView<'a> {
+    /// A v4 entry's hot row and its words: found by position, every field one load, shift and mask.
+    #[inline(always)]
+    pub fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'a>, usize) {
+        let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
+        let base = self.offs[blk] as usize;
+        let rows = (self.n_ents - blk * HOT_BLOCK).min(HOT_BLOCK);
+        let l = &self.l;
+        let blk_data = &self.data[base..];
+        let row = idx * l.row;
+        // (flags, importance, rank and the four counts are the first 56 bits at most: one load)
+        let head = load(blk_data, row);
+        let h = |k: usize| (head >> l.at[k]) as u32 & l.mask[k];
+        let f = |k: usize| load(blk_data, row + l.at[k] as usize) as u32 & l.mask[k];
+        let flags = head as u8;
+        let rank_byte = (head >> 16) as u8;
+        let word_rel = f(hf::WORD_AT) as usize;
+        let mut e = Ent {
+            kind: flags & 3,
+            joined: flags & F_JOINED != 0,
+            imp: (head >> 8) as u8,
+            rank: rank_byte & !R_POSTCODE,
+            has_pc: rank_byte & R_POSTCODE != 0,
+            nw: h(hf::NW) as u8,
+            nn: h(hf::NN) as u8,
+            nx: h(hf::NX) as u8,
+            nc: h(hf::NC) as u8,
+            class: f(hf::CLASS),
+            adm: f(hf::ADM).wrapping_sub(1),
+            x: f(hf::X) as i32 + self.origin[0],
+            y: f(hf::Y) as i32 + self.origin[1],
+            name_en: NONE,
+            postcode: NONE,
+            street: NONE,
+            hnr: NONE,
+            nnum: u32::from(flags & F_NUM != 0),
+            tw: l.word as u8,
+            flags,
+            cold_rel: f(hf::COLD_AT),
+            ext_off: 0,
+            id,
+            num_osm_off: NONE_OFF,
+            ..Default::default()
+        };
+        let mut total = e.nn as usize + e.nx as usize + e.nc as usize;
+        let len = l.words_len(total);
+        // (the row's word offset is not checked when a shard is opened: in a damaged file it may point outside
+        // the section, and such an entry has no words)
+        let toks = base
+            .checked_add(l.rows_len(rows))
+            .and_then(|s| s.checked_add(word_rel))
+            .and_then(|start| start.checked_add(len + 8).and_then(|end| self.data.get(start..end)).map(|t| (start, t)));
+        e.toks = match toks {
+            Some((start, t)) => {
+                if flags & F_EXT != 0 && e.kind == 1 {
+                    e.ext_off = start + len;
+                }
+                t
+            }
+            None => {
+                (e.nw, e.nn, e.nx, e.nc, total) = (0, 0, 0, 0, 0);
+                &[]
+            }
+        };
+        let mut ntok = 0;
+        if let Some(out) = out_toks {
+            ntok = total.min(96);
+            copy_tokens(e.toks, l.word, &mut out[..ntok]);
+        }
+        (e, ntok)
+    }
+    /// Lazily decodes a street's extent from `EntHot` only when distance scoring or formatting needs it.
+    #[inline(always)]
+    pub fn street_ext(&self, e: &Ent<'_>) -> Option<[i32; 4]> {
+        if let Some(ext) = e.ext {
+            return Some(ext);
+        }
+        if e.ext_off != 0 {
+            let mut p = e.ext_off;
+            return Some(get_ext(self.data, &mut p, e.x, e.y));
+        }
+        None
+    }
+    /// Two-stage software prefetch for ascending candidate scoring on v4 hot rows.
+    #[inline(always)]
+    pub fn prefetch(&self, near_id: u32, far_id: u32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let fblk = far_id as usize / HOT_BLOCK;
+            if fblk < self.offs.len() {
+                unsafe { _mm_prefetch(self.offs.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
+            }
+            let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
+            if nblk < self.offs.len() {
+                let base = self.offs[nblk] as usize;
+                let rows = (self.n_ents - nblk * HOT_BLOCK).min(HOT_BLOCK);
+                let at = base + ((idx * self.l.row) >> 3);
+                let words = base + self.l.rows_len(rows);
+                if at < self.data.len() {
+                    unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
+                }
+                if words < self.data.len() {
+                    unsafe { _mm_prefetch(self.data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (near_id, far_id);
+        }
+    }
+}
+
 pub struct Postings<'a> {
     b: &'a [u8],
     pos: usize,
@@ -1551,6 +2266,118 @@ impl Iterator for Postings<'_> {
     }
 }
 
+/// Hoisted view over a shard's spatial grid (`GridKeys`, `GridOff`, `GridData`).
+#[derive(Clone, Copy)]
+pub struct GridView<'a> {
+    keys: &'a [u32],
+    off: &'a [u32],
+    data: &'a [u8],
+    ox: i32,
+    oy: i32,
+}
+impl<'a> GridView<'a> {
+    #[inline]
+    fn walk_bucket(&self, i: usize, each: &mut impl FnMut(u32)) {
+        let b = &self.data[self.off[i] as usize..self.off[i + 1] as usize];
+        let (mut p, mut id) = (0, 0u32);
+        while p < b.len() {
+            id += get(b, &mut p) as u32;
+            each(id);
+        }
+    }
+    /// Entries in one grid cell `(cx, cy)`.
+    #[inline]
+    pub fn cell(&self, cx: i32, cy: i32, mut each: impl FnMut(u32)) {
+        let (cx, cy) = (cx - self.ox, cy - self.oy);
+        if !(0..65536).contains(&cx) || !(0..65536).contains(&cy) {
+            return;
+        }
+        let key = (cx as u32) << 16 | cy as u32;
+        let Ok(i) = self.keys.binary_search(&key) else { return };
+        self.walk_bucket(i, &mut each);
+    }
+    /// Entries in all non-empty grid cells of column `cx` with `cy` in `[cy0, cy1]`, using one binary search
+    /// instead of one per cell because `GridKeys` is sorted by `(cx << 16) | cy`.
+    #[inline]
+    pub fn col_range(&self, cx: i32, cy0: i32, cy1: i32, mut each: impl FnMut(u32)) {
+        let cx = cx - self.ox;
+        if !(0..65536).contains(&cx) {
+            return;
+        }
+        let y0 = (cy0 - self.oy).max(0);
+        let y1 = (cy1 - self.oy).min(65535);
+        if y0 > y1 {
+            return;
+        }
+        let lo_key = (cx as u32) << 16 | y0 as u32;
+        let hi_key = (cx as u32) << 16 | y1 as u32;
+        let mut i = self.keys.partition_point(|&k| k < lo_key);
+        while i < self.keys.len() && self.keys[i] <= hi_key {
+            self.walk_bucket(i, &mut each);
+            i += 1;
+        }
+    }
+}
+
+/// Hoisted view over a shard's street polylines (`GeomOff`, `GeomData`).
+#[derive(Clone, Copy)]
+pub struct GeomView<'a> {
+    idx: &'a [u64],
+    data: &'a [u8],
+    v4: bool,
+}
+impl<'a> GeomView<'a> {
+    #[inline]
+    fn geom_at(&self, id: u32) -> Option<usize> {
+        let idx = self.idx;
+        if idx.is_empty() {
+            return None;
+        }
+        if !self.v4 {
+            let &entry = idx.get(idx.partition_point(|&v| (v >> 32) < id as u64))?;
+            return ((entry >> 32) as u32 == id).then_some((entry as u32) as usize);
+        }
+        let data = self.data;
+        let &entry = idx.get(idx.partition_point(|&v| (v >> 32) <= id as u64).checked_sub(1)?)?;
+        let mut p = (entry as u32) as usize;
+        let head = get(data, &mut p) as usize;
+        let end = p.checked_add(head).filter(|&end| end <= data.len())?;
+        let (mut cur, mut at) = (entry >> 32, end);
+        for _ in 1..GEOM_BLOCK {
+            if cur >= id as u64 || p >= end {
+                break;
+            }
+            cur = cur.wrapping_add(get(data, &mut p));
+            at = at.checked_add(get(data, &mut p) as usize)?;
+        }
+        (cur == id as u64).then_some(at)
+    }
+    /// Simplified polylines of a street (each polyline as `(x, y)` in units of 1e-5 degrees).
+    #[inline]
+    pub fn geom(&self, id: u32, ex: i32, ey: i32, pts: &mut Vec<(i32, i32)>, mut each: impl FnMut(&[(i32, i32)])) -> bool {
+        let data = self.data;
+        let Some(mut p) = self.geom_at(id).filter(|&p| p < data.len()) else { return false };
+        let n_lines = get(data, &mut p) as usize;
+        for _ in 0..n_lines.min(64) {
+            let n_pts = get(data, &mut p) as usize;
+            pts.clear();
+            let (mut x, mut y) = (ex, ey);
+            for _ in 0..n_pts.min(256) {
+                if p >= data.len() {
+                    break;
+                }
+                x += get_signed(data, &mut p) as i32;
+                y += get_signed(data, &mut p) as i32;
+                pts.push((x, y));
+            }
+            if pts.len() >= 2 {
+                each(pts);
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,6 +2387,71 @@ mod tests {
         let (mut p, mut q) = (at, at);
         let (v, w) = (get(b, &mut p), get_slow(b, &mut q));
         assert_eq!((v, p), (w, q), "at {at} of {b:?}");
+    }
+
+    #[test]
+    fn a_hot_field_gets_the_bytes_its_largest_value_needs() {
+        for (max, w) in [(0, 1), (255, 1), (256, 2), (65_535, 2), (65_536, 3), (16_777_215, 3), (16_777_216, 4), (u32::MAX as u64, 4)] {
+            assert_eq!(Hot::width(max), w, "{max}");
+        }
+        let b = [0x11, 0x22, 0x33, 0x44, 0x55];
+        assert_eq!([rd(&b, 0, 1), rd(&b, 0, 2), rd(&b, 1, 3), rd(&b, 1, 4)], [0x11, 0x2211, 0x44_3322, 0x5544_3322]);
+        let h = Hot { class: 2, adm: 2, x: 3, y: 3, word: 3, ..Default::default() };
+        assert_eq!(h.row(), 21);
+        // revision 1 as bits: every field where its bytes were
+        let l = Layout::of(&h, 1).unwrap();
+        assert_eq!((l.row, l.word), (8 * 21, 24));
+        assert_eq!(l.at.map(|a| a / 8), [0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 14, 17, 19]);
+        assert!(Layout::of(&Hot { class: 5, ..h }, 1).is_err());
+        assert!(Layout::of(&h, 3).is_err());
+        for (max, b) in [(0, 0), (1, 1), (2, 2), (255, 8), (256, 9), (u32::MAX as u64, 32)] {
+            assert_eq!(Hot::bits(max), b, "{max}");
+        }
+    }
+
+    #[test]
+    fn bit_packed_rows_and_words_read_back() {
+        let h = Hot { class: 11, adm: 16, x: 20, y: 19, word: 19, counts: [3, 5, 4, 2], word_at: 9, cold_at: 10 };
+        let l = Layout::of(&h, 2).unwrap();
+        assert_eq!(l.row, 24 + 14 + 11 + 16 + 20 + 19 + 19);
+        assert!(Layout::of(&Hot { counts: [9, 0, 0, 0], ..h }, 2).is_err());
+        assert!(Layout::of(&Hot { word: 0, ..h }, 2).is_err());
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        // rows of random fields, each at its full width somewhere, read back in place
+        let rows: Vec<[u32; hf::N]> =
+            (0..37).map(|r| std::array::from_fn(|k| if r == k { mask(l.width[k]) } else { next() as u32 & mask(l.width[k]) })).collect();
+        let mut w = BitWriter::default();
+        for r in &rows {
+            for (&v, &bits) in r.iter().zip(&l.width) {
+                w.push(v, bits);
+            }
+        }
+        w.align();
+        assert_eq!(w.out.len(), l.rows_len(rows.len()));
+        w.out.extend([0; 8]);
+        for (i, r) in rows.iter().enumerate() {
+            for (k, &v) in r.iter().enumerate() {
+                assert_eq!(load(&w.out, i * l.row + l.at[k] as usize) as u32 & l.mask[k], v, "row {i} field {k}");
+            }
+        }
+        // word numbers of every width
+        for bits in 1..=32u8 {
+            let vals: Vec<u32> = (0..50).map(|_| next() as u32 & mask(bits)).collect();
+            let mut w = BitWriter::default();
+            vals.iter().for_each(|&v| w.push(v, bits));
+            w.align();
+            assert_eq!(w.out.len(), (50 * bits as usize).div_ceil(8));
+            w.out.extend([0; 8]);
+            let mut out = [0u32; 50];
+            copy_tokens(&w.out, bits as u32, &mut out);
+            assert_eq!(&out[..], &vals[..], "{bits} bits");
+        }
     }
 
     #[test]
@@ -1628,5 +2520,56 @@ mod tests {
             assert_eq!(get(&b, &mut p), v);
         }
         assert_eq!(p, b.len());
+    }
+
+    #[test]
+    fn fc_zero_alloc_lookups_match_reference() {
+        let mut words: Vec<String> = vec![
+            "".into(),
+            "a".into(),
+            "aa".into(),
+            "ab".into(),
+            "berlin".into(),
+            "berliner".into(),
+            "berlinerstrasse".into(),
+            "muenchen".into(),
+            "münchen".into(),
+            "wien".into(),
+            "zürich".into(),
+            "東京".into(),
+            "東京都".into(),
+            "a".repeat(70),
+            format!("{}b", "a".repeat(70)),
+            format!("{}c", "a".repeat(70)),
+        ];
+        // span multiple FC_BLOCK boundaries
+        for i in 0..40u32 {
+            words.push(format!("blk{i:03}"));
+            words.push(format!("blk{i:03}x"));
+        }
+        words.sort();
+        words.dedup();
+        let refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
+        let mut secs = Sections::default();
+        secs.begin(Sec::DictData).unwrap();
+        let blocks = write_front_coded(&mut secs, &refs).unwrap();
+        secs.end();
+        let data = &secs.done[0].1;
+        let fc = Fc { blocks: &blocks, data, len: refs.len() as u32 };
+
+        for (i, &w) in refs.iter().enumerate() {
+            assert_eq!(fc.find(w), Some(i as u32), "find({w:?})");
+            assert_eq!(fc.lower_bound(w), i as u32, "lower_bound({w:?})");
+        }
+        for missing in ["!", "aaa", "berl", "berlins", "blk015a", "blk016a", "zz", "東", "zzzz", &"a".repeat(71)] {
+            assert_eq!(fc.find(missing), None, "find missing({missing:?})");
+            let want = refs.partition_point(|&w| w < missing) as u32;
+            assert_eq!(fc.lower_bound(missing), want, "lower_bound missing({missing:?})");
+        }
+        for pfx in ["", "a", "ber", "blk01", "blk015", "mü", "東京", "zzz", &"a".repeat(70)] {
+            let want_lo = refs.iter().position(|w| w.starts_with(pfx)).map(|i| i as u32).unwrap_or_else(|| refs.partition_point(|&w| w < pfx) as u32);
+            let want_hi = refs.iter().rposition(|w| w.starts_with(pfx)).map(|i| (i + 1) as u32).unwrap_or(want_lo);
+            assert_eq!(fc.prefix_range(pfx), (want_lo, want_hi), "prefix_range({pfx:?})");
+        }
     }
 }

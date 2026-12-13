@@ -127,9 +127,9 @@ impl World {
         let mut shards: Vec<Arc<Shard>> = Vec::new();
         for f in &files {
             let same = old.and_then(|o| {
-                use std::os::unix::fs::MetadataExt;
                 let m = std::fs::metadata(f).ok()?;
-                o.shards.iter().find(|s| s.ident == (f.clone(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())).cloned()
+                let ident = crate::format::file_ident(f, &m);
+                o.shards.iter().find(|s| s.ident == ident).cloned()
             });
             shards.push(match same {
                 Some(s) => s,
@@ -609,9 +609,10 @@ impl World {
                 }
             }
             let langs = s.effective_langs();
+            let mode = crate::text::PostcodeMode::from_cc(&s.meta.cc);
             let ends_dot = p.q.trim_end().ends_with('.');
-            let raw_words = if s.meta.cc == "nl" {
-                let parsed = search::parse_of(&p.q, true);
+            let raw_words = if mode != crate::text::PostcodeMode::Default {
+                let parsed = search::parse_of(&p.q, mode);
                 let w = search::words_query_of(&parsed.text, langs, !ends_dot);
                 if w.is_empty() { search::words_query_of(&p.q, langs, !ends_dot) } else { w }
             } else {
@@ -793,14 +794,18 @@ impl World {
                 if world_in_out == 0 {
                     break;
                 }
-                if h.num != NONE || is_world(&h) {
+                if h.is_street_house() || is_world(&h) {
                     continue;
                 }
             }
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
-            if h.num != NONE {
-                let n = s.num(&e, h.num).map(|n| n.0).unwrap_or_default();
+            if h.is_street_house() {
+                let n = if h.num != NONE {
+                    s.num(&e, h.num).map(|n| n.0).unwrap_or_default()
+                } else {
+                    h.interp.to_string()
+                };
                 let near = |k: &SeenNum| search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 150.0;
                 if seen_num.iter().any(|k| k.shard == h.shard && k.name == e.name && k.num == n && near(k)) {
                     continue;
@@ -810,10 +815,10 @@ impl World {
             // (a street's town)
             let town = if e.kind == 1 && e.adm != NONE { s.adm(e.adm).city } else { NONE };
             let same = |k: &SeenHit, a: &mut String, b: &mut String| {
-                if e.osm_id != 0 && k.osm_type == e.osm_type && k.osm_id == e.osm_id && h.num == NONE {
+                if e.osm_id != 0 && k.osm_type == e.osm_type && k.osm_id == e.osm_id && !h.is_street_house() {
                     return true;
                 }
-                if h.num != NONE {
+                if h.is_street_house() {
                     return false;
                 }
                 // one street, one answer: the pieces of a street with the same name in the same town, however far
@@ -838,7 +843,7 @@ impl World {
                 // Upgrade a `world.idx` hit in place when its country-shard copy arrives with a slightly lower
                 // score (e.g. language rules differing between `world.idx` and the country shard), preserving the
                 // winning rank score while restoring full street / housenumber properties (#39).
-                if is_world(&out[oi]) && !is_world(&h) && h.num == NONE && (exact_osm || out[oi].score - h.score <= 0.25) {
+                if is_world(&out[oi]) && !is_world(&h) && !h.is_street_house() && (exact_osm || out[oi].score - h.score <= 0.25) {
                     out[oi] = Hit { score: out[oi].score, ..h };
                     seen[pos] = SeenHit {
                         osm_type: e.osm_type,
@@ -859,7 +864,7 @@ impl World {
                 continue;
             }
             let out_idx = out.len();
-            if h.num == NONE {
+            if !h.is_street_house() {
                 if is_world(&h) {
                     world_in_out += 1;
                 }
@@ -909,14 +914,19 @@ impl World {
             let mut cur = (usize::MAX, 0usize, 0usize);
             s.cell(e.x.div_euclid(CELL), e.y.div_euclid(CELL), |id| {
                 if found.is_none() {
-                    let c = s.ent_cursor(id, &mut cur);
+                    // (v4: check kind from the hot row before decoding the cold record for the OSM id)
+                    let mut c = s.ent_cursor(id, &mut cur);
+                    if c.kind != 2 {
+                        return;
+                    }
+                    s.ent_cold(&mut c);
                     if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
                         found = Some((id, c.x, c.y));
                     }
                 }
             });
             if let Some((ent, x, y)) = found {
-                return Hit { shard: k as u16, ent, num: NONE, score: h.score, x, y };
+                return Hit { shard: k as u16, ent, num: NONE, interp: 0, score: h.score, x, y };
             }
         }
         h
@@ -1008,6 +1018,9 @@ impl World {
                     class_ok.resize(s.n_classes(), 0);
                 }
                 let strs = s.strs();
+                let hot = s.hot_view();
+                let grid = s.grid_view();
+                let geom = s.geom_view();
                 for r in 0..=rings {
                     for dx in -r..=r {
                         if dx.abs() > rings_x {
@@ -1021,14 +1034,17 @@ impl World {
                                 break 'shards;
                             }
                             let mut ent_cur = (usize::MAX, 0usize, 0usize);
-                            s.cell(cx + dx, cy + dy, |id| {
+                            grid.cell(cx + dx, cy + dy, |id| {
                                 if seen_ent.len() >= MAX_REVERSE_VISITED {
                                     return;
                                 }
                                 if !seen_ent.insert((i as u16, id)) {
                                     return;
                                 }
-                                let e = s.ent_cursor(id, &mut ent_cur);
+                                let e = match &hot {
+                                    Some(h) => h.ent_hot(id, None).0,
+                                    None => s.ent_cursor(id, &mut ent_cur),
+                                };
                                 let mut entry_ok = allow_atype[ent_atype(&e)];
                                 let mut cc_ok: Option<bool> = None;
                                 if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
@@ -1074,7 +1090,7 @@ impl World {
                                 if entry_ok || !addr_mode {
                                     m_sq = dist_sq(e.lon(), e.lat());
                                     if e.kind == 1 {
-                                        s.geom(id, e.x, e.y, pts, |line| {
+                                        geom.geom(id, e.x, e.y, pts, |line| {
                                             for seg in line.windows(2) {
                                                 let (d_sq, sx, sy) = seg_dist_sq(
                                                     seg[0].0 as f64 / UNIT,
@@ -1092,27 +1108,26 @@ impl World {
                                 if entry_ok && m_sq <= max_d_sq {
                                     let m = m_sq.sqrt();
                                     let rank = if e.kind == 1 { m + STREET_BIAS_M } else { m };
-                                    found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, score: 0.0, x: hx, y: hy }));
+                                    found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, interp: 0, score: 0.0, x: hx, y: hy }));
                                 }
                                 // a street's houses lie around its line or point: `layer=address` collects every
                                 // house number within `radius` regardless of street centroid distance or per-street
                                 // cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)` nearest houses
                                 if want_nums && (addr_mode || m_sq < 9_000_000.0) {
                                     if addr_mode {
-                                        s.nums(&e, |k, n| {
-                                            let d_sq = dist_sq(n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                        s.num_coords(&e, |k, nx, ny| {
+                                            let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
                                             if d_sq <= max_d_sq {
                                                 let d = d_sq.sqrt();
-                                                found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x: n.x, y: n.y }));
+                                                found.push((d, d, Hit { shard: i as u16, ent: id, num: k, interp: 0, score: 0.0, x: nx, y: ny }));
                                             }
-                                            true
                                         });
                                     } else {
                                         let keep = limit.clamp(1, 5);
                                         let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 5];
                                         let mut ntop = 0usize;
-                                        s.nums(&e, |k, n| {
-                                            let d_sq = dist_sq(n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                        s.num_coords(&e, |k, nx, ny| {
+                                            let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
                                             if d_sq <= max_d_sq && (ntop < keep || d_sq < top[ntop - 1].0) {
                                                 let mut pos = ntop.min(keep - 1);
                                                 if ntop < keep {
@@ -1122,13 +1137,12 @@ impl World {
                                                     top[pos] = top[pos - 1];
                                                     pos -= 1;
                                                 }
-                                                top[pos] = (d_sq, k, n.x, n.y);
+                                                top[pos] = (d_sq, k, nx, ny);
                                             }
-                                            true
                                         });
                                         for &(d_sq, k, x, y) in &top[..ntop] {
                                             let d = d_sq.sqrt();
-                                            found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x, y }));
+                                            found.push((d, d, Hit { shard: i as u16, ent: id, num: k, interp: 0, score: 0.0, x, y }));
                                         }
                                     }
                                 }
@@ -1249,8 +1263,9 @@ impl World {
                 // 5. district
                 put_id(&mut out, &mut first, "district", s.adm_lang(e.adm, 1, lang).unwrap_or(a.district), &mut buf);
             }
+            let is_house = h.is_street_house();
             // 6. extent
-            if let (Some(x), true) = (e.ext, h.num == NONE) {
+            if let (Some(x), true) = (e.ext, !is_house) {
                 if !first {
                     out.push(',');
                 }
@@ -1269,19 +1284,33 @@ impl World {
                 if let Some((hn, _, _)) = s.num(&e, h.num) {
                     put_str(&mut out, &mut first, "housenumber", &hn);
                 }
+            } else if h.interp != 0 {
+                buf.clear();
+                let _ = write!(&mut buf, "{}", h.interp);
+                put_str(&mut out, &mut first, "housenumber", &buf);
             } else {
                 put_id(&mut out, &mut first, "housenumber", e.hnr, &mut buf);
+            }
+            // 7b. interpolated (only when house number was linearly interpolated)
+            if h.interp != 0 {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str("\"interpolated\":true");
             }
             // 8. locality
             if let Some(ref a) = adm {
                 put_id(&mut out, &mut first, "locality", s.adm_lang(e.adm, 4, lang).unwrap_or(a.locality), &mut buf);
             }
             // 9. name
-            if h.num == NONE {
+            if !is_house {
                 put_id(&mut out, &mut first, "name", name, &mut buf);
             }
             let hit_osm = if h.num != NONE {
-                s.num_osm(h.ent, h.num)
+                s.num_osm_ent(&e, h.num)
+            } else if h.interp != 0 {
+                None
             } else if e.osm_id > 0 {
                 Some((e.osm_type, e.osm_id))
             } else {
@@ -1296,7 +1325,7 @@ impl World {
                 let _ = write!(&mut out, "\"osm_id\":{}", oid);
             }
             // 11. osm_key
-            if h.num != NONE {
+            if is_house {
                 put_str(&mut out, &mut first, "osm_key", "place");
             } else {
                 put_id(&mut out, &mut first, "osm_key", class.key, &mut buf);
@@ -1307,7 +1336,7 @@ impl World {
                 put_str(&mut out, &mut first, "osm_type", (ot as char).encode_utf8(&mut ch));
             }
             // 13. osm_value
-            if h.num != NONE {
+            if is_house {
                 put_str(&mut out, &mut first, "osm_value", "house");
             } else {
                 put_id(&mut out, &mut first, "osm_value", class.value, &mut buf);
@@ -1319,13 +1348,13 @@ impl World {
                 put_id(&mut out, &mut first, "state", s.adm_lang(e.adm, 3, lang).unwrap_or(a.state), &mut buf);
             }
             // 16. street
-            if h.num != NONE {
+            if is_house {
                 put_id(&mut out, &mut first, "street", name, &mut buf);
             } else {
                 put_id(&mut out, &mut first, "street", e.street, &mut buf);
             }
             // 17. type
-            if h.num != NONE {
+            if is_house {
                 put_str(&mut out, &mut first, "type", "house");
             } else {
                 put_str(&mut out, &mut first, "type", ATYPE[ent_atype(&e)]);
@@ -1403,8 +1432,8 @@ impl World {
                 other => s.lang_name(h.ent, other).and_then(|id| s.str(id)).or_else(|| s.str(e.name)),
             };
             let class = s.class(e.class);
-            if h.num != NONE {
-                let n = s.num(&e, h.num).map(|n| n.0);
+            if h.is_street_house() {
+                let n = if h.num != NONE { s.num(&e, h.num).map(|n| n.0) } else { Some(h.interp.to_string()) };
                 put("osm_key", Some("place".into()));
                 put("osm_value", Some("house".into()));
                 put("type", Some("house".into()));
@@ -1432,8 +1461,13 @@ impl World {
                     put("countrycode", Some(cc.to_uppercase()));
                 }
             }
+            if h.interp != 0 {
+                pr.insert("interpolated".into(), serde_json::Value::Bool(true));
+            }
             let hit_osm = if h.num != NONE {
-                s.num_osm(h.ent, h.num)
+                s.num_osm_ent(&e, h.num)
+            } else if h.interp != 0 {
+                None
             } else if e.osm_id > 0 {
                 Some((e.osm_type, e.osm_id))
             } else {
@@ -1443,7 +1477,7 @@ impl World {
                 pr.insert("osm_type".into(), serde_json::Value::String((ot as char).to_string()));
                 pr.insert("osm_id".into(), serde_json::Value::from(oid));
             }
-            if let (Some(x), true) = (e.ext, h.num == NONE) {
+            if let (Some(x), true) = (e.ext, !h.is_street_house()) {
                 pr.insert("extent".into(), serde_json::json!(x.iter().map(|&v| v as f64 / UNIT).collect::<Vec<_>>()));
             }
             feats.push(serde_json::json!({
@@ -1543,7 +1577,7 @@ impl World {
         let s = &self.shards[h.shard as usize];
         let e = s.ent(h.ent);
         if !f.layers.is_empty() {
-            let ok = if h.num != NONE {
+            let ok = if h.is_street_house() {
                 f.layers.iter().any(|l| l == "house" || l == "address")
             } else {
                 let t = ATYPE[ent_atype(&e)];
@@ -1568,7 +1602,7 @@ impl World {
         }
         if !f.include.is_empty() || !f.exclude.is_empty() {
             let (mut kbuf, mut vbuf) = (String::new(), String::new());
-            let (k, v) = if h.num != NONE {
+            let (k, v) = if h.is_street_house() {
                 ("place", "house")
             } else {
                 let class = s.class(e.class);
@@ -1587,77 +1621,171 @@ impl World {
 }
 
 /// Recognises unambiguous country-specific postcode shapes so positionless queries route straight to the
-/// right country shard (NL `1012 AB`, GB `SW1A 1AA`, CA `K1A 0B1`, PL `00-001`, PT `1000-001`).
+/// right country shard (NL `1012 AB`, GB `SW1A 1AA`, CA `K1A 0B1`, IE `D02 X285`, PL `00-001`, PT `1000-001`,
+/// BR `01310-100`), both standalone and (for unambiguous shapes) embedded inside full address queries.
 fn postcode_country(q: &str) -> Option<&'static str> {
+    fn is_ca_letter(b: u8) -> bool {
+        b.is_ascii_alphabetic()
+            && !matches!(b.to_ascii_lowercase(), b'd' | b'f' | b'i' | b'o' | b'q' | b'u')
+    }
+    fn is_eircode_char(b: u8) -> bool {
+        b.is_ascii_digit()
+            || matches!(
+                b.to_ascii_lowercase(),
+                b'a' | b'c' | b'd' | b'e' | b'f' | b'h' | b'k' | b'n' | b'p' | b'r' | b't' | b'v' | b'w' | b'x' | b'y'
+            )
+    }
+    fn classify_compact(c: &[u8], allow_nl: bool) -> Option<&'static str> {
+        let n = c.len();
+        // NL: 4 digits + 2 letters (standalone only to avoid colliding with "3100 St Pölten")
+        if allow_nl
+            && n == 6
+            && matches!(c[0], b'1'..=b'9')
+            && c[1..4].iter().all(u8::is_ascii_digit)
+            && c[4..6].iter().all(u8::is_ascii_alphabetic)
+            && !matches!((c[4], c[5]), (b'S', b'A') | (b'S', b'D') | (b'S', b'S'))
+        {
+            return Some("nl");
+        }
+        // CA: A1A 1A1 (with valid Canada Post letters)
+        if n == 6
+            && is_ca_letter(c[0])
+            && !matches!(c[0], b'W' | b'Z')
+            && c[1].is_ascii_digit()
+            && is_ca_letter(c[2])
+            && c[3].is_ascii_digit()
+            && is_ca_letter(c[4])
+            && c[5].is_ascii_digit()
+        {
+            return Some("ca");
+        }
+        // IE Eircode: (A99 | D6W) + 4 Eircode chars (with at least 1 digit in the unique ID)
+        if n == 7
+            && c[0].is_ascii_alphabetic()
+            && c[1].is_ascii_digit()
+            && (c[2].is_ascii_digit() || (c[0] == b'D' && c[1] == b'6' && c[2] == b'W'))
+            && c[3..7].iter().all(|&b| is_eircode_char(b))
+            && c[3..7].iter().any(u8::is_ascii_digit)
+        {
+            return Some("ie");
+        }
+        // GB: outcode (A9, A99, AA9, AA99, A9A, AA9A) + incode (9AA)
+        if (5..=7).contains(&n)
+            && c[n - 3].is_ascii_digit()
+            && c[n - 2].is_ascii_alphabetic()
+            && c[n - 1].is_ascii_alphabetic()
+            && c[0].is_ascii_alphabetic()
+        {
+            let out = &c[..n - 3];
+            let ok = match out.len() {
+                2 => out[0].is_ascii_alphabetic() && out[1].is_ascii_digit(),
+                3 => {
+                    out[0].is_ascii_alphabetic()
+                        && ((out[1].is_ascii_alphabetic() && out[2].is_ascii_digit())
+                            || (out[1].is_ascii_digit() && out[2].is_ascii_alphanumeric()))
+                }
+                4 => out[0].is_ascii_alphabetic() && out[1].is_ascii_alphabetic() && out[2].is_ascii_digit() && out[3].is_ascii_alphanumeric(),
+                _ => false,
+            };
+            if ok {
+                return Some("gb");
+            }
+        }
+        None
+    }
     let s = q.trim();
-    if s.is_empty() || s.len() > 16 || !s.is_ascii() {
+    if s.is_empty() {
         return None;
     }
-    let b = s.as_bytes();
-    // PL: NN-NNN, PT: NNNN-NNN
-    if b.len() == 6 && b[2] == b'-' && b[..2].iter().all(u8::is_ascii_digit) && b[3..].iter().all(u8::is_ascii_digit) {
-        return Some("pl");
-    }
-    if b.len() == 8 && b[4] == b'-' && b[..4].iter().all(u8::is_ascii_digit) && b[5..].iter().all(u8::is_ascii_digit) {
-        return Some("pt");
-    }
-    // Strip at most one internal space for space-separated lettered postcodes (NL, CA, GB)
-    let mut compact = [0u8; 8];
-    let mut n = 0usize;
-    let mut spaces = 0usize;
-    for &c in b {
-        if c == b' ' {
-            spaces += 1;
-            if spaces > 1 {
-                return None;
-            }
-        } else if c.is_ascii_alphanumeric() {
-            if n >= compact.len() {
-                return None;
-            }
-            compact[n] = c.to_ascii_uppercase();
-            n += 1;
-        } else {
-            return None;
+    // 1. Standalone whole-query check (also matches NL `1012 AB` and PL `00-001`)
+    if s.len() <= 16 && s.is_ascii() {
+        let b = s.as_bytes();
+        if b.len() == 6 && b[2] == b'-' && b[..2].iter().all(u8::is_ascii_digit) && b[3..].iter().all(u8::is_ascii_digit) {
+            return Some("pl");
         }
-    }
-    let c = &compact[..n];
-    // NL: 4 digits + 2 letters (e.g. 1012 AB)
-    if n == 6 && c[..4].iter().all(u8::is_ascii_digit) && c[4..6].iter().all(u8::is_ascii_alphabetic) {
-        return Some("nl");
-    }
-    // CA: A1A 1A1
-    if n == 6
-        && c[0].is_ascii_alphabetic()
-        && c[1].is_ascii_digit()
-        && c[2].is_ascii_alphabetic()
-        && c[3].is_ascii_digit()
-        && c[4].is_ascii_alphabetic()
-        && c[5].is_ascii_digit()
-    {
-        return Some("ca");
-    }
-    // GB: outcode (A9, A99, AA9, AA99, A9A, AA9A) + incode (9AA)
-    if (5..=7).contains(&n)
-        && c[n - 3].is_ascii_digit()
-        && c[n - 2].is_ascii_alphabetic()
-        && c[n - 1].is_ascii_alphabetic()
-        && c[0].is_ascii_alphabetic()
-    {
-        let out = &c[..n - 3];
-        let ok = match out.len() {
-            2 => out[0].is_ascii_alphabetic() && out[1].is_ascii_digit(),
-            3 => {
-                out[0].is_ascii_alphabetic()
-                    && ((out[1].is_ascii_alphabetic() && out[2].is_ascii_digit())
-                        || (out[1].is_ascii_digit() && out[2].is_ascii_alphanumeric()))
+        if b.len() == 8 && b[4] == b'-' && b[..4].iter().all(u8::is_ascii_digit) && b[5..].iter().all(u8::is_ascii_digit) {
+            return Some("pt");
+        }
+        if b.len() == 9 && b[5] == b'-' && b[..5].iter().all(u8::is_ascii_digit) && b[6..].iter().all(u8::is_ascii_digit) {
+            return Some("br");
+        }
+        let mut compact = [0u8; 8];
+        let mut n = 0usize;
+        let mut spaces = 0usize;
+        let mut ok = true;
+        for &c in b {
+            if c == b' ' {
+                spaces += 1;
+                if spaces > 1 {
+                    ok = false;
+                    break;
+                }
+            } else if c.is_ascii_alphanumeric() {
+                if n >= compact.len() {
+                    ok = false;
+                    break;
+                }
+                compact[n] = c.to_ascii_uppercase();
+                n += 1;
+            } else {
+                ok = false;
+                break;
             }
-            4 => out[0].is_ascii_alphabetic() && out[1].is_ascii_alphabetic() && out[2].is_ascii_digit() && out[3].is_ascii_alphanumeric(),
-            _ => false,
-        };
+        }
         if ok {
-            return Some("gb");
+            if let Some(cc) = classify_compact(&compact[..n], true) {
+                return Some(cc);
+            }
         }
+    }
+    // 2. Embedded unambiguous postcodes inside multi-token address queries (BR, PT, CA, IE, GB)
+    let mut prev: Option<&str> = None;
+    for raw in s.split_whitespace() {
+        let t = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        let tb = t.as_bytes();
+        if t.is_ascii() {
+            if tb.len() == 9 && tb[5] == b'-' && tb[..5].iter().all(u8::is_ascii_digit) && tb[6..].iter().all(u8::is_ascii_digit) {
+                return Some("br");
+            }
+            if tb.len() == 8 && tb[4] == b'-' && tb[..4].iter().all(u8::is_ascii_digit) && tb[5..].iter().all(u8::is_ascii_digit) {
+                return Some("pt");
+            }
+            if (5..=7).contains(&tb.len()) && tb.iter().all(u8::is_ascii_alphanumeric) {
+                let mut buf = [0u8; 7];
+                for (i, &ch) in tb.iter().enumerate() {
+                    buf[i] = ch.to_ascii_uppercase();
+                }
+                if let Some(cc) = classify_compact(&buf[..tb.len()], false) {
+                    return Some(cc);
+                }
+            }
+            if let Some(p) = prev {
+                let pb = p.as_bytes();
+                let tot = pb.len() + tb.len();
+                if (2..=4).contains(&pb.len())
+                    && (3..=4).contains(&tb.len())
+                    && (5..=7).contains(&tot)
+                    && pb.iter().all(u8::is_ascii_alphanumeric)
+                    && tb.iter().all(u8::is_ascii_alphanumeric)
+                {
+                    let mut buf = [0u8; 7];
+                    for (i, &ch) in pb.iter().enumerate() {
+                        buf[i] = ch.to_ascii_uppercase();
+                    }
+                    for (i, &ch) in tb.iter().enumerate() {
+                        buf[pb.len() + i] = ch.to_ascii_uppercase();
+                    }
+                    if let Some(cc) = classify_compact(&buf[..tot], false) {
+                        return Some(cc);
+                    }
+                }
+            }
+        }
+        prev = if t.is_ascii() && (2..=4).contains(&tb.len()) && tb.iter().all(u8::is_ascii_alphanumeric) {
+            Some(t)
+        } else {
+            None
+        };
     }
     None
 }

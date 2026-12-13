@@ -1,6 +1,6 @@
 [package]
 name = "tachyon"
-version = "0.1.31"
+version = "0.2.0"
 edition = "2021"
 description = "A geocoder for the whole world that runs on a small server"
 license = "MIT"
@@ -22,6 +22,8 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 [features]
 # Optional mimalloc allocator; off by default
 mimalloc = ["dep:mimalloc"]
+# Optional C-ABI exports for embedded mobile (iOS/Android) and desktop (macOS/Linux/Windows) apps
+ffi = []
 
 [profile.release]
 opt-level = 3

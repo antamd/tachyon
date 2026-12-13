@@ -1,29 +1,90 @@
 # Changelog
 
-## 0.1.31 (2026-12-13)
+## 0.2.0 (2026-12-13)
 
-Fixes live autocomplete prefix hijacking by short->long street abbreviations across all 32 languages (`#49`, works immediately on existing `v3` shards without rebuilding). Thanks to @heldchen for the clear Switzerland reproduction (`7000 Ch` / `6330 Ch` / `1660 Ch`).
+Stable release of Tachyon's next-generation `v4` shard format (`rev 2`), bit-packed hot/cold entry layout, 32-bit folded typo masks, faster multi-core builds, embedded C-ABI library, compact offline profiles, 40-language street abbreviation & live-prefix support, international postcodes, opt-in house-number interpolation (`?interpolate=1`), multilingual POI categories, parallel CLI/HTTP batch geocoding, first-class `--name-langs` ranking, and universal open official address register ingestion (`--register` / `--register-dir`).
+
+100% backwards-compatible with existing `v3` and `v4` rev-1 shards. Prebuilt GHCR OCI shards now publish as `v4` (`:v4-<cc>` and `:<cc>`) with 15-language `--name-langs` support while keeping legacy `:v3-<cc>` tags intact.
+
+### Highlights (consolidating `v0.2.0-rc.1` through `v0.2.0-rc.4`)
+- **Format `v4` (`rev 2`, `#32`, `#44`, `#47`, thanks @weiserhase):** Splits entries into bit-packed fixed-width hot rows and compact cold records, folds `DictMask` onto 32 bits (`m | m >> 32`), and removes redundant per-entry offset tables. Full planet shrinks from `10.97` to `10.20 GB` (`-7.0 %`), `de.idx` from `672.8` (`v3`) to `620.6 MB` (`v4 rev 2`), `at.idx` from `110.4` to `102.2 MB`, `gr.idx` from `47.7` to `43.9 MB`, with significantly faster forward scoring (`+22 %` from hot/cold split + further `+4-11 %` from bit-packing, `0` answer diffs).
+- **Faster multi-core builds (`#48`, thanks @weiserhase):** `--threads` defaults to `available_parallelism() - 2` (fallback `4`), and a flat open-addressing builder string table with hash forwarding and zero-copy `std::mem::take` cuts full planet build time nearly in half (`1,136 -> 609 s` at 32 cores) with 100 % bit-for-bit identical output shards.
+- **Compact offline profiles & embedded C-ABI (`--profile full|mobile|address`, `--state`, `--features ffi`, `include/tachyon.h`):** Shrinks regional/country shards (`de.idx` `382 MB` in `mobile` profile) and exposes a portable thread-safe C-ABI (`tachyon_open`, `tachyon_reload`, `tachyon_search`, `tachyon_reverse`, `tachyon_info`, `tachyon_string_free`, `tachyon_close`).
+- **Global language, postcode, interpolation & POI upgrades:** 40-language `u64` bitmask, international postcodes (`CA`, `IE`, `BR`, `PT`, `PL`, `CZ`/`SK`/`SE`), zero-disk opt-in `?interpolate=1`, 10-language POI categories, first-class `--name-langs` / promoted `--extra-names` ranking (`#46`), and live autocomplete prefix preservation before short->long street abbreviations (`#49`).
+- **Batch geocoding & official open address registers:** Multi-threaded `tachyon batch` CLI, DoS-hardened `POST /batch` endpoint, and `--register` / `--register-dir` reader supporting Overture Maps Addresses, OpenAddresses, and direct national open registers with 7 pure-Rust CRS->WGS84 transforms (`docs/registers.md`).
+- **Prebuilt OCI shards (`v4`) & Docker Compose:** `.github/workflows/shards.yml` builds `v4` shards with `--name-langs es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja` (`:v4-<cc>` / `:<cc>`), and `compose.yml` prefers `:v4-<cc>` with automatic fallback to `:v3-<cc>`.
+
+### Verification
+- **Tests & Clippy:** `128/128` tests passing (`64` unit + `64` integration), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`):** `DE view-8` `1,376/1,463` (`half typed` `200/220`, MRR `0.9496`), `AT view-8` `1,354/1,437`, `GR view-8` `1,146/1,232`.
+
+## 0.2.0-rc.4 (2026-12-13) - Format v4 Pre-release
+
+Fixes live autocomplete prefix hijacking by short->long street abbreviations across all 40 languages (`#49`, zero shard rebuild required). Thanks to @heldchen for the clear Switzerland reproduction (`7000 Ch` / `6330 Ch` / `1660 Ch`).
 
 ### Fixed
 - **Preserve live autocomplete prefixes before short->long street abbreviations (`#49`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** When the trailing query token is still being typed (`last_text` without an explicit trailing period `.`), `text::words_query` no longer destructively rewrites short->long abbreviations (`ch -> chemin`, `str -> strasse`, `dr -> doktor`, `st -> sankt`, `ul -> ulica`, `os -> osiedle`, etc.). Instead, `expand_inner` and `World::guess` preserve `dict.prefix_range(w)` for literal prefix matches (`7000 Ch -> Chur`, `6330 Ch -> Cham`, `1660 Ch -> Château-d'Oex`, `01067 Dr -> Dresden`, `70173 St -> Stuttgart`, `18439 Str -> Stralsund`) while adding `text::short_abbr_expansion` (and custom `--street-synonyms`) alongside for non-prefix abbreviations (`Berlin Hbf -> Hauptbahnhof`, `3100 St -> Sankt Pölten`) and multi-word street kinds (`Mariahilfer Str -> Straße`). Non-last abbreviations (`Ch du Bisse`, `Novosibirsk, ul. Lenina, 12`) and explicit dots (`7000 Ch.`) expand unchanged.
 
 ### Verification
-- **Tests & Clippy:** `106/106` tests passing (`53` unit + `53` integration, including `trailing_prefix_not_hijacked_by_short_street_abbreviations`), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
-- **Sealed accuracy (`idx-v3b/world`):** `DE view-8` improved `+2` (`half typed` `198 -> 200 / 220`, MRR `+0.0014`); `AT` and `GR` `0` regressions.
+- **Tests & Clippy:** `128/128` tests passing (`64` unit + `64` integration, including `trailing_prefix_not_hijacked_by_short_street_abbreviations`), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`):** `DE view-8` improved `1,374 -> 1,376 / 1,463` (`half typed` `198 -> 200 / 220`, MRR `0.9482 -> 0.9496`); `AT view-8` `1,354/1,437` (`+0`); `GR view-8` `1,146/1,232` (`+0`).
+- **Interleaved A/B throughput (`DE view-8`, 6 rounds):** Neutral within noise (`3,121.7 -> 3,105.0` RPS, `p99 1.670 -> 1.658 ms`, `expand -1.41 %`).
+
+## 0.2.0-rc.3 (2026-12-13) - Format v4 Pre-release
+
+Ships format `v4` layout revision 2 (bit-packed `EntHot` rows + 32-bit folded `DictMask`, `#47`, resolving `#32`) and faster multi-core builds with a flat open-addressing builder string table (`#48`). Full backwards compatibility with `v3` and `v4` rev-1 shards.
+
+### Changed
+- **Bit-packed `EntHot` rows and word numbers, format `v4` rev-2 (`#47`, `src/format.rs`, `src/build.rs`, `docs/format.md`):** Every hot-row field (the four word counts, class, place tuple, x, y and the two in-block offsets) and every word number now takes as many bits as the shard's largest value needs instead of whole bytes. Each field is still one load, a shift and a mask, found by position. `EntHot` on Austria: `32.70` -> `25.90` bytes per entry (`-20.8 %`), whole shard `110.4` -> `104.3 MB` (`-5.5 %`); every other section byte-identical. Planet from one dump (220 shards and `world.idx`, with the folded word masks below): `10.97` -> `10.20 GB` (`-7.0 %`), `de.idx` `662.7` -> `620.6 MB` (`-6.4 %`), `gr.idx` `47.7` -> `43.9 MB` (`-7.8 %`). Rev-1 shards (`v0.2.0-rc.1`/`rc.2`) are still read by the same code path, and `tachyon build --format 4.1` still writes them. A v4 shard now writes `Meta` last. Forward search speeds up with `0` answer diffs (`DE view-8`: `+4.27 %` RPS, `score -3.01 %`, `0/1,463` diffs; Austria 43k keystrokes: `score -11.2 %`, `0/44,756` diffs).
+- **Word masks folded onto 32 bits, format `v4` rev-2 (`#47`, `src/text.rs`, `src/scan.rs`, `src/search.rs`):** `DictMask` stores `m | m >> 32` (4 bytes a word instead of 8); the query's mask is folded the same way. Strictly superset prefilter (`0` answer diffs, no expansion slowdown). Rev-1 shards keep 64-bit masks.
+- **`tachyon build` reads with all cores but two by default (`#48`, `src/main.rs`, `docs/pipeline.md`):** `--threads` defaulted to `4`, leaving large machines mostly idle. Now defaults to `available_parallelism() - 2` (fallback `4`, `--threads` overrides and rejects `0`).
+- **Builder string table (`#48`, `src/build.rs`):** Reading threads hand each text's hash over with the batch, the builder moves new `Box<str>` values in with `std::mem::take`, and lookup uses a flat open-addressing array with 32-bit hash tags and x86_64 prefetch. Output shards are bit-for-bit byte-identical across thread counts (`de.idx` build `70.7 -> 55.9 s` at 8 threads; planet `1,136 -> 609 s` at 32 threads).
+
+### Verification
+- **Tests & Clippy:** `127/127` tests passing (`64` unit + `63` integration), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Byte-identity & 0-diff checks:** `de.idx` (`662,745,440 B`) and `gr.idx` (`47,670,738 B`) 100 % SHA256-identical across `#48` thread counts; `0` answer diffs across `DE view-8`, `GR view-8`, `GR reverse-8`, `v4` rev-1 compatibility, and `v3` world shards (`AT`, `DE`, `GR`).
+
+## 0.2.0-rc.2 (2026-12-12) - Format v4 Pre-release
+
+Adds first-class ranking weight for `--name-langs` and promoted `--extra-names` (`#46`) plus universal open official address register ingestion (`--register` / `--register-dir`, 7 pure-Rust CRS projections, Overture Maps & OpenAddresses).
+
+### Added & Fixed
+- **First-class ranking weight for `--name-langs` and promoted `--extra-names` (`#46`):** Custom `--name-langs` codes (`Meta.name_langs`, 4-bit slots `4..=14`, overflow `15`) and 4-column `--extra-names` rows with `field` = `name`/`primary`/`name:<xx>` now receive primary-class ranking weight via a single `Shard::for_each_lang_name` scan, localized `?lang=<xx>` display names, and `"name:<xx>"` diagnostics in `&debug=1`.
+- **Universal official open address registers (`--register`, `--register-dir`, `src/register.rs`, `docs/registers.md`, `scripts/fetch-registers.sh`):** Auto-detects Overture Maps Addresses (475M+ official addresses, 50+ countries), OpenAddresses, and direct national registers (AT BEV, FR BAN, CH swisstopo, NL BAG, DE state Hauskoordinaten, DK DAR, NO Kartverket, US NAD, CA StatCan, AU G-NAF, NZ LINZ, CZ RUIAN, PL PRG) with 7 pure-Rust CRS -> WGS84 transforms (MGI, LV95, RD New, Lambert-93, ETRS89 UTM 31N-35N, PUWG 1992, S-JTSK) and transparent `.gz`/`.zst` streaming.
+
+### Verification
+- **Tests & Clippy:** `125/125` tests passing (62 unit + 63 integration), Clippy `-D warnings` clean.
+- **Sealed accuracy (`idx-v3b/world`, 0 regressions):** `AT view-8` `1,358/1,437`, `DE view-8` `1,372/1,463`, `GR view-8` `1,150/1,232`.
+- **Live register verification:** Ingested all `3,187,025` official Swiss swisstopo LV95 addresses into a `31.2 MB` `ch.idx` shard.
+
+## 0.2.0-rc.1 (2026-12-12) - Format v4 Pre-release
+
+Pre-release of Tachyon's next-generation `v4` shard format (`rev = 1`), embedded C-ABI library, compact mobile/desktop profiles, international postcodes, opt-in house-number interpolation, multilingual POI categories, and parallel CLI/HTTP batch geocoding. Fully backwards-compatible with existing `v3` shards (including prebuilt GHCR shards).
+
+### Added
+- **Format `v4` rev-1 (`src/format.rs`, `src/build.rs`, `src/search.rs`, `docs/format.md`):** Splits entries into fixed-width hot rows and compact cold records, removes redundant per-entry offset tables, and shrinks full Germany shards (`de.idx`) from `672.8 MB` (`v3`) to `662.7 MB` (`v4`) while keeping `EntHot` fixed-width layout ready for bit-packing improvements (`#32`).
+- **Compact offline profiles & regional extracts (`--profile full|mobile|address`, `--state <names>`):** `--profile mobile` drops minor micro-POIs and optional tables while keeping every place, street, house number, navigation POI and reverse polyline (`de.idx` shrinks to `382.4 MB` / `365 MiB`). `--state` filters `--dump`, `--pbf` and `--txt` builds to single states or regions.
+- **Cross-platform embedded C-ABI (`--features ffi`, `src/ffi.rs`, `include/tachyon.h`):** Replaced Unix-only file/metadata calls with portable implementations (Linux, macOS, Windows, iOS, Android) and added a thread-safe C-ABI (`tachyon_open`, `tachyon_reload`, `tachyon_search`, `tachyon_reverse`, `tachyon_info`, `tachyon_string_free`, `tachyon_close`) for in-process offline search in mobile and desktop apps.
+- **40-language `u64` bitmask & global street abbreviations (`src/text.rs`):** Expanded `langs` from `u32` to `u64` (JSON-compatible with existing shards) and added Icelandic (`IS`), Albanian (`SQ`), Georgian (`KA`), Armenian (`HY`), Persian (`FA`), Thai (`TH`), Korean (`KO`), Filipino/Tagalog (`TL`, `Brgy.`), and Latin American abbreviations (`Diag.`, `Transv.`, `Mz.`).
+- **International postcode parsing, routing & scoring (`src/text.rs`, `src/search.rs`, `src/world.rs`):** Added `PostcodeMode` support for Canada (`K1A 0B1`), Ireland Eircode (`D02 X285` / `D6W H522`), Brazil (`01310-100`), Portugal (`1100-053`), Poland (`31-019`), and Czechia/Slovakia/Sweden (`110 00`, `111 22`), including positionless shard routing for embedded unambiguous postcodes.
+- **Opt-in zero-disk house-number interpolation (`?interpolate=1`, `--interpolate`):** Linearly interpolates missing numeric house numbers between nearest same-parity (fallback any-parity) neighbors in `NumData`, emitting `"interpolated":true` in GeoJSON `properties` (off by default, 0 bytes disk overhead, 0 % hot-path cost).
+- **Multilingual POI categories (`src/category.rs`):** Added build-time language-gated navigation POI synonyms across FR, ES, IT, NL, PL, RU, TR and PT alongside EN and DE.
+- **Parallel CLI & HTTP batch geocoding (`tachyon batch`, `POST /batch`, `src/batch.rs`, `src/serve.rs`):** Added multi-threaded CSV/TSV/stdin batch geocoder (`tachyon batch`) and DoS-hardened `POST /batch` endpoint (capped at 100 items / 64 KB body, strict `Content-Length` and method/smuggling guards).
+
+### Improved & Fixed
+- **Zero-alloc `Fc` lookups, AVX2 typo bit-packing & ARM64 NEON fix (`src/format.rs`, `src/scan.rs`, `src/search.rs`):** Zero-alloc front-coded lookups, explicit AVX2 `avx2_block_bits32`, critical ARM64 NEON empty-pairs guard for `--profile mobile` shards, single-sort `gather`, and `cls_cm` bitmask scoring (`expand -14.0%`, cold-expand RPS `+7.95%`, p99 `-10.66%`, reverse `8w/16c` peak `93,253 req/s`).
+
+### Verification
+- **Tests & Clippy:** `121/121` tests passing (60 unit + 61 integration), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy benchmarks (`idx-v3b/world`, 0 regressions):** `AT view-8` `1,358/1,437` (MRR `0.9568`), `DE view-8` `1,372/1,463` (MRR `0.9463`), `GR view-8` `1,150/1,232` (MRR `0.9538`).
+
+## 0.1.31 (2026-12-13)
+
+Backported `#49` live autocomplete prefix preservation before short->long street abbreviations to `main` (`v3` format).
 
 ## 0.1.30 (2026-12-12)
 
-Promoted `--name-langs` translations and `name`/`primary`/`name:<xx>` `--extra-names` entries to first-class primary ranking weight (on par with `name:en`/`de`/`fr`/`it`) without changing the `v3` binary shard format, plus localized `&lang=<xx>` display names and `&debug=1` field reporting (`#46`). Thanks to @KozinV for diagnosing the gap via `&debug=1`.
-
-### Fixed & Added
-- **First-class ranking weight for `--name-langs` (`#46`, `src/format.rs`, `src/dump.rs`, `src/osm.rs`, `src/build.rs`, `src/search.rs`, `src/main.rs`):** Stored custom `--name-langs` codes in `Meta.name_langs` and indexed them in `Sec::LangNames` using the existing 4-bit language slots (`4..=14` for up to 11 languages, `15` overflow) ahead of generic `alt_name`/`old_name` tags. `search::run` now scans `Sec::LangNames` in a single binary search (`Shard::for_each_lang_name`) instead of three separate lookups, giving full primary-class weight (`best = 1.0`, `cov = 1.0`, `full_exact = true`) so importance decides between translated major cities and small primary-name homonyms.
-- **Promoted `--extra-names` translations (`#46`, `src/dump.rs`, `src/osm.rs`):** 4-column `--extra-names` rows with `field` set to `name`, `primary`, or `name:<xx>` now receive the same primary-class weight via `Sec::LangNames` (`alt_name`/`old_name` and 3-column rows remain ordinary alternates).
-- **Localized display names & debug diagnostics (`src/world.rs`, `src/search.rs`):** `?lang=<xx>` now resolves localized display names for any language stored via `--name-langs` (not only `en`/`de`/`fr`/`it`), and `&debug=1` reports `"name:<xx>"` / `"name:extra"` in `matched_fields`.
-- **Format compatibility:** 100% backwards-compatible with existing `v3` shards (`Meta.name_langs` uses `skip_serializing_if = "Vec::is_empty"`). Rebuilding with `--name-langs` / `--extra-names` populates the new `Sec::LangNames` entries.
-
-### Verification
-- **Tests:** `105/105` tests passing on `main` (including `name_langs_and_promoted_extra_names_get_primary_ranking_weight`), Clippy clean (`-D warnings`).
-- **Sealed accuracy benchmarks (`idx-v3b/world`, 0 regressions):** `AT view-8` `1,358/1,437`, `DE view-8` `1,372/1,463`, `GR view-8` `1,150/1,232`.
+Backported `#46` first-class ranking weight for `--name-langs` and promoted `--extra-names` to `main` (`v3` format).
 
 ## 0.1.29 (2026-12-12)
 

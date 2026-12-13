@@ -16,8 +16,28 @@ use flate2::read::ZlibDecoder;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, at)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = f.seek_read(&mut buf[done..], at + done as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of PBF file"));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::sync::{Condvar, Mutex};
@@ -102,13 +122,13 @@ fn index(f: &File) -> io::Result<Vec<Blob>> {
     let mut head = [0u8; 4];
     let mut buf = vec![0u8; 64];
     while at + 4 <= size {
-        f.read_exact_at(&mut head, at)?;
+        read_exact_at(f, &mut head, at)?;
         let n = u32::from_be_bytes(head) as usize;
         if n > MAX_PBF_HEADER || at.saturating_add(4).saturating_add(n as u64) > size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "PBF blob header length out of bounds"));
         }
         buf.resize(n, 0);
-        f.read_exact_at(&mut buf, at + 4)?;
+        read_exact_at(f, &mut buf, at + 4)?;
         let (mut kind, mut len) = (&b""[..], 0u32);
         let mut pb = Pb::new(&buf);
         while let Some((field, v)) = pb.next() {
@@ -152,7 +172,7 @@ fn inflate(f: &File, b: Blob, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> io::Resul
         return Err(io::Error::new(io::ErrorKind::InvalidData, "PBF blob exceeds maximum allowed size"));
     }
     raw.resize(b.len as usize, 0);
-    f.read_exact_at(raw, b.at)?;
+    read_exact_at(f, raw, b.at)?;
     out.clear();
     let mut pb = Pb::new(raw);
     while let Some((field, v)) = pb.next() {

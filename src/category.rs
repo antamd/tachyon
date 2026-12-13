@@ -1,8 +1,7 @@
 //! What people call a kind of object: "pharmacy" finds every amenity=pharmacy, named or not.
 //!
 //! English words apply everywhere, the others in the shards of countries where the language is spoken.
-//! Adding a language is adding a column here.
-use crate::text::DE;
+use crate::text::{DE, ES, FR, IT, NL, PL, PT, RU, TR};
 
 type Row = (&'static str, &'static str, &'static [&'static str], &'static [&'static str]);
 
@@ -84,8 +83,345 @@ const ROWS: &[Row] = &[
     ("natural", "peak", &["peak", "mountain"], &["gipfel", "berg"]),
 ];
 
+type ExtraRow = (&'static str, &'static str, &'static [(u64, &'static [&'static str])]);
+
+// Additional per-language navigation POI synonyms (FR, ES, IT, NL, PL, RU, TR, PT).
+// Each language only activates in shards whose `langs` bitmask enables that language.
+const EXTRA_ROWS: &[ExtraRow] = &[
+    ("shop", "supermarket", &[
+        (FR, &["supermarche", "epicerie"]),
+        (ES, &["supermercado"]),
+        (IT, &["supermercato"]),
+        (NL, &["supermarkt"]),
+        (PL, &["supermarket", "sklep"]),
+        (RU, &["супермаркет", "продукты", "магазин"]),
+        (TR, &["supermarket", "market"]),
+        (PT, &["supermercado", "mercado"]),
+    ]),
+    ("amenity", "pharmacy", &[
+        (FR, &["pharmacie"]),
+        (ES, &["farmacia"]),
+        (IT, &["farmacia"]),
+        (NL, &["apotheek"]),
+        (PL, &["apteka"]),
+        (RU, &["аптека"]),
+        (TR, &["eczane"]),
+        (PT, &["farmacia", "drogaria"]),
+    ]),
+    ("amenity", "fuel", &[
+        (FR, &["essence", "station service", "carburant"]),
+        (ES, &["gasolinera", "bencinera", "combustible"]),
+        (IT, &["benzinaio", "distributore", "carburante"]),
+        (NL, &["tankstation", "benzinepomp"]),
+        (PL, &["stacja paliw", "stacja benzynowa"]),
+        (RU, &["азс", "заправка"]),
+        (TR, &["benzinlik", "akaryakit"]),
+        (PT, &["posto de gasolina", "gasolina", "combustivel"]),
+    ]),
+    ("amenity", "charging_station", &[
+        (FR, &["borne de recharge", "recharge"]),
+        (ES, &["cargador", "electrolinera"]),
+        (IT, &["colonnina", "ricarica"]),
+        (NL, &["laadpaal", "laadstation"]),
+        (PL, &["ladowarka"]),
+        (RU, &["зарядка", "зарядная станция"]),
+        (TR, &["sarj istasyonu"]),
+        (PT, &["carregador", "posto de recarga"]),
+    ]),
+    ("amenity", "hospital", &[
+        (FR, &["hopital", "clinique"]),
+        (ES, &["hospital", "clinica"]),
+        (IT, &["ospedale"]),
+        (NL, &["ziekenhuis"]),
+        (PL, &["szpital"]),
+        (RU, &["больница", "госпиталь"]),
+        (TR, &["hastane"]),
+        (PT, &["hospital"]),
+    ]),
+    ("amenity", "clinic", &[
+        (FR, &["clinique"]),
+        (ES, &["clinica"]),
+        (IT, &["clinica", "ambulatorio"]),
+        (NL, &["kliniek"]),
+        (PL, &["przychodnia", "klinika"]),
+        (RU, &["клиника", "поликлиника"]),
+        (TR, &["klinik", "poliklinik"]),
+        (PT, &["clinica"]),
+    ]),
+    ("shop", "bakery", &[
+        (FR, &["boulangerie", "patisserie"]),
+        (ES, &["panaderia"]),
+        (IT, &["panificio", "forno", "panetteria"]),
+        (NL, &["bakker", "bakkerij"]),
+        (PL, &["piekarnia"]),
+        (RU, &["пекарня", "булочная"]),
+        (TR, &["firin", "pastane"]),
+        (PT, &["padaria", "panificadora"]),
+    ]),
+    ("amenity", "restaurant", &[
+        (FR, &["restaurant", "brasserie", "bistrot"]),
+        (ES, &["restaurante"]),
+        (IT, &["ristorante", "trattoria", "osteria", "pizzeria"]),
+        (NL, &["restaurant"]),
+        (PL, &["restauracja"]),
+        (RU, &["ресторан", "столовая"]),
+        (TR, &["restoran", "lokanta"]),
+        (PT, &["restaurante"]),
+    ]),
+    ("amenity", "cafe", &[
+        (FR, &["cafe"]),
+        (ES, &["cafeteria", "cafe"]),
+        (IT, &["caffe", "bar"]),
+        (NL, &["cafe", "koffie"]),
+        (PL, &["kawiarnia"]),
+        (RU, &["кафе", "кофейня"]),
+        (TR, &["kafe", "kahve"]),
+        (PT, &["cafe", "cafeteria"]),
+    ]),
+    ("amenity", "bank", &[
+        (FR, &["banque"]),
+        (ES, &["banco"]),
+        (IT, &["banca"]),
+        (NL, &["bank"]),
+        (PL, &["bank"]),
+        (RU, &["банк"]),
+        (TR, &["banka"]),
+        (PT, &["banco"]),
+    ]),
+    ("amenity", "atm", &[
+        (FR, &["distributeur", "dab"]),
+        (ES, &["cajero"]),
+        (IT, &["bancomat"]),
+        (NL, &["geldautomaat", "pinautomaat"]),
+        (PL, &["bankomat"]),
+        (RU, &["банкомат"]),
+        (TR, &["atm", "bankamatik"]),
+        (PT, &["caixa eletronico", "multibanco"]),
+    ]),
+    ("amenity", "post_office", &[
+        (FR, &["poste", "bureau de poste"]),
+        (ES, &["correos"]),
+        (IT, &["poste", "ufficio postale"]),
+        (NL, &["postkantoor"]),
+        (PL, &["poczta"]),
+        (RU, &["почта"]),
+        (TR, &["postane", "ptt"]),
+        (PT, &["correios"]),
+    ]),
+    ("amenity", "police", &[
+        (FR, &["police", "commissariat", "gendarmerie"]),
+        (ES, &["policia", "comisaria"]),
+        (IT, &["polizia", "carabinieri"]),
+        (NL, &["politie"]),
+        (PL, &["policja"]),
+        (RU, &["полиция"]),
+        (TR, &["polis", "karakol"]),
+        (PT, &["policia", "delegacia"]),
+    ]),
+    ("amenity", "parking", &[
+        (FR, &["parking", "stationnement"]),
+        (ES, &["aparcamiento", "estacionamiento", "parking"]),
+        (IT, &["parcheggio"]),
+        (NL, &["parkeren", "parkeerplaats", "parkeergarage"]),
+        (PL, &["parking"]),
+        (RU, &["парковка", "стоянка"]),
+        (TR, &["otopark"]),
+        (PT, &["estacionamento"]),
+    ]),
+    ("amenity", "toilets", &[
+        (FR, &["toilettes", "wc"]),
+        (ES, &["banos", "aseos", "wc"]),
+        (IT, &["bagni", "bagno", "wc"]),
+        (NL, &["toilet", "wc"]),
+        (PL, &["toaleta", "wc"]),
+        (RU, &["туалет"]),
+        (TR, &["tuvalet", "wc"]),
+        (PT, &["banheiro", "wc"]),
+    ]),
+    ("amenity", "school", &[
+        (FR, &["ecole", "lycee", "college"]),
+        (ES, &["escuela", "colegio"]),
+        (IT, &["scuola", "liceo"]),
+        (NL, &["school"]),
+        (PL, &["szkola"]),
+        (RU, &["школа"]),
+        (TR, &["okul"]),
+        (PT, &["escola", "colegio"]),
+    ]),
+    ("amenity", "university", &[
+        (FR, &["universite"]),
+        (ES, &["universidad"]),
+        (IT, &["universita"]),
+        (NL, &["universiteit"]),
+        (PL, &["uniwersytet"]),
+        (RU, &["университет", "вуз"]),
+        (TR, &["universite"]),
+        (PT, &["universidade"]),
+    ]),
+    ("amenity", "library", &[
+        (FR, &["bibliotheque", "mediatheque"]),
+        (ES, &["biblioteca"]),
+        (IT, &["biblioteca"]),
+        (NL, &["bibliotheek"]),
+        (PL, &["biblioteka"]),
+        (RU, &["библиотека"]),
+        (TR, &["kutuphane"]),
+        (PT, &["biblioteca"]),
+    ]),
+    ("amenity", "cinema", &[
+        (FR, &["cinema"]),
+        (ES, &["cine"]),
+        (IT, &["cinema"]),
+        (NL, &["bioscoop"]),
+        (PL, &["kino"]),
+        (RU, &["кинотеатр", "кино"]),
+        (TR, &["sinema"]),
+        (PT, &["cinema"]),
+    ]),
+    ("amenity", "doctors", &[
+        (FR, &["medecin", "docteur"]),
+        (ES, &["medico", "doctor"]),
+        (IT, &["medico", "dottore"]),
+        (NL, &["huisarts", "dokter", "arts"]),
+        (PL, &["lekarz"]),
+        (RU, &["врач", "доктор"]),
+        (TR, &["doktor"]),
+        (PT, &["medico"]),
+    ]),
+    ("amenity", "dentist", &[
+        (FR, &["dentiste"]),
+        (ES, &["dentista"]),
+        (IT, &["dentista"]),
+        (NL, &["tandarts"]),
+        (PL, &["dentysta", "stomatolog"]),
+        (RU, &["стоматолог"]),
+        (TR, &["disci"]),
+        (PT, &["dentista"]),
+    ]),
+    ("tourism", "hotel", &[
+        (FR, &["hotel"]),
+        (ES, &["hotel"]),
+        (IT, &["albergo", "hotel"]),
+        (NL, &["hotel"]),
+        (PL, &["hotel"]),
+        (RU, &["отель", "гостиница"]),
+        (TR, &["otel"]),
+        (PT, &["hotel"]),
+    ]),
+    ("tourism", "museum", &[
+        (FR, &["musee"]),
+        (ES, &["museo"]),
+        (IT, &["museo"]),
+        (NL, &["museum"]),
+        (PL, &["muzeum"]),
+        (RU, &["музей"]),
+        (TR, &["muze"]),
+        (PT, &["museu"]),
+    ]),
+    ("shop", "hairdresser", &[
+        (FR, &["coiffeur"]),
+        (ES, &["peluqueria"]),
+        (IT, &["parrucchiere", "barbiere"]),
+        (NL, &["kapper"]),
+        (PL, &["fryzjer"]),
+        (RU, &["парикмахерская"]),
+        (TR, &["kuafor", "berber"]),
+        (PT, &["cabeleireiro", "barbearia"]),
+    ]),
+    ("shop", "florist", &[
+        (FR, &["fleuriste"]),
+        (ES, &["floristeria"]),
+        (IT, &["fioraio", "fiorista"]),
+        (NL, &["bloemist"]),
+        (PL, &["kwiaciarnia"]),
+        (RU, &["цветы"]),
+        (TR, &["cicekci"]),
+        (PT, &["floricultura"]),
+    ]),
+    ("shop", "books", &[
+        (FR, &["librairie"]),
+        (ES, &["libreria"]),
+        (IT, &["libreria"]),
+        (NL, &["boekwinkel", "boekhandel"]),
+        (PL, &["ksiegarnia"]),
+        (RU, &["книжный"]),
+        (TR, &["kitapci"]),
+        (PT, &["livraria"]),
+    ]),
+    ("shop", "mall", &[
+        (FR, &["centre commercial"]),
+        (ES, &["centro comercial"]),
+        (IT, &["centro commerciale"]),
+        (NL, &["winkelcentrum"]),
+        (PL, &["galeria handlowa", "centrum handlowe"]),
+        (RU, &["торговый центр", "тц"]),
+        (TR, &["avm", "alisveris merkezi"]),
+        (PT, &["shopping", "centro comercial"]),
+    ]),
+    ("leisure", "park", &[
+        (FR, &["parc", "jardin"]),
+        (ES, &["parque"]),
+        (IT, &["parco", "giardino"]),
+        (NL, &["park"]),
+        (PL, &["park"]),
+        (RU, &["парк"]),
+        (TR, &["park"]),
+        (PT, &["parque"]),
+    ]),
+    ("leisure", "fitness_centre", &[
+        (FR, &["salle de sport", "gym"]),
+        (ES, &["gimnasio"]),
+        (IT, &["palestra"]),
+        (NL, &["sportschool", "fitness"]),
+        (PL, &["silownia"]),
+        (RU, &["фитнес", "спортзал"]),
+        (TR, &["spor salonu"]),
+        (PT, &["academia", "ginasio"]),
+    ]),
+    ("railway", "station", &[
+        (FR, &["gare"]),
+        (ES, &["estacion"]),
+        (IT, &["stazione"]),
+        (NL, &["station", "treinstation"]),
+        (PL, &["dworzec", "stacja"]),
+        (RU, &["вокзал", "станция"]),
+        (TR, &["gar", "istasyon"]),
+        (PT, &["estacao"]),
+    ]),
+    ("railway", "halt", &[
+        (FR, &["gare"]),
+        (ES, &["estacion"]),
+        (IT, &["stazione"]),
+        (NL, &["station"]),
+        (PL, &["stacja"]),
+        (RU, &["станция"]),
+        (TR, &["istasyon"]),
+        (PT, &["estacao"]),
+    ]),
+    ("highway", "bus_stop", &[
+        (FR, &["arret de bus", "bus"]),
+        (ES, &["parada", "autobus"]),
+        (IT, &["fermata", "autobus"]),
+        (NL, &["bushalte", "halte"]),
+        (PL, &["przystanek"]),
+        (RU, &["остановка"]),
+        (TR, &["durak", "otobus duragi"]),
+        (PT, &["parada", "ponto de onibus"]),
+    ]),
+    ("aeroway", "aerodrome", &[
+        (FR, &["aeroport"]),
+        (ES, &["aeropuerto"]),
+        (IT, &["aeroporto"]),
+        (NL, &["luchthaven", "vliegveld"]),
+        (PL, &["lotnisko"]),
+        (RU, &["аэропорт"]),
+        (TR, &["havalimani", "havaalani"]),
+        (PT, &["aeroporto"]),
+    ]),
+];
+
 /// The category words of a class under a shard's languages, as written (not yet folded).
-pub fn words(key: &str, value: &str, langs: u32) -> Vec<&'static str> {
+pub fn words(key: &str, value: &str, langs: u64) -> Vec<&'static str> {
     let mut out = Vec::new();
     for (k, v, en, de) in ROWS {
         if *k == key && *v == value {
@@ -95,5 +431,38 @@ pub fn words(key: &str, value: &str, langs: u32) -> Vec<&'static str> {
             }
         }
     }
+    if langs & (FR | ES | IT | NL | PL | RU | TR | PT) != 0 {
+        for (k, v, cols) in EXTRA_ROWS {
+            if *k == key && *v == value {
+                for &(flag, ws) in *cols {
+                    if langs & flag != 0 {
+                        out.extend_from_slice(ws);
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::EN;
+
+    #[test]
+    fn multilingual_categories_are_language_gated() {
+        assert_eq!(words("amenity", "pharmacy", DE), vec!["pharmacy", "chemist", "drugstore", "apotheke"]);
+        assert_eq!(words("amenity", "pharmacy", EN), vec!["pharmacy", "chemist", "drugstore"]);
+        assert!(words("amenity", "pharmacy", FR).contains(&"pharmacie"));
+        assert!(words("amenity", "pharmacy", ES).contains(&"farmacia"));
+        assert!(words("amenity", "pharmacy", NL).contains(&"apotheek"));
+        assert!(words("amenity", "pharmacy", PL).contains(&"apteka"));
+        assert!(words("amenity", "pharmacy", RU).contains(&"аптека"));
+        assert!(words("amenity", "pharmacy", TR).contains(&"eczane"));
+        assert!(words("shop", "bakery", FR).contains(&"boulangerie"));
+        assert!(words("amenity", "hospital", NL).contains(&"ziekenhuis"));
+        assert!(words("railway", "station", FR).contains(&"gare"));
+        assert!(words("aeroway", "aerodrome", PT).contains(&"aeroporto"));
+    }
 }

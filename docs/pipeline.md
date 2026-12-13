@@ -22,7 +22,7 @@ postcode) and Nominatim's importance from Wikipedia.
 tachyon build --dump photon-dump-planet-1.0-latest.jsonl.zst --out shards --world --threads 30
 ```
 
-`--dump` takes a plain or zstd-compressed dump, or `-` for stdin. The reading threads (`--threads`, default 4)
+`--dump` takes a plain or zstd-compressed dump, or `-` for stdin. The reading threads (`--threads`, by default all cores but two)
 parse the dump in blocks and number each block's texts, place tuples and classes themselves; each country's
 builder then takes the blocks in dump order, so a shard is the same whatever the thread count. Each country is
 built on a thread of its own and written while the next ones are read, a few at a time.
@@ -163,8 +163,8 @@ Always build into a separate directory on the same filesystem so `mv` is atomic 
 
 A weekly GitHub Actions workflow (`.github/workflows/shards.yml`) downloads the latest GraphHopper planet dump (resumable, plus the Austrian BEV address register for `at.idx`), runs `tachyon build --dump`, and pushes each country shard as an OCI artifact to `ghcr.io/marselnenaj/tachyon/shards`:
 
-- Per-country tags: `:<cc>` (latest) and `:v3-<cc>` (pinned to shard format `v3`), e.g. `:at`, `:de`, `:ch`, `:us`, `:world`.
-- Catalog tag: `:index` (`shards.json` with all available country codes, byte sizes, `data_date`, and SHA-256 checksums).
+- Per-country tags: `:<cc>` (latest) and `:v4-<cc>` (pinned to shard format `v4`), e.g. `:at`, `:de`, `:ch`, `:us`, `:world`. Existing `:v3-<cc>` shards remain readable by `v0.2.0+`.
+- Catalog tag: `:index` / `:v4-index` (`shards.json` with all available country codes, byte sizes, `data_date`, and SHA-256 checksums).
 - Every artifact includes `ATTRIBUTION.txt` with ODbL 1.0 and BEV CC BY 4.0 notices.
 
 ```sh
