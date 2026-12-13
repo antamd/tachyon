@@ -199,7 +199,7 @@ Point any existing Photon client at Tachyon without changing request or response
 
 | Command | Purpose |
 | --- | --- |
-| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--profile full\|mobile\|address`, `--state <names>`, `--register [cc:]<path>`, `--register-dir <dir>` ([docs/registers.md](docs/registers.md)), `--register-at`, `--name-langs <codes>`, `--extra-names <file>`, and `--street-synonyms <file>`. |
+| `tachyon build` | Build `.idx` shards from a Photon JSON dump (`--dump`), a raw `.osm.pbf` (`--pbf`) or a delimited text table (`--txt`, CSV/TSV/stdin), plus optional `--profile full\|mobile\|address`, `--state <names>`, `--register [cc:]<path>`, `--register-dir <dir>` ([docs/registers.md](docs/registers.md)), `--register-at`, `--name-langs <codes>`, `--extra-names <file>`, `--street-synonyms <file>`, and [value filters](docs/pipeline.md#filtering-features-by-value) (`--allow-values`, `--exclude-values`). |
 | `tachyon serve` | Run the HTTP server with automatic 30-second hot-swap detection on `--data`. |
 | `tachyon query` | Run one forward query from the terminal (`--data`, `--at lon,lat`, `--zoom`, `--limit`, `--json`, `--interpolate`, `--debug`). |
 | `tachyon reverse` | Run one reverse lookup from the terminal (`--data`, `--at lon,lat`). |

@@ -6,6 +6,7 @@
 //!                 [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>] [--name-langs es,sv] [--extra-names names.tsv] [--street-synonyms syn.tsv] [--threads <cores - 2>] [--stamp <text>]
 //!   tachyon build --txt <table.csv|table.tsv|-> --cc <country code> --out <dir>
 //!                 [--txt-separator tab] [--txt-mapping map.json] [--register [cc:]<path>] [--register-dir <dir>] [--register-at <dir>]
+//!   All three build sources accept [--allow-values cc:key:value:field=file] [--exclude-values cc:key:value:field=file]
 //!   tachyon serve --data <dir or shard> [--listen 127.0.0.1:8789] [--expand-cache-mb 32] [--workers <cpus>] [--io-workers <cpus>]
 //!                 [--warm at,de | --no-warm] [--queue-ms 250] [--answer-cache-mb 0]
 //!   tachyon query --data <dir or shard> [--at lon,lat] [--zoom 12] [--lang en] [--limit 10] [--json] [--debug] [--interpolate] [--repeat 5] <words...>
@@ -20,6 +21,8 @@
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+mod value_filter;
 
 use tachyon::build::{number_batch, Builder, Kind, LocalBatch, Place};
 use tachyon::{batch, dump, format, load, osm, register, register_at, search, serve, text, txt, world};
@@ -386,6 +389,13 @@ fn build(args: &[String]) {
             && matches!(p.atype.as_str(), "state" | "country")
             && p.names.iter().any(|n| states.iter().any(|s| text::fold(n) == *s))
     };
+    let rules = value_filter::parse(args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
+    // Reuse the state filter's fast path when neither option is set.
+    let select = (states.is_some() || !rules.is_empty())
+        .then_some(|p: &Place| states.as_deref().is_none_or(|st| state_matches(p, st)) && value_filter::keep(&rules, p));
     std::fs::create_dir_all(&out).expect("the output directory");
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
     let mut registers: Vec<register::RegisterSpec> = Vec::new();
@@ -476,10 +486,8 @@ fn build(args: &[String]) {
                         p.district = d.to_string();
                     }
                 }
-                if let Some(ref st) = states {
-                    if !state_matches(&p, st) {
-                        return;
-                    }
+                if select.is_some_and(|keep| !keep(&p)) {
+                    return;
                 }
                 b.add(&p)
             },
@@ -495,6 +503,7 @@ fn build(args: &[String]) {
         );
         finish(b, &out, &stamp);
         prune_stale_parts(&out);
+        value_filter::report(&rules);
         if let Some((objs, rows)) = extra_loaded {
             eprintln!("extra names: {} objects matched ({rows} names for {objs} objects loaded)", dump::extra_names_applied());
         }
@@ -551,10 +560,8 @@ fn build(args: &[String]) {
             }
         };
         let st = match txt::read(input, delimiter, &mapping, &cc, |p| {
-            if let Some(ref st) = states {
-                if !state_matches(&p, st) {
-                    return;
-                }
+            if select.is_some_and(|keep| !keep(&p)) {
+                return;
             }
             b.add(&p);
         }) {
@@ -582,6 +589,7 @@ fn build(args: &[String]) {
         }
         finish(b, &out, &stamp);
         prune_stale_parts(&out);
+        value_filter::report(&rules);
         if let Some((objs, rows)) = extra_loaded {
             eprintln!("extra names: {} objects matched ({rows} names for {objs} objects loaded)", dump::extra_names_applied());
         }
@@ -641,7 +649,6 @@ fn build(args: &[String]) {
     // On the reading threads (DuckDB's morsels): everything about a place that needs no other place, numbering
     // included. Here, in the dump's order: the batches go to their shard's builder.
     let only = &only;
-    let states = &states;
     let map = |events: Vec<dump::Event>| -> Mapped {
         let mut m = Mapped { pieces: Vec::new(), world: None, places: 0 };
         let (mut shard_cc, mut shard, mut world_places) = (String::new(), Vec::new(), Vec::new());
@@ -665,10 +672,8 @@ fn build(args: &[String]) {
             if only.as_ref().is_some_and(|o| !o.contains(&p.cc)) {
                 continue;
             }
-            if let Some(st) = states.as_deref() {
-                if !state_matches(&p, st) {
-                    continue;
-                }
+            if select.is_some_and(|keep| !keep(&p)) {
+                continue;
             }
             if p.cc == "at" && p.city == "Wien" {
                 if let Some(d) = register_at::wien_district(&p.postcode) {
@@ -779,6 +784,7 @@ fn build(args: &[String]) {
         finish(w, &out, &stamp);
     }
     prune_stale_parts(&out);
+    value_filter::report(&rules);
     if let Some((objs, rows)) = extra_loaded {
         eprintln!("extra names: {} objects matched ({rows} names for {objs} objects loaded)", dump::extra_names_applied());
     }

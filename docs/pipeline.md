@@ -130,6 +130,25 @@ table's licence stays yours: name it where you show results.
 The table must be UTF-8. Another encoding is reported as an error with its line; convert it first, for
 example `iconv -f latin1 -t utf-8 in.csv > out.csv`. Line endings may be LF or CRLF.
 
+## Filtering features by value
+
+Use `--allow-values` to keep a known set of values or `--exclude-values` to drop a few exceptions. Both take `<cc>:<key>:<value>:<field>=<file>` and can be repeated. For example, to keep only the standalone Swiss postcodes in a directory and suppress one or two exceptions, run
+
+```sh
+tachyon build --dump ch-li.jsonl.zst --out shards \
+  --allow-values ch:place:postcode:name=postcodes.txt \
+  --exclude-values ch:place:postcode:name=exceptions.txt
+```
+
+This checks the primary name of each Swiss `place=postcode` feature. All localities sharing an allowed code survive. A house with an excluded code in its address is unaffected, as are postcodes in Liechtenstein.
+
+- Use a country code (converted to lowercase), the exact feature key and value, and one of `name` (primary display name only), `postcode`, `city` or `street`. For `--txt`, supply the key and value columns. Paths may contain colons and equals signs.
+- Write one exact, case-sensitive value per line in UTF-8. Leading zeros matter. A BOM, surrounding whitespace, blank lines and lines starting with `#` after trimming are ignored. Invalid rules, unreadable files and empty allowlists stop the build with exit code 2.
+- For the same country, key, value and field, the allowlists form a union. Any exclusion wins. An empty field fails an allowlist and passes an exclusion-only rule. If several fields apply, each must pass.
+- Filters run on `--dump`, `--pbf` and `--txt` after country and state selection and before indexing, including the optional world shard. They do not filter separate address register imports. The build reports kept and excluded feature counts for each distinct scope, evaluated independently.
+
+Build into a fresh output directory if a filter could remove every feature in a country. A dump build leaves existing shards for countries it does not write untouched.
+
 ## Licences of what you build
 
 A shard built from OpenStreetMap is a derived database under the
