@@ -1379,6 +1379,7 @@ impl Shard {
                 #[cfg(not(target_os = "linux"))]
                 let populated = false;
                 if !populated {
+                    #[cfg(unix)]
                     let _ = self.map.advise_range(memmap2::Advice::WillNeed, at, n);
                     let mut sum = 0u8;
                     for p in (at..at + n).step_by(4096) {
