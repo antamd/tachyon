@@ -819,7 +819,20 @@ fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &
         lon: x as f64 / 1e7,
         lat: y as f64 / 1e7,
         bbox: bbox.map(|b| [b[0] as f64 / 1e7, b[3] as f64 / 1e7, b[2] as f64 / 1e7, b[1] as f64 / 1e7]),
-        importance: importance(key, value, tags),
+        importance: if kind == Kind::Poi {
+            // (translations that differ from the local name)
+            let translated = tags
+                .iter()
+                .filter(|(k, v)| {
+                    k.strip_prefix("name:").is_some_and(|l| (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()))
+                        && !v.trim().is_empty()
+                        && v.trim() != name.trim()
+                })
+                .count();
+            importance(key, value, tags).max(crate::build::landmark_importance(translated, !tag(tags, "wikidata").is_empty()))
+        } else {
+            importance(key, value, tags)
+        },
         osm_type,
         osm_id: id,
         atype: atype.to_string(),

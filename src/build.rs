@@ -77,6 +77,12 @@ pub struct Place {
     pub keys: Option<Box<(u64, String, String)>>,
 }
 
+/// Importance floor of a POI from its distinct translated names (from 3) and Wikidata; below the world-shard cut-off.
+pub fn landmark_importance(translated: usize, wikidata: bool) -> f32 {
+    let by_names = if translated >= 3 { (0.12 + 0.03 * translated as f32).min(0.30) } else { 0.0 };
+    by_names.max(if wikidata { 0.11 } else { 0.0 })
+}
+
 impl Place {
     pub fn precompute_keys(&mut self, langs: u64) {
         let house = !self.housenumber.is_empty() && !self.street.is_empty();
