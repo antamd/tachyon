@@ -4,9 +4,9 @@
 
 A world geocoder in a single Rust binary. No JVM, no OpenSearch, no database beside it. Drop-in [Photon](https://github.com/komoot/photon) API.
 
-Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet is **nearly 10x smaller on disk than Photon** (220 prebuilt shards on GHCR), sustains **3,250 req/s on 8 GB RAM**, and still holds **625 req/s inside a hard 2 GB RAM cap** with zero OOM kills.
+Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet is **9.6x smaller on disk than Photon** (220 prebuilt shards on GHCR), sustains **3,625 req/s on 8 GB RAM**, and still holds **757 req/s inside a hard 2 GB RAM cap** with zero OOM kills.
 
-General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **more than 9x**, lifts planet throughput by **more than 65x**, and beats Photon's accuracy in every country I tested.
+General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **9.6x**, lifts planet throughput by **more than 70x**, and beats Photon's accuracy in every country I tested.
 
 ---
 
@@ -14,7 +14,7 @@ General-purpose search engines pay for inverted-index segments, live document up
 
 Measured open-loop on one machine (CPUs 0-7, 256 connections, answer cache off) against Photon 1.3.0 on the exact same planet export. Full methodology, hardware specs and raw tables live in [docs/benchmark.md](docs/benchmark.md).
 
-<p align="center"><img src="docs/img/planet-load.webp" alt="Tachyon whole planet throughput on 8 GB and 2 GB RAM caps, disk footprint, and 6,500 req/s overload burst" width="100%"></p>
+<p align="center"><img src="docs/img/planet-load.webp" alt="Tachyon whole planet throughput on 8 GB and 2 GB RAM caps, disk footprint, and 7,250 req/s overload burst" width="100%"></p>
 
 ---
 
@@ -28,7 +28,7 @@ All 20,292 quality questions were drawn at random from the data both engines hol
 
 ## Quick start (10 seconds, no build required)
 
-Ready-to-use `v3` country shards (refreshed weekly from GraphHopper's Photon export, plus the Austrian BEV address register for `at`) are published as OCI artifacts at [`ghcr.io/marselnenaj/tachyon/shards`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon%2Fshards).
+Ready-to-use `v4` country shards (refreshed weekly from GraphHopper's Photon export, plus the Austrian BEV address register for `at`) are published as OCI artifacts at [`ghcr.io/marselnenaj/tachyon/shards`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon%2Fshards).
 
 ### Option 1: Docker Compose (zero local tools)
 
@@ -154,7 +154,7 @@ tachyon build --pbf austria-latest.osm.pbf --cc at --out shards
 
 1. **One read-only `mmap` shard per country.** Nothing is parsed on startup. The OS kernel pages in hot sections on demand and reclaims pages cleanly under memory pressure.
 2. **Rank-ordered entries.** Entries are numbered by importance at build time, so posting lists naturally yield the best candidates first.
-3. **64-bit letter masks and AVX2.** Dictionary words carry a 64-bit letter mask so the typo scanner rejects non-matching words 32 at a time with SIMD before any edit distance runs.
+3. **32-bit folded letter masks, hot/cold split and AVX2.** Dictionary words carry a 32-bit folded letter mask so the typo scanner rejects non-matching words with AVX2 SIMD before any edit distance runs, and bit-packed hot entry rows separate scoring fields from cold display metadata.
 4. **Per-shard WordBloom filters.** Each shard packs a 1.25 byte/word bloom filter in its hot header. Cross-country routing skips irrelevant shards in RAM without faulting their dictionaries from disk, which keeps the entire planet fast even inside a 2 GB RAM cap.
 5. **Simplified street polylines.** Streets store compact polylines indexed across grid cells for accurate, sub-millisecond `/reverse` lookups along long roads.
 6. **Zero-downtime hot-swap.** Drop fresh `.idx` files into `--data`. Tachyon detects changes within 30 seconds, warms only the new shards within available headroom, and swaps them in atomically without a restart.
@@ -219,10 +219,10 @@ Tachyon compiles without Unix-only dependencies on Linux, macOS, Windows, iOS an
 
 ## Where Photon is still ahead
 
-- **Three small sealed subcategories (v0.1.0 comparative run):** Germany complete addresses (400 vs 397 of 400), Austria streets without a map position (398 vs 390) and Austria objects on the map (396 vs 386). Greece and Japan are ahead or level in every category, and post-launch releases in [CHANGELOG.md](CHANGELOG.md) further improved Austria and Germany sealed accuracy (+7 and +14 net).
-- **Austrian reverse house-level precision:** 91 vs 77 of 110 (Tachyon leads Greece houses 62 vs 59 and leads overall reverse accuracy by +14 to +19 points).
+- **One small sealed subcategory (v0.2.1 / Format v4 run):** Austria objects on the map (392 vs 396 of 400). Germany, Greece and Japan are ahead or level in every single category.
+- **Austrian reverse house-level precision:** 91 vs 81 of 110 (Tachyon leads Greece houses 62 vs 59 and leads overall reverse accuracy by +14.8 to +20.3 points).
 - **Continuous minute-by-minute updates:** Photon follows OpenStreetMap continuously through Nominatim. Tachyon rebuilds country shards from fresh exports and hot-swaps them live without a restart.
-- **Production tenure:** Photon has been battle-tested in production for years. Tachyon is young (`0.1.x`).
+- **Production tenure:** Photon has been battle-tested in production for years. Tachyon is young (`0.2.x`).
 
 See [CHANGELOG.md](CHANGELOG.md) for release-by-release benchmarks and fixes, and [SECURITY.md](SECURITY.md) for security reporting.
 

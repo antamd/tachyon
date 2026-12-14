@@ -1,15 +1,15 @@
 # Tachyon against Photon
 
-This document is a chronological benchmark log tracking Tachyon from its initial prototype (7 December 2026) through the current **Format v3 (`TACHYON\x03`)** release. Every measurement ran on one machine (32 threads, 62 GB RAM, NVMe SSD, Linux) against Photon 1.3.0 (plus Nominatim 5.3.3, Pelias and Typesense 30.2 in the five-engine regional suite) using the same OpenStreetMap export. How the query sets are built and judged is documented in [bench/README.md](../bench/README.md); raw JSON/CSV outputs live in `bench/results/`.
+This document is a chronological benchmark log tracking Tachyon from its initial prototype (7 December 2026) through the current **Format v4 (`TACHYON\x04`, rev 2)** release. Every measurement ran on one machine (32 threads, 62 GB RAM, NVMe SSD, Linux) against Photon 1.3.0 (plus Nominatim 5.3.3, Pelias and Typesense 30.2 in the five-engine regional suite) using the same OpenStreetMap export. How the query sets are built and judged is documented in [bench/README.md](../bench/README.md); raw JSON/CSV outputs live in `bench/results/`.
 
-## Latest results at a glance (`TACHYON\x03`)
+## Latest results at a glance (`TACHYON\x04`, rev 2)
 
 Jump directly to the current numbers (the sections below preserve earlier baseline runs for comparison):
 
-- **[Format v3 sealed accuracy](#sealed-sets-2026-12-08-found-first-alone-and-planet):** Austria **92.9 %** (+7.5 pts vs Photon), Germany **92.5 %** (+8.1 pts), Greece **93.6 %** (+3.4 pts, behind in none), Japan **92.7 %** (+12.8 pts, behind in none), 9-country neighbours **92.6 %** (+8.0 pts). *(In `v0.1.2`, query-time compound suffix splitting lifted AT to **93.4 %** and DE to **92.8 %**; see [CHANGELOG.md](../CHANGELOG.md).)*
-- **[Format v3 planet load (8 GB & 2 GB RAM caps)](#planet-load-8-gb-cap-and-2-gb-low-ram-cap-cpus-0-7-256-connections-open-loop):** Full planet (220 shards + `world.idx`, **9.57 GiB** on the Dec 8 baseline export; **10.58 GiB** on current weekly GHCR builds after `v0.1.13` added house-number `osm_type`/`osm_id`, vs 98.3 GB for Photon) sustains **3,250 req/s** under an 8 GB RAM cap (1.54 ms p50 / 10.18 ms p99, 0 errors; Photon < 50 req/s) and **625 req/s** under a hard **2 GB RAM cap** (1.67 ms p50, 0 OOMs).
-- **[Reverse geocoding](#reverse-geocoding-seed-8-found-first--in-first-three):** Austria **75.8 %** vs Photon 56.9 % (+18.9 pts), Greece **74.5 %** vs 60.2 % (+14.3 pts).
-- **[Five-engine regional comparison](#the-full-measurement-after-the-fixes-2026-12-09):** Tachyon 92.5 % / >= 3,000 req/s vs Photon 84.4 % / 50-100 req/s, Nominatim 64.2 % / 200 req/s, Pelias 63.6 % / 200 req/s, Typesense 61.2 % / < 25 req/s.
+- **[Format v4 sealed accuracy](#sealed-sets-v4-found-first-alone-and-planet):** Austria **93.7 %** (+8.3 pts vs Photon), Germany **93.0 %** (+8.6 pts, behind in none), Greece **94.0 %** (+3.8 pts, behind in none), Japan **92.6 %** (+12.7 pts, behind in none), 9-country neighbours **93.1 %** (+8.5 pts).
+- **[Format v4 planet load (8 GB & 2 GB RAM caps)](#planet-load-v4-8-gb-cap-and-2-gb-low-ram-cap-cpus-0-7-256-connections-open-loop):** Full planet (220 shards + `world.idx`, **9.51 GiB** / 10.21 GB on the Dec 8 baseline export including house-number `osm_type`/`osm_id` and localized admin names, **9.6x smaller** than Photon's 98.3 GB) sustains **3,625 req/s** under an 8 GB RAM cap (0.87 ms p50 / 6.81 ms p99, 4.29 cores, 0 errors; Photon < 50 req/s) and **757 req/s** under a hard **2 GB RAM cap** (1.21 ms p50, 0.98 cores, 0 errors, 0 OOMs). At 1,000 req/s: **0.69 ms p50**, **5.34 ms p99**, **0.99 CPU cores**, **143 MB** own heap. Cold start reaches ready in **3.0 s** on 8 GB and **7.0 s** on 2 GB.
+- **[Reverse geocoding (v4)](#reverse-geocoding-v4-seed-8-found-first--in-first-three):** Austria **77.2 %** vs Photon 56.9 % (+20.3 pts, 0.1 ms cold p50), Greece **75.0 %** vs 60.2 % (+14.8 pts, 0.1 ms cold p50).
+- **[Five-engine regional comparison](#the-full-measurement-after-the-fixes-2026-12-09):** Tachyon 93.0 % / >= 3,000 req/s vs Photon 84.4 % / 50-100 req/s, Nominatim 64.2 % / 200 req/s, Pelias 63.6 % / 200 req/s, Typesense 61.2 % / < 25 req/s.
 - **[Where Photon is still better](#where-photon-is-better)** and **[What these numbers do not say](#what-these-numbers-do-not-say)**.
 
 ---
@@ -1003,12 +1003,80 @@ Stage breakdown at 1,000/s (8 GB, ms/req): `expand 0.459`, `gather 0.191`, `scor
 Wire compression (`Accept-Encoding: gzip` on `/api?q=Hauptstrasse&limit=10`): 4,424 bytes plain -> **1,112 bytes gzip**
 (-74.9 %).
 
+## Format v4 (`TACHYON\x04`, rev 2, 2026-12-14)
+
+Results in `bench/results/v4/`, load runs tagged `v4` and `v4-2G` in `bench/results/load/`.
+Every shard was rebuilt from the exact same 2026-12-06 / 2026-12-08 planet export and Austrian BEV register (220 shards +
+`world.idx`, **9.51 GiB** / 10.21 GB on disk vs 98.3 GB for Photon, **9.6x smaller**), in **644.4 s (10 min 44 s)** on
+6 threads (down from 21 min 51 s in `v3`), while also carrying per-house `osm_type`/`osm_id` (56.1 MB in `de.idx`) and
+localized admin names (`adm_lang_names`).
+
+Key changes in `v4` (layout revision 2, `v0.2.1` + CJK `without_words` merge fix):
+- **Hot/cold entry split & bit-packing**: scoring fields live in compact bit-packed hot rows (`Sec::EntHot` +
+  `Sec::EntHotOff`, 158.5 MB in `de.idx`), while display names, postcodes, street extents and house-number offsets stay
+  in cold records (`Sec::EntCold`, 88.7 MB) read only for top candidates.
+- **32-bit folded letter masks & SIMD**: dictionary letter masks fold onto 32 bits (`Sec::Masks` halved from 19.5 MB to
+  9.8 MB in `de.idx`), with explicit AVX2 scanning and zero-allocation front-coded lookups.
+- **Faster multi-core builds**: flat open-addressing `Interner` and per-morsel batch numbering cut full-planet build time
+  roughly in half.
+- **Ranking & accuracy (`v0.1.2` through `v0.2.1`)**: compound suffix splitting, street-kind equivalence, non-foreign
+  street house guards, German place-qualifier normalization, UK/NL/international postcodes, bilingual slash names,
+  long-prefix POI scoring, `landmark_importance` floor, accessory penalties and same-name landmark replacement, live
+  autocomplete preservation before short street abbreviations, and merging `without_words` fallback hits with primary
+  hits instead of discarding strong CJK address matches.
+
+### Sealed sets (v4, found first, alone and planet)
+
+| Country | Tachyon `v4` alone | Tachyon `v4` planet | Previous (`v3`) | Photon | `v4` alone minus Photon |
+| --- | --- | --- | --- | --- | --- |
+| Austria (5,216) | **4,887 (93.7 %)** | **4,865 (93.3 %)** | 4,847 (92.9 %) | 4,457 (85.4 %) | +8.2 [+7.4, +9.1] points |
+| Germany (5,210) | **4,846 (93.0 %)** | **4,832 (92.7 %)** | 4,819 (92.5 %) | 4,396 (84.4 %) | +8.6 [+7.7, +9.5] points |
+| Greece (4,575) | **4,302 (94.0 %)** | **4,278 (93.5 %)** | 4,281 (93.6 %) | 4,126 (90.2 %) | +3.8 [+3.0, +4.6] points |
+| Japan (5,291) | **4,901 (92.6 %)** | **4,897 (92.6 %)** | 4,903 (92.7 %) | 4,228 (79.9 %) | +12.7 [+11.7, +13.8] points |
+| Nine countries (AT + DE, 10,426) | **9,709 (93.1 %)** | | 9,655 (92.6 %) | 8,821 (84.6 %) | +8.5 points |
+
+Remaining categories behind Photon (95 % interval excludes zero):
+- **Germany**: **none** (complete addresses are no longer behind).
+- **Greece**: **none**.
+- **Japan**: **none** (single shard; on the planet server `half typed` is 544 vs 559 of 638).
+- **Austria**: **1 category**, objects on the map (392 vs 396 of 400, up from 386 in `v3`; streets without a position are
+  no longer behind).
+
+### Reverse geocoding (v4, seed 8, found first / in first three)
+
+| Country | Engine | All | House | Street | Object | Town | Cold p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Austria (434) | Tachyon `v4` | **335 (77.2 %)** / 395 | **81** / 104 | **96** / 106 | **94** / 109 | 64 / 76 | **0.1 / 0.4 ms** |
+| Austria (434) | Tachyon `v3` | 329 (75.8 %) / 377 | 77 / 85 | 94 / 104 | 94 / 109 | 64 / 79 | 0.6 / 4.9 ms |
+| Austria (434) | Photon 1.3.0 | 247 (56.9 %) | 91 | 110 | 108 | 65 | |
+| Greece (440) | Tachyon `v4` | **330 (75.0 %)** / 412 | **62** / 99 | **102** / 109 | **94** / 110 | 72 / 94 | **0.1 / 0.5 ms** |
+| Greece (440) | Tachyon `v3` | 328 (74.5 %) / 387 | 62 / 77 | 97 / 106 | 97 / 110 | 72 / 94 | 0.3 / 4.8 ms |
+| Greece (440) | Photon 1.3.0 | 265 (60.2 %) | 59 | 108 | 107 | 79 | |
+
+### Planet load (v4): 8 GB cap and 2 GB low-RAM cap (CPUs 0-7, 256 connections, open loop)
+
+| Test | `v3` (8 GB) | `v4` (8 GB) | `v3` (2 GB cap) | `v4` (2 GB RAM cap) |
+| --- | --- | --- | --- | --- |
+| 500/s: p50 / p95 / p99 ms (errors, cores) | 0.93 / 4.49 / 7.60 (0, 0.66) | **0.68 / 3.23 / 5.57 (0, 0.49)** | 1.68 / 29.82 / 133.64 (0, 0.88) | **1.21 / 14.09 / 58.81 (0, 0.62)** |
+| 2 GB capacity: rate, p50 / p99 ms (errors, cores) | - | - | 625/s: 1.67 / 122.60 (0, 1.08) | **757/s: 1.21 / 65.12 (0, 0.98, 0 OOMs)** |
+| 1,000/s: p50 / p95 / p99 ms (CPU ms/req, cores, heap) | 0.95 / 4.39 / 7.20 (1.38 ms, 1.35, 181 MB) | **0.69 / 3.22 / 5.34 (1.00 ms, 0.99, 143 MB)** | 3.24 / 80.38 / 251.47 (1.98 ms, 1.88) | 1.52 / 30.11 / 139.49 (1.23 cores) |
+| 3,000/s: p50 / p95 / p99 ms (errors, cores) | 1.23 / 5.60 / 8.84 (0, 4.70) | **0.72 / 3.62 / 6.10 (0, 3.18)** | - | - |
+| 3,500/s: p50 / p95 / p99 ms (errors, cores) | breaks (2.2 % err) | **0.82 / 3.99 / 6.68 (0, 3.98)** | - | - |
+| 8 GB capacity: rate, p50 / p99 ms (errors, cores) | 3,250/s: 1.54 / 10.18 (0, 5.44) | **3,625/s: 0.87 / 6.81 (0, 4.29)** | - | - |
+| 2,000/s burst (30 s): p50 / p99 ms (answered) | 1.02 / 8.20 (100 %, 0 s rec.) | **0.71 / 5.83 (100 %, 0 s rec.)** | - | - |
+| 2x cap burst (30 s): rate, p50 / p99 ms (answered, rec.) | 6,500/s: 1.86 / 13.31 (64 %, 1 s) | **7,250/s: 1.46 / 16.39 (82 % = ~5,940/s, 1 s)** | - | - |
+| Cold start at 200/s: ready / last 60 s p50 (p99) | 9.0 s / 1.04 ms (21.16 ms) | **3.0 s / 0.84 ms (13.40 ms)** | 24.0 s / 4.20 ms (509.27 ms, 0 OOMs) | **7.0 s / 3.12 ms (330.10 ms, 0 OOMs)** |
+
+Stage breakdown at 1,000/s (8 GB, ms/req): `expand 0.390` (down 15.0 % from `v3`'s `0.459`), `gather 0.165` (down 13.6 %
+from `0.191`), `score 0.332` (**down 44.3 %** from `0.596`), `json 0.020`, `write 0.014`, `queue 0.009`; total CPU
+**1.004 ms/req** (down 27.1 % from `1.378 ms/req`); own anonymous memory **143 MB** at 1,000/s (165 MB at 3,625/s).
+
 ## Where Photon is better
 
-- Complete addresses in Germany (400 vs 395 of 400), and streets without a position (398 vs 390) and objects on the map
-  (396 vs 386) in Austria, by a small margin.
-- Reverse geocoding of individual houses in Austria (91 vs 77 of 110; Tachyon leads Greece houses 62 vs 59 and
-  overall reverse accuracy by +14.3 to +18.9 points).
+- One small sealed subcategory: objects on the map in Austria (392 vs 396 of 400). Germany, Greece and Japan are ahead or
+  level in every single category.
+- Reverse geocoding of individual houses in Austria (91 vs 81 of 110; Tachyon leads Greece houses 62 vs 59 and
+  overall reverse accuracy by +14.8 to +20.3 points).
 - It follows OpenStreetMap continuously through Nominatim; Tachyon rebuilds and swaps shard files.
 - It has run in production for years.
 

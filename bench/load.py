@@ -76,7 +76,7 @@ JAR = os.environ.get("PHOTON_JAR", "./photon-1.3.0.jar")
 
 # both are ready when they answer a search
 ENGINES = {
-    "ortolan": {"data": os.environ.get("ORTOLAN_DATA", f"{ROOT}/idx-world2"), "port": 8795, "ready": "/api?q=wien&limit=1"},
+    "ortolan": {"data": os.environ.get("ORTOLAN_DATA", f"{ROOT}/idx-world2"), "port": int(os.environ.get("ORTOLAN_PORT", "8795")), "ready": "/api?q=wien&limit=1"},
     "photon": {"data": os.environ.get("PHOTON_DATA", f"{ROOT}/photon/planet"), "port": 2395, "ready": "/api?q=wien&limit=1"},
     # (bench/engines/; their data under $LOAD_ROOT/engines/<engine>; ports 8900-8999)
     "typesense": {"data": os.environ.get("TYPESENSE_DATA", f"{ROOT}/engines/typesense/data"), "port": 8908,

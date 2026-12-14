@@ -2,12 +2,12 @@
 #
 # For a new release: rerun the benchmarks (docs/benchmark.md, bench/README.md), change the values here, then run
 #   python scripts/render-graphics.py
-# Ratios ("10x smaller", "65x faster", "15x to 120x faster", "2x capacity") are computed from these values, and the
+# Ratios ("9.6x smaller", "73x faster", "15x to 120x faster", "2x capacity") are computed from these values, and the
 # banner takes its numbers from [planet]. Values are drawn as given; only the bar lengths are scaled.
 
 [planet]
 # what the figures were measured on; printed in the footer
-measured = "format v3, 2026-12-08"
+measured = "format v4 (rev 2), 2026-12-14"
 shards = 220
 cpus = "0-7"
 connections = 256
@@ -15,15 +15,15 @@ p99_limit_ms = 50
 
 # sustained capacity: highest open-loop rate with p99 <= p99_limit_ms and no errors
 [planet.cap_8gb]
-rps = 3250
-p50_ms = 1.54
-p99_ms = 10.18
-cores = 5.44
+rps = 3625
+p50_ms = 0.87
+p99_ms = 6.81
+cores = 4.29
 
 [planet.cap_2gb]
-rps = 625
-p50_ms = 1.67
-cores = 1.08
+rps = 757
+p50_ms = 1.21
+cores = 0.98
 ooms = 0
 
 [planet.photon]
@@ -33,19 +33,19 @@ rps_below = 50
 note = "breaks at 100/s: 67% errors, 15.9 s p50"
 
 [planet.disk]
-tachyon_gib = 9.57
+tachyon_gib = 9.51
 photon_gb = 98.3
 
 [planet.at_1000]
-p50_ms = 0.95
-p99_ms = 7.20
-cores = 1.35
-heap_mb = 181
+p50_ms = 0.69
+p99_ms = 5.34
+cores = 0.99
+heap_mb = 143
 
 [planet.burst]
-rps = 6500
-p50_ms = 1.86
-p99_ms = 13.31
+rps = 7250
+p50_ms = 1.46
+p99_ms = 16.39
 recovery_s = 1
 before_stall_ms = 3100
 # a shorter burst both engines got
@@ -55,11 +55,11 @@ small_photon_answered_pct = 2.5
 
 [planet.cold_start]
 rps = 200
-ready_s_8gb = 9
-p50_ms_2gb = 4.20
+ready_s_8gb = 3
+p50_ms_2gb = 3.12
 
 [accuracy]
-measured = "format v3, 2026-12-08"
+measured = "format v4 (rev 2), 2026-12-14"
 sealed_queries = 20292
 # columns start at this share, so the gaps stay readable
 axis_from = 65.0
@@ -67,28 +67,28 @@ axis_from = 65.0
 [[accuracy.countries]]
 name = "Austria"
 queries = 5216
-tachyon = 92.9
+tachyon = 93.7
 photon = 85.4
 # found first with all 220 shards in one server; leave out to print "Behind in NONE"
-planet = 92.6
+planet = 93.3
 
 [[accuracy.countries]]
 name = "Germany"
 queries = 5210
-tachyon = 92.5
+tachyon = 93.0
 photon = 84.4
-planet = 92.4
+planet = 92.7
 
 [[accuracy.countries]]
 name = "Greece"
 queries = 4575
-tachyon = 93.6
+tachyon = 94.0
 photon = 90.2
 
 [[accuracy.countries]]
 name = "Japan"
 queries = 5291
-tachyon = 92.7
+tachyon = 92.6
 photon = 79.9
 highlight = true
 
@@ -100,7 +100,7 @@ cpus = "0-7"
 # rps is used for the "Nx faster" ratio (Tachyon's rps over each engine's); label is what is printed
 [[accuracy.engines]]
 name = "Tachyon"
-found = 92.5
+found = 93.0
 rps = 3000
 label = "≥ 3,000 req/s"
 
@@ -131,26 +131,26 @@ label = "< 25 req/s"
 [[accuracy.reverse]]
 name = "Austria"
 points = 434
-tachyon = 75.8
+tachyon = 77.2
 photon = 56.9
-ms = 0.6
+ms = 0.1
 
 [[accuracy.reverse]]
 name = "Greece"
 points = 440
-tachyon = 74.5
+tachyon = 75.0
 photon = 60.2
-ms = 0.3
+ms = 0.1
 
 [accuracy.neighbours]
 countries = 9
 queries = "AT + DE, 10,426"
-tachyon = 92.6
+tachyon = 93.1
 photon = 84.6
 
 [architecture]
-format = "v3"
-mask_bits = 64
+format = "v4"
+mask_bits = 32
 bloom_bytes_per_word = 1.25
 example_input = "Hauptstr 12\nHanau"
 example_normalized = "hauptstrasse\nhanau [12]"
@@ -161,48 +161,62 @@ example_gathered = 5236
 # `tachyon info --data de.idx --sections`, grouped
 [architecture.shard]
 country = "Germany"
-entries = 5387075
-house_numbers = 20263462
+entries = 5391761
+house_numbers = 20264603
 
 [[architecture.shard.sections]]
-name = "Entries"
+name = "Hot entries"
 # "{entries}" and "{house_numbers}" are replaced with the counts above
-note = "{entries} places, streets & POIs"
-# entry blocks, entries
-mb = 275.70
+note = "{entries} bit-packed"
+# entry hot rows, entry hot offsets
+mb = 158.51
+color = "#e63b13"
 
 [[architecture.shard.sections]]
 name = "House numbers"
-note = "{house_numbers} with OSM IDs"
+note = "{house_numbers} + OSM IDs"
 # house numbers, house osm offsets, house osm ids
-mb = 74.29
+mb = 130.43
+color = "#101213"
+
+[[architecture.shard.sections]]
+name = "Cold entries"
+note = "names, postcodes & tags"
+# entry cold records, entry cold offsets
+mb = 88.67
+color = "#3b3c40"
 
 [[architecture.shard.sections]]
 name = "Dict & strings"
 note = "front-coded blocks"
 # string blocks, strings, word blocks, words, word lengths, sounds
-mb = 78.55
+mb = 72.51
+color = "#5c5d61"
 
 [[architecture.shard.sections]]
 name = "Postings"
 note = "rank-ordered lists"
 # posting offsets, postings, prefix keys, prefix entries
-mb = 59.25
+mb = 56.97
+color = "#7e7c76"
 
 [[architecture.shard.sections]]
 name = "Polylines"
 note = "reverse & grid"
 # grid keys, grid offsets, grid, geom offsets, street lines
-mb = 59.15
+mb = 52.17
+color = "#a39f97"
 
 [[architecture.shard.sections]]
 name = "Bloom & masks"
-note = "SIMD + 2 GB RAM"
+note = "32-bit SIMD + 2 GB"
 # word masks, word pairs, word bloom
-mb = 46.40
+mb = 32.36
+color = "#c8c4ba"
 
 [[architecture.shard.sections]]
 name = "Places"
-note = "towns & members"
-# place offsets, places, classes, place words, place members, lang names, coverage
-mb = 28.23
+note = "towns & lang names"
+# place offsets, places, classes, place words, place members, lang names, adm lang names, coverage
+mb = 29.74
+color = "#e0dcd2"
