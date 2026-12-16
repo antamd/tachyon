@@ -201,16 +201,33 @@ impl Drop for FlightGuard<'_> {
 
 /// Collision-free canonical cache key from known query parameters only (length-prefixed).
 fn cache_key(path: &str, ps: &[(String, String)]) -> String {
-    let ep = if path.starts_with("/structured") { "/structured" } else { "/api" };
+    let ep = if path.starts_with("/search") {
+        "/search"
+    } else if path.starts_with("/structured") {
+        "/structured"
+    } else {
+        "/api"
+    };
     let mut k = String::with_capacity(64);
     k.push_str(ep);
-    let single: &[&str] = if ep == "/structured" {
+    let single: &[&str] = if ep == "/search" {
         &[
-            "street", "housenumber", "postcode", "city", "district", "county", "state", "countrycode", "lat", "lon", "limit", "zoom", "lang",
-            "bbox", "location_bias_scale", "dedupe", "debug", "interpolate",
+            "q", "street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country",
+            "countrycode", "countrycodes", "lat", "lon", "limit", "zoom", "lang", "accept-language", "bbox", "viewbox",
+            "bounded", "format", "addressdetails", "interpolate",
+        ]
+    } else if ep == "/structured" {
+        &[
+            "street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country",
+            "countrycode", "countrycodes", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale",
+            "dedupe", "debug", "interpolate", "match",
         ]
     } else {
-        &["q", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale", "dedupe", "debug", "interpolate"]
+        &[
+            "q", "street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country",
+            "countrycode", "countrycodes", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale",
+            "dedupe", "debug", "interpolate", "match",
+        ]
     };
     for &name in single {
         if let Some((_, v)) = ps.iter().find(|(a, _)| a == name) {
@@ -233,6 +250,111 @@ fn cache_key(path: &str, ps: &[(String, String)]) -> String {
         }
     }
     k
+}
+
+/// Validates and normalizes comma-separated ISO-3166-1 alpha-2 country codes (`at`, `at,de,fr`, max 16).
+fn parse_country_codes(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut codes: Vec<String> = Vec::new();
+    for part in trimmed.split(',') {
+        let c = part.trim().to_ascii_lowercase();
+        if c.is_empty() {
+            continue;
+        }
+        if c.len() != 2 || !c.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err("countrycodes must be comma-separated 2-letter ISO codes");
+        }
+        if !codes.contains(&c) {
+            if codes.len() >= 16 {
+                return Err("too many countrycodes (max 16)");
+            }
+            codes.push(c);
+        }
+    }
+    Ok((!codes.is_empty()).then(|| codes.join(",")))
+}
+
+/// Extracts a 2-letter primary language code from a Nominatim `accept-language` header or parameter (`de-AT,de;q=0.9` -> `de`).
+fn parse_accept_lang(raw: &str) -> String {
+    let first = raw.split([',', ';']).next().unwrap_or("").trim();
+    let base = first.split(['-', '_']).next().unwrap_or("").trim().to_ascii_lowercase();
+    if base.len() == 2 && base.bytes().all(|b| b.is_ascii_lowercase()) {
+        base
+    } else {
+        String::new()
+    }
+}
+
+/// Parses a Nominatim `viewbox=x1,y1,x2,y2` into normalized `[west, south, east, north]`.
+fn parse_viewbox(raw: &str) -> Result<[f64; 4], &'static str> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 4 {
+        return Err("viewbox must be four numbers: x1,y1,x2,y2");
+    }
+    let mut vals = [0.0f64; 4];
+    for (dst, s) in vals.iter_mut().zip(parts) {
+        let v = s.trim().parse::<f64>().ok().filter(|x| x.is_finite()).ok_or("viewbox must be four numbers: x1,y1,x2,y2")?;
+        *dst = v;
+    }
+    let (west, east) = (vals[0].min(vals[2]), vals[0].max(vals[2]));
+    let (south, north) = (vals[1].min(vals[3]), vals[1].max(vals[3]));
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+    {
+        return Err("viewbox coordinates out of range");
+    }
+    Ok([west, south, east, north])
+}
+
+/// Assembles a structured query string and updates `filter` (country/implicit layer) from query parameters.
+fn build_structured_query<'a>(get: &impl Fn(&str) -> Option<&'a str>, filter: &mut Filter) -> Result<String, &'static str> {
+    if let Some(raw_cc) = get("countrycodes").or_else(|| get("countrycode")) {
+        filter.country = parse_country_codes(raw_cc)?;
+    }
+    let part = |k: &str| get(k).unwrap_or("").trim().to_string();
+    let p_street = part("street");
+    let p_hn = part("housenumber");
+    let p_pc = get("postcode").or_else(|| get("postalcode")).unwrap_or("").trim().to_string();
+    let p_city = part("city");
+    let p_dist = part("district");
+    let p_county = part("county");
+    let p_state = part("state");
+    let p_country = part("country");
+    if filter.layers.is_empty() && p_street.is_empty() && p_hn.is_empty() && p_pc.is_empty() && p_dist.is_empty() {
+        if !p_city.is_empty() {
+            filter.layers.push("city".into());
+        } else if !p_county.is_empty() {
+            filter.layers.push("county".into());
+        } else if !p_state.is_empty() {
+            filter.layers.push("state".into());
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let street = format!("{p_street} {p_hn}").trim().to_string();
+    for x in [street, format!("{p_pc} {p_city}").trim().to_string(), p_dist, p_county, p_state, p_country] {
+        if !x.is_empty() {
+            parts.push(x);
+        }
+    }
+    if parts.is_empty() {
+        if let Some(c) = &filter.country {
+            if !c.contains(',') {
+                parts.push(c.clone());
+            }
+        }
+    }
+    Ok(parts.join(", ").chars().take(200).collect())
+}
+
+fn has_structured_param<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> bool {
+    ["street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country"]
+        .iter()
+        .any(|&k| get(k).is_some_and(|v| !v.trim().is_empty()))
 }
 
 /// Maximum HTTP request body accepted by `POST /batch` (64 KB).
@@ -400,7 +522,11 @@ fn dispatch_batch(sh: &Shared, body: Vec<u8>) -> Answer {
 }
 
 fn dispatch_job(sh: &Shared, target: &str, body: Option<Vec<u8>>) -> Answer {
-    let search = body.is_some() || target.starts_with("/api") || target.starts_with("/reverse") || target.starts_with("/structured");
+    let search = body.is_some()
+        || target.starts_with("/api")
+        || target.starts_with("/reverse")
+        || target.starts_with("/structured")
+        || target.starts_with("/search");
     if !search || sh.workers == 0 {
         return match body {
             Some(b) => handle_batch(sh, &b),
@@ -516,59 +642,87 @@ fn handle(sh: &Shared, target: &str) -> Answer {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let st = &sh.stats;
     match path {
-        "/api" | "/api/" | "/structured" | "/structured/" => {
+        "/api" | "/api/" | "/structured" | "/structured/" | "/search" | "/search/" | "/search.php" => {
             st.requests.fetch_add(1, Relaxed);
             let t_parse = Instant::now();
             let ps = params(query);
             let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
             let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
-            let structured = path.starts_with("/structured");
+            let is_nominatim = path.starts_with("/search");
+            let structured = path.starts_with("/structured") || (get("q").is_none_or(|v| v.trim().is_empty()) && has_structured_param(&get));
             let q: String = if structured {
-                // a structured search, read as the text a person would type: street and number, postcode and
-                // town, district, county, state; the country as a filter; implicit layer when only admin fields
-                filter.country = get("countrycode").map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty());
-                let part = |k: &str| get(k).unwrap_or("").trim().to_string();
-                let (p_street, p_hn, p_pc, p_city, p_dist, p_county, p_state) =
-                    (part("street"), part("housenumber"), part("postcode"), part("city"), part("district"), part("county"), part("state"));
-                if filter.layers.is_empty() && p_street.is_empty() && p_hn.is_empty() && p_pc.is_empty() && p_dist.is_empty() {
-                    if !p_city.is_empty() {
-                        filter.layers.push("city".into());
-                    } else if !p_county.is_empty() {
-                        filter.layers.push("county".into());
-                    } else if !p_state.is_empty() {
-                        filter.layers.push("state".into());
+                match build_structured_query(&get, &mut filter) {
+                    Ok(s) => s,
+                    Err(m) => {
+                        st.bad.fetch_add(1, Relaxed);
+                        return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
                     }
                 }
-                let mut parts: Vec<String> = Vec::new();
-                let street = format!("{p_street} {p_hn}").trim().to_string();
-                for x in [street, format!("{p_pc} {p_city}").trim().to_string(), p_dist, p_county, p_state] {
-                    if !x.is_empty() {
-                        parts.push(x);
-                    }
-                }
-                if parts.is_empty() {
-                    if let Some(c) = &filter.country {
-                        parts.push(c.clone());
-                    }
-                }
-                parts.join(", ").chars().take(200).collect()
             } else {
+                if let Some(raw_cc) = get("countrycodes").or_else(|| get("countrycode")) {
+                    match parse_country_codes(raw_cc) {
+                        Ok(cc) => filter.country = cc,
+                        Err(m) => {
+                            st.bad.fetch_add(1, Relaxed);
+                            return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+                        }
+                    }
+                }
                 get("q").unwrap_or("").chars().take(200).collect()
             };
+            let nom_format = if is_nominatim {
+                match get("format").unwrap_or("jsonv2") {
+                    "jsonv2" | "json" => "jsonv2",
+                    "geojson" => "geojson",
+                    _ => {
+                        st.bad.fetch_add(1, Relaxed);
+                        return answer(400, "application/json", r#"{"error":"unsupported format; use jsonv2, json, or geojson"}"#.into());
+                    }
+                }
+            } else {
+                "photon"
+            };
+            let addressdetails = !matches!(get("addressdetails"), Some("0" | "false"));
             let f = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
-            let bbox = get("bbox")
+            let mut lon = f("lon");
+            let mut lat = f("lat");
+            let mut bbox = get("bbox")
                 .map(|b| b.split(',').filter_map(|v| v.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Vec<_>>())
                 .filter(|v| v.len() == 4)
                 .map(|v| [v[0], v[1], v[2], v[3]]);
+            if is_nominatim {
+                if let Some(vb_raw) = get("viewbox") {
+                    match parse_viewbox(vb_raw) {
+                        Ok(vb) => {
+                            if matches!(get("bounded"), Some("1" | "true")) {
+                                bbox = Some(vb);
+                            } else if lon.is_none() && lat.is_none() {
+                                lon = Some((vb[0] + vb[2]) * 0.5);
+                                lat = Some((vb[1] + vb[3]) * 0.5);
+                            }
+                        }
+                        Err(m) => {
+                            st.bad.fetch_add(1, Relaxed);
+                            return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+                        }
+                    }
+                }
+            }
             if q.trim().is_empty() {
                 st.bad.fetch_add(1, Relaxed);
-                let msg = if structured { r#"{"message":"missing query"}"# } else { r#"{"message":"missing q"}"# };
+                let msg = if structured || is_nominatim {
+                    r#"{"message":"missing query"}"#
+                } else {
+                    r#"{"message":"missing q"}"#
+                };
                 return answer(400, "application/json", msg.into());
             }
-            if let Some(m) = bad_params(&get) {
-                st.bad.fetch_add(1, Relaxed);
-                return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+            if !is_nominatim {
+                if let Some(m) = bad_params(&get) {
+                    st.bad.fetch_add(1, Relaxed);
+                    return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+                }
             }
             let limit = get("limit").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 50);
             let zoom = f("zoom").map(|z| z.clamp(0.0, 22.0));
@@ -576,9 +730,18 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             // Filter runs inside search::run, so we only need a modest buffer for cross-shard dedup.
             let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
             let interpolate = matches!(get("interpolate"), Some("1" | "true" | "yes"));
-            let p = Query { q, lon: f("lon"), lat: f("lat"), limit: ask, bbox, typos: true, zoom, filter: active_filter.clone(), interpolate };
-            let lang = get("lang").unwrap_or("").to_string();
-            let debug = matches!(get("debug"), Some("1" | "true" | "yes"));
+            let p = Query { q, lon, lat, limit: ask, bbox, typos: true, zoom, filter: active_filter.clone(), interpolate };
+            let lang = if is_nominatim {
+                get("accept-language")
+                    .map(parse_accept_lang)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| get("lang").map(parse_accept_lang))
+                    .unwrap_or_default()
+            } else {
+                get("lang").unwrap_or("").to_string()
+            };
+            let debug = !is_nominatim && matches!(get("debug"), Some("1" | "true" | "yes"));
+            let want_match = !is_nominatim && matches!(get("match"), Some("1" | "true" | "yes"));
             stage::add(Stage::Parse, t_parse);
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
             let t = Instant::now();
@@ -592,7 +755,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                         let us = t.elapsed().as_micros() as u64;
                         st.answered.fetch_add(1, Relaxed);
                         st.cached.fetch_add(1, Relaxed);
-                        if a.0.starts_with("{\"features\":[]") {
+                        if a.0 == "[]" || a.0.starts_with("{\"features\":[]") {
                             st.empty.fetch_add(1, Relaxed);
                         }
                         st.micros.fetch_add(us, Relaxed);
@@ -620,7 +783,15 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 stage::add(Stage::Search, t_search);
                 let asked: Vec<&str> = asked.iter().map(|&i| w.shards[i].meta.cc.as_str()).collect();
                 let t_json = Instant::now();
-                let body = if debug { w.photon_json_debug(&hits, &lang, &p) } else { w.photon_json(&hits, &lang) };
+                let body = if nom_format == "jsonv2" {
+                    w.nominatim_json(&hits, &lang, addressdetails, false)
+                } else if want_match {
+                    w.photon_json_match(&hits, &lang, &p, debug)
+                } else if debug {
+                    w.photon_json_debug(&hits, &lang, &p)
+                } else {
+                    w.photon_json(&hits, &lang)
+                };
                 stage::add(Stage::Json, t_json);
                 (hits.len(), body, asked.join(","))
             }));
@@ -653,19 +824,34 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 }
             }
         }
-        "/reverse" | "/reverse/" => {
+        "/reverse" | "/reverse/" | "/reverse.php" => {
             st.requests.fetch_add(1, Relaxed);
             let ps = params(query);
             let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-            if let Some(m) = bad_params(&get) {
-                st.bad.fetch_add(1, Relaxed);
-                return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+            let rev_format = match get("format") {
+                None | Some("geojson") => "photon",
+                Some("jsonv2") | Some("json") => "jsonv2",
+                Some(_) => {
+                    st.bad.fetch_add(1, Relaxed);
+                    return answer(400, "application/json", r#"{"error":"unsupported format; use jsonv2, json, or geojson"}"#.into());
+                }
+            };
+            let addressdetails = !matches!(get("addressdetails"), Some("0" | "false"));
+            if rev_format == "photon" {
+                if let Some(m) = bad_params(&get) {
+                    st.bad.fetch_add(1, Relaxed);
+                    return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+                }
             }
             let f = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
             let (Some(lon), Some(lat)) = (f("lon"), f("lat")) else {
                 st.bad.fetch_add(1, Relaxed);
                 return answer(400, "application/json", r#"{"message":"missing lon or lat"}"#.into());
             };
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                st.bad.fetch_add(1, Relaxed);
+                return answer(400, "application/json", r#"{"message":"lat must be in [-90, 90] and lon in [-180, 180]"}"#.into());
+            }
             let radius = f("radius").unwrap_or(1.0).clamp(0.01, 5.0);
             let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
@@ -683,8 +869,20 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 }
             }
             let (default_limit, max_limit) = if filter.addresses_only() { (50, 500) } else { (1, 50) };
-            let limit = get("limit").and_then(|v| v.parse().ok()).unwrap_or(default_limit).clamp(1, max_limit);
-            let lang = get("lang").unwrap_or("").to_string();
+            let limit = if rev_format == "jsonv2" {
+                1
+            } else {
+                get("limit").and_then(|v| v.parse().ok()).unwrap_or(default_limit).clamp(1, max_limit)
+            };
+            let lang = if rev_format == "jsonv2" {
+                get("accept-language")
+                    .map(parse_accept_lang)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| get("lang").map(parse_accept_lang))
+                    .unwrap_or_default()
+            } else {
+                get("lang").unwrap_or("").to_string()
+            };
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
             let t = Instant::now();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -692,7 +890,11 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 let hits = w.reverse_filtered(lon, lat, limit, radius, (!filter.is_empty()).then_some(&filter));
                 stage::add(Stage::Search, t_search);
                 let t_json = Instant::now();
-                let body = w.photon_json(&hits, &lang);
+                let body = if rev_format == "jsonv2" {
+                    w.nominatim_json(&hits, &lang, addressdetails, true)
+                } else {
+                    w.photon_json(&hits, &lang)
+                };
                 stage::add(Stage::Json, t_json);
                 (hits.len(), body)
             }));
@@ -1050,7 +1252,11 @@ fn connection(sh: &Shared, stream: TcpStream) {
             &a,
             RespOpts { method, accepts_gzip, vary_origin, cors_hdr: &cors_hdr, close },
         );
-        if target.starts_with("/api") || target.starts_with("/reverse") || target.starts_with("/structured") {
+        if target.starts_with("/api")
+            || target.starts_with("/reverse")
+            || target.starts_with("/structured")
+            || target.starts_with("/search")
+        {
             let i = Stage::Write as usize;
             sh.stats.stage_ns[i].fetch_add(t_write.elapsed().as_nanos() as u64, Relaxed);
             sh.stats.stage_calls[i].fetch_add(1, Relaxed);

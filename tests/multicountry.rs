@@ -1,0 +1,481 @@
+//! Multi-country address regression suite + Nominatim `/search`, structured `/api`,
+//! opt-in `?match=1`, postcode-guided candidate lookup, and rural commune-in-same-postcode rescue tests.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tachyon::build::{Builder, Kind, Place};
+use tachyon::search::Query;
+use tachyon::text;
+use tachyon::world::World;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tachyon-mc-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_street_and_house(
+    b: &mut Builder,
+    cc: &str,
+    id: u64,
+    names: Vec<&str>,
+    hn: &str,
+    pc: &str,
+    city: &str,
+    lon: f64,
+    lat: f64,
+    imp: f32,
+) {
+    let primary = names[0].to_string();
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: id,
+        kind: Kind::Street,
+        names: names.into_iter().map(str::to_string).collect(),
+        city: city.into(),
+        postcode: pc.into(),
+        lon,
+        lat,
+        importance: imp,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: cc.into(),
+        ..Default::default()
+    });
+    if !hn.is_empty() {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id + 100_000,
+            kind: Kind::House,
+            street: primary,
+            housenumber: hn.into(),
+            city: city.into(),
+            postcode: pc.into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+    }
+}
+
+#[test]
+fn postcode_index_and_rural_commune_rescue_multi_country() {
+    let dir = temp_dir("pc-rescue");
+
+    // France: 600 higher-importance "Grande Rue" decoys in other postcodes + target village 63460 Combronde,
+    // plus shared-postcode rural commune cases (59300 Valenciennes vs Aulnoy-lez-Valenciennes) and AFNOR/range/bis.
+    let mut b_fr = Builder::new("fr", text::FR);
+    for i in 0..600u64 {
+        add_street_and_house(
+            &mut b_fr,
+            "fr",
+            1000 + i,
+            vec!["Grande Rue"],
+            "18",
+            &format!("{:05}", 10000 + i),
+            &format!("Ville{i}"),
+            2.0 + (i as f64) * 0.001,
+            47.0,
+            0.35,
+        );
+    }
+    // Target village with lower importance (would be crowded out without `\x1f63460` postcode index)
+    add_street_and_house(&mut b_fr, "fr", 2001, vec!["Grande Rue"], "", "63460", "Artonne", 3.144, 46.00, 0.08);
+    add_street_and_house(&mut b_fr, "fr", 2002, vec!["Grande Rue"], "18", "63460", "Combronde", 3.09, 45.98, 0.05);
+
+    // Rural commune mismatch under identical 5-digit postcode 59300
+    add_street_and_house(&mut b_fr, "fr", 2003, vec!["Rue du Pont d'Aulnoy"], "", "59300", "Aulnoy-lez-Valenciennes", 3.53, 50.33, 0.12);
+    add_street_and_house(&mut b_fr, "fr", 2004, vec!["Rue Honhon"], "20", "59300", "Valenciennes", 3.52, 50.36, 0.08);
+
+    // Non-matching postcode guard: wrong postcode must never be rescued
+    add_street_and_house(&mut b_fr, "fr", 2005, vec!["Rue Honhon"], "20", "75001", "Paris", 2.34, 48.86, 0.30);
+
+    // French bis / range / AFNOR
+    add_street_and_house(&mut b_fr, "fr", 2006, vec!["Rue du Château d'Eau"], "31-33", "75010", "Paris", 2.357, 48.871, 0.15);
+    add_street_and_house(&mut b_fr, "fr", 2007, vec!["Avenue du Général Leclerc"], "100 bis", "06700", "Saint-Laurent-du-Var", 7.19, 43.67, 0.12);
+    b_fr.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    // Belgium: bilingual Brussels street
+    let mut b_be = Builder::new("be", text::country_langs("be"));
+    add_street_and_house(
+        &mut b_be,
+        "be",
+        3001,
+        vec!["Bergense Steenweg", "Chaussée de Mons"],
+        "475",
+        "1070",
+        "Anderlecht",
+        4.316,
+        50.836,
+        0.15,
+    );
+    b_be.finish(&dir.join("be.idx"), "test").unwrap();
+
+    // Netherlands: 4-digit + 2-letter postcode
+    let mut b_nl = Builder::new("nl", text::NL);
+    add_street_and_house(&mut b_nl, "nl", 4001, vec!["Damrak"], "1", "1012 LG", "Amsterdam", 4.893, 52.374, 0.20);
+    b_nl.finish(&dir.join("nl.idx"), "test").unwrap();
+
+    // UK: full alphanumeric postcode
+    let mut b_gb = Builder::new("gb", text::EN);
+    add_street_and_house(&mut b_gb, "gb", 5001, vec!["Downing Street"], "10", "SW1A 2AA", "London", -0.1276, 51.5034, 0.25);
+    b_gb.finish(&dir.join("gb.idx"), "test").unwrap();
+
+    // US: directional + ZIP
+    let mut b_us = Builder::new("us", text::EN);
+    add_street_and_house(&mut b_us, "us", 6001, vec!["Northwest Glisan Street"], "350", "97209", "Portland", -122.674, 45.526, 0.15);
+    b_us.finish(&dir.join("us.idx"), "test").unwrap();
+
+    // Spain: abbreviations (C/, Avda., Pza.)
+    let mut b_es = Builder::new("es", text::ES);
+    add_street_and_house(&mut b_es, "es", 7001, vec!["Calle de Alcalá"], "42", "28014", "Madrid", -3.696, 40.418, 0.25);
+    b_es.finish(&dir.join("es.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "")).unwrap()
+    };
+
+    // 1. Common street disambiguated by postcode index + rural commune rescue
+    let v = ask("grande rue 18 63460 artonne");
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Grande Rue"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("18"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["postcode"].as_str(), Some("63460"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["city"].as_str(), Some("Combronde"), "{v}");
+
+    // 2. Shared 5-digit postcode rural commune rescue beats houseless street in neighbouring commune
+    let v = ask("rue honhon 20 59300 aulnoy lez valenciennes");
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Rue Honhon"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("20"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["postcode"].as_str(), Some("59300"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["city"].as_str(), Some("Valenciennes"), "{v}");
+
+    // 3. Exact city + postcode still wins cleanly over rescue
+    let v = ask("rue honhon 20 75001 paris");
+    assert_eq!(v["features"][0]["properties"]["postcode"].as_str(), Some("75001"), "{v}");
+
+    // 4. French range + AFNOR `r`
+    let v = ask("r du chateau d'eau 31-33 75010 paris");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("31-33"), "{v}");
+
+    // 5. Belgium trilingual Brussels (both FR and NL names)
+    for q in ["Chaussée de Mons 475 1070 Anderlecht", "Bergense Steenweg 475 1070 Anderlecht"] {
+        let v = ask(q);
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("475"), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["postcode"].as_str(), Some("1070"), "{q}: {v}");
+    }
+
+    // 6. NL, GB, US, ES addresses
+    assert_eq!(ask("Damrak 1 1012 LG Amsterdam")["features"][0]["properties"]["housenumber"].as_str(), Some("1"));
+    assert_eq!(ask("10 Downing Street SW1A 2AA London")["features"][0]["properties"]["housenumber"].as_str(), Some("10"));
+    assert_eq!(ask("350 NW Glisan St 97209 Portland")["features"][0]["properties"]["housenumber"].as_str(), Some("350"));
+    assert_eq!(ask("cl de alcala 42 28014 madrid")["features"][0]["properties"]["housenumber"].as_str(), Some("42"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_string())
+}
+
+#[test]
+fn nominatim_search_reverse_structured_api_match_metadata_and_validation() {
+    let dir = temp_dir("http-nom");
+
+    let mut b_at = Builder::new("at", text::DE);
+    b_at.add(&Place {
+        osm_type: b'N',
+        osm_id: 101,
+        kind: Kind::Place,
+        names: vec!["Wien".into()],
+        name_en: "Vienna".into(),
+        cc: "at".into(),
+        lon: 16.3738,
+        lat: 48.2082,
+        importance: 0.80,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    add_street_and_house(&mut b_at, "at", 102, vec!["Stephansplatz"], "1", "1010", "Wien", 16.373, 48.2085, 0.30);
+    b_at.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let mut b_fr = Builder::new("fr", text::FR);
+    add_street_and_house(&mut b_fr, "fr", 202, vec!["Rue Saint-Dominique"], "145", "75007", "Paris", 2.303, 48.859, 0.30);
+    b_fr.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    // Pick a free ephemeral port
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let bin = env!("CARGO_BIN_EXE_tachyon");
+    let mut child = Command::new(bin)
+        .args(["serve", "--data", dir.to_str().unwrap(), "--listen", &format!("127.0.0.1:{port}"), "--workers", "2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let result = std::panic::catch_unwind(|| {
+        // 1. Default /api omits `match`; `?match=1` includes compact match quality object
+        let (st, body) = http_get(port, "/api?q=Stephansplatz%201%201010%20Wien&limit=1");
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v["features"][0]["properties"].get("match").is_none(), "{v}");
+
+        let (st, body) = http_get(port, "/api?q=Stephansplatz%201%201010%20Wien&limit=1&match=1");
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["features"][0]["properties"]["match"]["level"], "house", "{v}");
+        assert_eq!(v["features"][0]["properties"]["match"]["exact_postcode"], true, "{v}");
+        assert_eq!(v["features"][0]["properties"]["match"]["interpolated"], false, "{v}");
+
+        // 2. Structured parameters directly on /api (without q) + multi-country countrycodes filter
+        let (st, body) = http_get(port, "/api?street=Rue%20Saint-Dominique&housenumber=145&postalcode=75007&city=Paris&countrycodes=at,fr&match=1");
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["features"][0]["properties"]["housenumber"], "145", "{v}");
+        assert_eq!(v["features"][0]["properties"]["countrycode"], "FR", "{v}");
+        assert_eq!(v["features"][0]["properties"]["match"]["exact_postcode"], true, "{v}");
+
+        // 3. Country filter excludes non-matching shards
+        let (st, body) = http_get(port, "/api?q=Stephansplatz%201&countrycodes=fr");
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["features"].as_array().unwrap().len(), 0, "{v}");
+
+        // 4. Nominatim /search (default jsonv2 array with addressdetails)
+        let (st, body) = http_get(port, "/search?q=Stephansplatz%201%201010%20Wien&accept-language=en-US,en;q=0.9");
+        assert_eq!(st, 200, "{body}");
+        let arr: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(arr.is_array() && !arr.as_array().unwrap().is_empty(), "{arr}");
+        let first = &arr[0];
+        assert!(first["lat"].is_string() && first["lon"].is_string(), "{first}");
+        assert_eq!(first["addresstype"], "house", "{first}");
+        assert_eq!(first["address"]["house_number"], "1", "{first}");
+        assert_eq!(first["address"]["road"], "Stephansplatz", "{first}");
+        assert_eq!(first["address"]["postcode"], "1010", "{first}");
+        assert_eq!(first["address"]["country_code"], "at", "{first}");
+
+        // 5. Nominatim /search with addressdetails=0 omits address object; format=geojson returns FeatureCollection
+        let (st, body) = http_get(port, "/search?street=Stephansplatz%201&postalcode=1010&city=Wien&addressdetails=0");
+        assert_eq!(st, 200, "{body}");
+        let arr: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(arr[0].get("address").is_none(), "{arr}");
+
+        let (st, body) = http_get(port, "/search?q=Stephansplatz%201&format=geojson");
+        assert_eq!(st, 200, "{body}");
+        let fc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(fc["type"], "FeatureCollection", "{fc}");
+
+        // 6. Nominatim /search viewbox + bounded=1
+        let (st, body) = http_get(port, "/search?q=Stephansplatz&viewbox=2.0,49.0,3.0,48.0&bounded=1");
+        assert_eq!(st, 200, "{body}");
+        let arr: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(arr.as_array().unwrap().len(), 0, "{arr}");
+
+        // 7. Nominatim /reverse?format=jsonv2 (hit -> single object; miss -> Unable to geocode)
+        let (st, body) = http_get(port, "/reverse?format=jsonv2&lat=48.2085&lon=16.373");
+        assert_eq!(st, 200, "{body}");
+        let obj: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(obj.is_object(), "{obj}");
+        assert_eq!(obj["address"]["road"], "Stephansplatz", "{obj}");
+
+        let (st, body) = http_get(port, "/reverse?format=jsonv2&lat=0.0&lon=0.0");
+        assert_eq!(st, 200, "{body}");
+        let obj: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(obj["error"], "Unable to geocode", "{obj}");
+
+        // 8. Input validation / security checks (invalid format, bad countrycodes, malformed viewbox, out-of-range coords)
+        assert_eq!(http_get(port, "/search?q=Wien&format=xml").0, 400);
+        assert_eq!(http_get(port, "/search?q=Wien&countrycodes=at;drop").0, 400);
+        assert_eq!(http_get(port, "/search?q=Wien&countrycodes=aa,bb,cc,dd,ee,ff,gg,hh,ii,jj,kk,ll,mm,nn,oo,pp,qq").0, 400);
+        assert_eq!(http_get(port, "/search?q=Wien&viewbox=1,2,3").0, 400);
+        assert_eq!(http_get(port, "/search?q=Wien&viewbox=999,0,1000,1").0, 400);
+        assert_eq!(http_get(port, "/reverse?format=jsonv2&lat=99&lon=16").0, 400);
+        assert_eq!(http_get(port, "/reverse?format=xml&lat=48&lon=16").0, 400);
+    });
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn postcode_plus_town_and_abbreviated_town_ranks_postcode_first() {
+    let dir = temp_dir("issue61");
+
+    // Germany shard: Berlin city centre + 13599 postcode + BMW POI in 13599,
+    // plus Neustadt in Holstein (23730) + pier "W" vs 67434 Neustadt an der Weinstrasse.
+    let mut b_de = Builder::new("de", text::DE);
+    b_de.countries.insert(
+        "de".into(),
+        [("name".into(), "Deutschland".into()), ("en".into(), "Germany".into())].into_iter().collect(),
+    );
+    b_de.add(&Place {
+        osm_type: b'R',
+        osm_id: 62422,
+        kind: Kind::Place,
+        names: vec!["Berlin".into()],
+        cc: "de".into(),
+        lon: 13.395,
+        lat: 52.517,
+        importance: 0.85,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'R',
+        osm_id: 135990,
+        kind: Kind::Poi,
+        names: vec!["13599".into()],
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.236,
+        lat: 52.548,
+        importance: 0.12,
+        key: "place".into(),
+        value: "postcode".into(),
+        atype: "other".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 135991,
+        kind: Kind::Poi,
+        names: vec!["BMW Werk Berlin".into()],
+        postcode: "13599".into(),
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.230,
+        lat: 52.540,
+        importance: 0.25,
+        key: "man_made".into(),
+        value: "works".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 237300,
+        kind: Kind::Place,
+        names: vec!["Neustadt in Holstein".into()],
+        postcode: "23730".into(),
+        cc: "de".into(),
+        lon: 10.819,
+        lat: 54.103,
+        importance: 0.45,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'W',
+        osm_id: 237301,
+        kind: Kind::Poi,
+        names: vec!["W".into()],
+        postcode: "23730".into(),
+        city: "Neustadt in Holstein".into(),
+        cc: "de".into(),
+        lon: 10.819,
+        lat: 54.103,
+        importance: 0.05,
+        key: "man_made".into(),
+        value: "pier".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'R',
+        osm_id: 674340,
+        kind: Kind::Poi,
+        names: vec!["67434".into()],
+        city: "Neustadt an der Weinstraße".into(),
+        cc: "de".into(),
+        lon: 8.091,
+        lat: 49.337,
+        importance: 0.12,
+        key: "place".into(),
+        value: "postcode".into(),
+        atype: "other".into(),
+        ..Default::default()
+    });
+    b_de.finish(&dir.join("de.idx"), "test").unwrap();
+
+    // US shard with namesake town "Berlin"
+    let mut b_us = Builder::new("us", text::EN);
+    b_us.add(&Place {
+        osm_type: b'N',
+        osm_id: 90001,
+        kind: Kind::Place,
+        names: vec!["Berlin".into()],
+        cc: "us".into(),
+        lon: -71.185,
+        lat: 44.468,
+        importance: 0.45,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_us.finish(&dir.join("us.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "de")).unwrap()
+    };
+
+    // 1. "<postcode> <town>" ranks place=postcode #1 above high-importance city centre & US namesake
+    for q in ["13599 Berlin", "13599 Berlin, Deutschland"] {
+        let v = ask(q);
+        assert_eq!(v["features"][0]["properties"]["osm_value"].as_str(), Some("postcode"), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some("13599"), "{q}: {v}");
+    }
+
+    // 2. Abbreviated town name with 1-letter initials ("A. D. W") ranks 67434 postcode #1 above pier "W" & wrong Neustadt
+    for q in ["67434 NEUSTADT A. D. W, Deutschland", "67434 NEUSTADT A. D. W."] {
+        let v = ask(q);
+        assert_eq!(v["features"][0]["properties"]["osm_value"].as_str(), Some("postcode"), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some("67434"), "{q}: {v}");
+    }
+
+    // 3. Guard: adding a POI word ("BMW") still returns the POI #1, never hijacked by place=postcode
+    let v = ask("13599 Berlin BMW");
+    assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some("BMW Werk Berlin"), "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

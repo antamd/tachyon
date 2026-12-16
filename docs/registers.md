@@ -96,4 +96,4 @@ duckdb -c "
 | **EE / LV / LT / FI / SE** | National Cadastral Address Registers (Maa-amet ADS, VZD, RC, MML, Lantmateriet) | 12M+ | CSV / GeoJSON via national portals or Overture Maps | CC0 / CC BY 4.0 | National Open Data Portals |
 | **ES / IT / BR / PT** | CartoCiudad (IGN), ANNCSU, IBGE CNEFE, DGT | 120M+ | CSV / GeoJSON via national portals or Overture Maps | CC BY 4.0 / Open Data | National Open Data Portals |
 
-See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `lu`, `all`). The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches `at`, `be`, `ch`, `cz`, `fr`, and `lu` shards with these six official registers alongside OpenStreetMap.
+See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `lu`, `all`) and an optional `overture:NL,DK,NO` helper for self-hosted DuckDB exports. The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches `at`, `be`, `ch`, `cz`, `fr`, and `lu` shards with these six official registers alongside OpenStreetMap.

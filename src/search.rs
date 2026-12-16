@@ -998,6 +998,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         // entry has all of them are typos and sounds tried.
         if words.len() >= 2 && p.typos {
             let (mut hits, full, kind_full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
+            let unfound_pc_house = nums.len() >= 2 && hits.first().is_some_and(|h| !h.is_street_house());
             if full {
                 if nums.is_empty() && should_merge_full_split(s, &words, &hits, langs) {
                     if let Some((sw, smask)) =
@@ -1009,9 +1010,11 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
                         }
                     }
                 }
-                return (hits, true, true);
+                if !unfound_pc_house {
+                    return (hits, true, true);
+                }
             }
-            let mut kind_best = kind_full.then_some(hits);
+            let mut kind_best = (kind_full && !unfound_pc_house).then_some(hits);
             // Before falling back to typo scans, try splitting compound street words when every resulting token
             // exists in the shard ("Franz Josefskai", "Kurt Schumacherstraße", "Sankt Veitgasse"): exact hits
             // here are both more accurate and faster than a typo scan.
@@ -1235,8 +1238,8 @@ fn run(
     memo: Option<&Memo>,
 ) -> (Vec<Hit>, bool, bool) {
     let flt = p.filter.as_deref().filter(|f| !f.is_empty());
-    if let Some(want_cc) = flt.and_then(|f| f.country.as_deref()) {
-        if !s.meta.cc.is_empty() && s.meta.cc != "world" && !want_cc.eq_ignore_ascii_case(&s.meta.cc) {
+    if let Some(f) = flt.filter(|f| f.country.is_some()) {
+        if !s.meta.cc.is_empty() && s.meta.cc != "world" && !f.matches_country(&s.meta.cc) {
             return (Vec::new(), false, false);
         }
     }
@@ -1316,6 +1319,28 @@ fn run(
     let dict = s.dict();
     let num_word: Vec<u32> = nums.iter().map(|n| dict.find(&n.0).unwrap_or(NONE)).collect();
     let has_num_word = num_word.iter().any(|&w| w != NONE);
+    // Synthetic postcode postings (`\x1f<norm_pc>`): O(1) Bloom check + zero-alloc dict lookup.
+    // On older shards without postcode postings this skips immediately via the Bloom filter.
+    let mut pc_word: [u32; 4] = [NONE; 4];
+    let mut n_pc_word = 0usize;
+    for (q, digits) in nums {
+        if n_pc_word >= pc_word.len() {
+            break;
+        }
+        if (*digits == 0 || *digits >= 4) && q.len() >= 3 && q.len() <= 16 {
+            let mut key = [0u8; 20];
+            key[0] = 0x1f;
+            key[1..1 + q.len()].copy_from_slice(q.as_bytes());
+            if let Ok(ks) = std::str::from_utf8(&key[..1 + q.len()]) {
+                if s.may_have_word(ks) {
+                    if let Some(id) = dict.find(ks) {
+                        pc_word[n_pc_word] = id;
+                        n_pc_word += 1;
+                    }
+                }
+            }
+        }
+    }
     let (plo, phi) = exp[nt - 1].range;
     let pchars = exp[nt - 1].chars;
     let begins = |t: u32| -> f32 {
@@ -1534,6 +1559,54 @@ fn run(
             }
         }
     }
+    // Postcode-guided candidate intersection: when the query carries an exact postcode and normal gathering
+    // was large, empty, or in the typo/fallback pass (e.g. common street names like "Grande Rue 18 63460" or
+    // wrong rural commune sharing the same 5-digit postcode), intersect the postcode's entries with the rarest
+    // street words into `near` so village streets are never crowded out by `MAX_CANDIDATES`.
+    if n_pc_word > 0 && (typos || nums.len() >= 2 || cands.len() >= 500 || cands.is_empty() || cost(order[0]) > CAP_BYTES) {
+        let mut by_name_bytes: [usize; MAX_WORDS] = [0; MAX_WORDS];
+        let mut n_by = 0usize;
+        for (i, ex) in exp.iter().enumerate().take(nt) {
+            if ex.bytes > 0 && ex.bytes <= 256 * 1024 {
+                by_name_bytes[n_by] = i;
+                n_by += 1;
+            }
+        }
+        by_name_bytes[..n_by].sort_by_key(|&i| {
+            let is_kind = (i < 32 && kind_mask & (1 << i) != 0) as u8;
+            (is_kind, exp[i].bytes)
+        });
+        for &pc_id in &pc_word[..n_pc_word] {
+            if s.post_bytes(pc_id, pc_id + 1) > CAP_BYTES {
+                continue;
+            }
+            set.clear();
+            let mut held = 0usize;
+            for e in s.postings(pc_id) {
+                set.add(e);
+                held += 1;
+                if held >= SET_IDS {
+                    break;
+                }
+            }
+            if held == 0 {
+                continue;
+            }
+            let before = near.len();
+            for &k in by_name_bytes[..n_by].iter().take(4) {
+                walk_names(post_off, post_data, &exp[k], |e| {
+                    if set.has(e) {
+                        near.push(e);
+                    }
+                    true
+                });
+            }
+            // Fallback for tiny postcodes where every street word was ultra-common (> 256 KB postings)
+            if near.len() == before && held <= 512 {
+                near.extend(s.postings(pc_id).take(512));
+            }
+        }
+    }
     // Issue #28 & lettered postcodes (e.g. "9490 Vaduz", "1012 AB"): a 3+ digit number that appears in the
     // dictionary (such as a `place=postcode` feature whose name is the postcode) is gathered alongside text words
     // so locality-qualified or mixed postcode queries find the postcode feature itself.
@@ -1613,14 +1686,14 @@ fn run(
         let (mut entry_ok, mut cc_ok) = (true, true);
         if let Some(flt) = flt {
             entry_ok = allow_atype[ent_atype(&e)];
-            if let Some(want_cc) = flt.country.as_deref() {
+            if flt.country.is_some() {
                 let cc = if e.adm != NONE {
                     let cc_id = s.adm(e.adm).cc;
                     if cc_id != NONE { strs.get(cc_id, &mut buf) } else { "" }
                 } else {
                     s.meta.cc.as_str()
                 };
-                cc_ok = want_cc.eq_ignore_ascii_case(cc);
+                cc_ok = flt.matches_country(cc);
                 if !cc_ok {
                     continue;
                 }
@@ -1893,7 +1966,64 @@ fn run(
             }
         }
         let unmatched = best[..nt].iter().filter(|&&b| b <= 0.0).count();
-        if unmatched > partial.map_or(allowed, |spare| spare.min(allowed)) {
+        let max_unmatched = partial.map_or(allowed, |spare| spare.min(allowed));
+        let nwc = (nw as u32).clamp(1, 32);
+        let all_words = if nwc >= 32 { u32::MAX } else { (1u32 << nwc) - 1 };
+        // Issue #61: a `place=postcode` feature matching the sole queried postcode (`<postcode> <town>`) whose
+        // admin area matches the queried town (either every word or a town word plus 1-letter initials like
+        // "67434 NEUSTADT A. D. W"). Only inspected for the ~1 entity per postcode whose entire name is the postcode.
+        let is_exact_postcode_ent = partial.is_none()
+            && !by_name
+            && num_named != 0
+            && nums.len() == 1
+            && (nums[0].1 == 0 || nums[0].1 >= 4)
+            && nw == 1
+            && (exact & 1) != 0
+            && e.kind == 2
+            && e.adm != NONE
+            && adm_near_exact != 0
+            && e.class != NONE
+            && {
+                let cl = s.class(e.class);
+                cl.key != NONE
+                    && cl.value != NONE
+                    && strs.get(cl.key, &mut kbuf) == "place"
+                    && strs.get(cl.value, &mut vbuf) == "postcode"
+            };
+        let pc_abbrev_match = is_exact_postcode_ent && unmatched > 0 && unmatched <= 4 && {
+            let all_single = (0..nt).all(|i| {
+                best[i] > 0.0 || (words[i].len() == 1 && words[i].as_bytes()[0].is_ascii_lowercase())
+            });
+            if all_single {
+                let mut adm_initials = 0u64;
+                s.adm(e.adm).near(|t| {
+                    let w = dict.get(t, &mut buf);
+                    if let Some(&b) = w.as_bytes().first() {
+                        if b.is_ascii_lowercase() {
+                            adm_initials |= 1u64 << (b - b'a');
+                        }
+                    }
+                });
+                (0..nt).all(|i| best[i] > 0.0 || (adm_initials & (1u64 << (words[i].as_bytes()[0] - b'a'))) != 0)
+            } else {
+                false
+            }
+        };
+        let pc_ent_match = is_exact_postcode_ent && (unmatched == 0 || pc_abbrev_match);
+        let pc_rescue = unmatched > max_unmatched;
+        if pc_rescue
+            && !pc_abbrev_match
+            && !(partial.is_none()
+                && !nums.is_empty()
+                && e.kind == 1
+                && e.has_pc
+                && e.nnum > 0
+                && unmatched <= 4
+                && (covered & all_words) == all_words
+                && (exact_name_mask & !kind_mask) != 0
+                && (name_mask & !clean_name_mask) == 0
+                && !only_street_kind)
+        {
             continue;
         }
         let unmatched_non_kind = if unmatched == 0 {
@@ -1916,10 +2046,8 @@ fn run(
             && pre_has_street
             && (name_mask & before_comma_mask & !kind_mask) == 0
             && (name_mask & after_comma_mask) != 0;
-        full |= unmatched == 0 && kind_swaps == 0 && !only_street_kind && !swapped_street;
-        kind_full |= unmatched == 0 && !only_street_kind && !swapped_street;
-        let nwc = (nw as u32).clamp(1, 32);
-        let all_words = if nwc >= 32 { u32::MAX } else { (1u32 << nwc) - 1 };
+        full |= (unmatched == 0 && kind_swaps == 0 && !only_street_kind && !swapped_street) || pc_ent_match;
+        kind_full |= (unmatched == 0 && !only_street_kind && !swapped_street) || pc_ent_match;
         let mut cov = (covered & all_words).count_ones() as f32 / nwc as f32;
         if cov == 0.0 && split_part {
             cov = 0.6;
@@ -2081,6 +2209,7 @@ fn run(
                 if postcode.is_empty() {
                 } else if postcode == q.as_str() {
                     score += 1.5;
+                    exact_pc = true;
                     in_area = true;
                 } else if postcode.len() > tail
                     && q.len() > tail
@@ -2234,6 +2363,35 @@ fn run(
             }
         }
         let is_house = num != NONE || interp != 0;
+        // Rural commune-in-same-postcode rescue: when a single postal code covers multiple municipalities (common
+        // in France, Germany, Austria, Belgium) and an address names a neighbouring commune under the same exact
+        // postcode, an exact street (`cov >= 0.99`) with an exact house number and exact postcode should beat a
+        // houseless street match in the queried commune (while an exact city + house match still wins clearly).
+        let exact_pc_house_street = e.kind == 1
+            && exact_pc
+            && num != NONE
+            && !street_typo
+            && !swapped_street
+            && cov >= 0.99
+            && (exact_name_mask & !kind_mask) != 0
+            && partial.is_none();
+        if pc_rescue && !exact_pc_house_street && !pc_abbrev_match {
+            continue;
+        }
+        if pc_ent_match {
+            // Boost exact `place=postcode` entity above the bare city centre and namesake towns (#61):
+            // when `e.postcode == NONE` it only received +0.5 from `num_named` vs +1.5 for `exact_pc`.
+            if !exact_pc {
+                score += 1.0;
+            }
+            if pc_abbrev_match {
+                score += missing_cost;
+            }
+            score += 2.8;
+        }
+        if exact_pc_house_street && unmatched > 0 && unmatched <= 4 {
+            score += missing_cost + 0.35;
+        }
         // A street crossing a sub-postcode line inside the same town (e.g. 4800 Verviers / 4802 Heusy): when an
         // exact house number matched on a non-typo street and the queried town matched `adm_near`, soften the
         // adjacent-sector postcode penalty so the exact house beats a houseless street segment in the neighbouring

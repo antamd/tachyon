@@ -396,21 +396,28 @@ impl World {
         } else {
             p
         };
-        if let Some(want_cc) = p.filter.as_ref().and_then(|f| f.country.as_deref()) {
+        if let Some(flt) = p.filter.as_ref().filter(|f| f.country.is_some()) {
             if self.shards.len() > 1 {
                 let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
-                if let Some(i) = self
+                let matched: Vec<usize> = self
                     .shards
                     .iter()
                     .enumerate()
-                    .position(|(idx, s)| Some(idx) != self.world && s.meta.cc.eq_ignore_ascii_case(want_cc))
-                {
-                    if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
+                    .filter(|(idx, s)| {
+                        Some(*idx) != self.world
+                            && flt.matches_country(&s.meta.cc)
+                            && bbox_shards.as_ref().is_none_or(|a| a.contains(idx))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if !matched.is_empty() {
+                    let mut all_hits = Vec::new();
+                    for &i in &matched {
                         self.asked[i].fetch_add(1, Relaxed);
                         let (h, _) = search::search_memo(&self.shards[i], i as u16, p, Some(&self.memo));
-                        return (self.merge(p, h), vec![i]);
+                        all_hits.extend(h);
                     }
-                    return (Vec::new(), Vec::new());
+                    return (self.merge(p, all_hits), matched);
                 }
                 if let Some(w) = self.world {
                     self.asked[w].fetch_add(1, Relaxed);
@@ -1007,8 +1014,8 @@ impl World {
                 if Some(i) == self.world || !(-1..=1).any(|dx| (-1..=1).any(|dy| s.covers(lon + dx as f64 * 0.1, lat + dy as f64 * 0.1))) {
                     continue;
                 }
-                if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
-                    if !s.meta.cc.is_empty() && !want_cc.eq_ignore_ascii_case(&s.meta.cc) {
+                if let Some(flt) = f.filter(|f| f.country.is_some()) {
+                    if !s.meta.cc.is_empty() && !flt.matches_country(&s.meta.cc) {
                         continue;
                     }
                 }
@@ -1047,7 +1054,7 @@ impl World {
                                 };
                                 let mut entry_ok = allow_atype[ent_atype(&e)];
                                 let mut cc_ok: Option<bool> = None;
-                                if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
+                                if let Some(flt) = f.filter(|f| f.country.is_some()) {
                                     if entry_ok || (allow_houses && e.nnum > 0) {
                                         let cc = if e.adm != NONE {
                                             let cid = s.adm(e.adm).cc;
@@ -1055,7 +1062,7 @@ impl World {
                                         } else {
                                             s.meta.cc.as_str()
                                         };
-                                        let ok = want_cc.eq_ignore_ascii_case(cc);
+                                        let ok = flt.matches_country(cc);
                                         cc_ok = Some(ok);
                                         if !ok {
                                             entry_ok = false;
@@ -1182,15 +1189,224 @@ impl World {
     /// Photon's answer: a GeoJSON FeatureCollection with Photon's properties. Written straight into one string
     /// in fixed alphabetical key order (zero per-property heap allocations, byte-identical to `photon_json_tree`).
     pub fn photon_json(&self, hits: &[Hit], lang: &str) -> String {
-        self.photon_json_inner(hits, lang, None)
+        self.photon_json_inner(hits, lang, None, None)
     }
 
     /// Like `photon_json`, plus a `debug` diagnostic object inside each feature's `properties` (`&debug=1`, #43).
     pub fn photon_json_debug(&self, hits: &[Hit], lang: &str, p: &Query) -> String {
-        self.photon_json_inner(hits, lang, Some(p))
+        self.photon_json_inner(hits, lang, Some(p), None)
     }
 
-    fn photon_json_inner(&self, hits: &[Hit], lang: &str, debug_q: Option<&Query>) -> String {
+    /// Like `photon_json`, plus a compact `match` quality object inside each feature's `properties` (`&match=1`).
+    pub fn photon_json_match(&self, hits: &[Hit], lang: &str, p: &Query, debug: bool) -> String {
+        self.photon_json_inner(hits, lang, debug.then_some(p), Some(p))
+    }
+
+    /// Formats hits as Nominatim-compatible JSONv2 (array for `/search`, single object or error for `/reverse`).
+    pub fn nominatim_json(&self, hits: &[Hit], lang: &str, addressdetails: bool, single_object: bool) -> String {
+        if single_object && hits.is_empty() {
+            return r#"{"error":"Unable to geocode"}"#.to_string();
+        }
+        let mut out = String::with_capacity(256 + hits.len() * 480);
+        if !single_object {
+            out.push('[');
+        }
+        let mut buf = String::with_capacity(64);
+        let iter_len = if single_object { hits.len().min(1) } else { hits.len() };
+        for (n, h) in hits[..iter_len].iter().enumerate() {
+            let s = &self.shards[h.shard as usize];
+            let e = s.ent(h.ent);
+            let strs = s.strs();
+            let name_id = match lang {
+                "" => e.name,
+                "en" if e.name_en != NONE => e.name_en,
+                "en" => e.name,
+                other => s.lang_name(h.ent, other).unwrap_or(e.name),
+            };
+            let class = s.class(e.class);
+            let adm = (e.adm != NONE).then(|| s.adm(e.adm));
+            let is_house = h.is_street_house();
+            let hit_osm = if h.num != NONE {
+                s.num_osm_ent(&e, h.num)
+            } else if h.interp != 0 {
+                None
+            } else if e.osm_id > 0 {
+                Some((e.osm_type, e.osm_id))
+            } else {
+                None
+            };
+            let place_id: u64 = hit_osm
+                .map(|(_, oid)| oid)
+                .filter(|&id| id > 0)
+                .unwrap_or_else(|| ((h.shard as u64) << 40) | ((h.ent as u64) << 12) | ((h.num.min(4095)) as u64) | 1);
+            let lon = h.x as f64 / UNIT;
+            let lat = h.y as f64 / UNIT;
+            let category = if is_house {
+                "place".to_string()
+            } else if class.key != NONE {
+                strs.get(class.key, &mut buf).to_string()
+            } else {
+                "place".to_string()
+            };
+            let osm_val = if is_house {
+                "house".to_string()
+            } else if class.value != NONE {
+                strs.get(class.value, &mut buf).to_string()
+            } else {
+                ATYPE[ent_atype(&e)].to_string()
+            };
+            let addresstype = if is_house { "house" } else { ATYPE[ent_atype(&e)] };
+
+            let hn_val = if h.num != NONE {
+                s.num(&e, h.num).map(|(hn, _, _)| hn).unwrap_or_default()
+            } else if h.interp != 0 {
+                h.interp.to_string()
+            } else if e.hnr != NONE {
+                strs.get(e.hnr, &mut buf).to_string()
+            } else {
+                String::new()
+            };
+            let primary_name = if name_id != NONE { strs.get(name_id, &mut buf).to_string() } else { String::new() };
+            let road = if is_house {
+                primary_name.clone()
+            } else if e.street != NONE {
+                strs.get(e.street, &mut buf).to_string()
+            } else if e.kind == 1 {
+                primary_name.clone()
+            } else {
+                String::new()
+            };
+            let display_own_name = if is_house { String::new() } else { primary_name };
+            let postcode = if e.postcode != NONE { strs.get(e.postcode, &mut buf).to_string() } else { String::new() };
+            let (mut suburb, mut city, mut county, mut state, mut country, mut cc_lower) =
+                (String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
+            if let Some(ref a) = adm {
+                let d_id = s.adm_lang(e.adm, 1, lang).unwrap_or(a.district);
+                if d_id != NONE {
+                    suburb = strs.get(d_id, &mut buf).to_string();
+                } else {
+                    let l_id = s.adm_lang(e.adm, 4, lang).unwrap_or(a.locality);
+                    if l_id != NONE {
+                        suburb = strs.get(l_id, &mut buf).to_string();
+                    }
+                }
+                let ci_id = s.adm_lang(e.adm, 0, lang).unwrap_or(a.city);
+                if ci_id != NONE {
+                    city = strs.get(ci_id, &mut buf).to_string();
+                }
+                let co_id = s.adm_lang(e.adm, 2, lang).unwrap_or(a.county);
+                if co_id != NONE {
+                    county = strs.get(co_id, &mut buf).to_string();
+                }
+                let st_id = s.adm_lang(e.adm, 3, lang).unwrap_or(a.state);
+                if st_id != NONE {
+                    state = strs.get(st_id, &mut buf).to_string();
+                }
+                if a.cc != NONE {
+                    let cc = strs.get(a.cc, &mut buf).to_string();
+                    if !cc.is_empty() {
+                        if let Some(c) = s.meta.countries.get(&cc).and_then(|m| m.get(lang).or(m.get("name"))).filter(|c| !c.is_empty()) {
+                            country = c.clone();
+                        }
+                        cc_lower = cc.to_ascii_lowercase();
+                    }
+                }
+            }
+            if cc_lower.is_empty() && !s.meta.cc.is_empty() && s.meta.cc != "world" {
+                cc_lower = s.meta.cc.to_ascii_lowercase();
+            }
+
+            // Build Nominatim display_name
+            let mut parts: Vec<String> = Vec::with_capacity(8);
+            let mut push_part = |s: &str| {
+                if !s.is_empty() && parts.last().is_none_or(|prev| !prev.eq_ignore_ascii_case(s)) {
+                    parts.push(s.to_string());
+                }
+            };
+            if !display_own_name.is_empty() && !display_own_name.eq_ignore_ascii_case(&road) {
+                push_part(&display_own_name);
+            }
+            if !road.is_empty() && !hn_val.is_empty() {
+                push_part(&format!("{hn_val}, {road}"));
+            } else if !road.is_empty() {
+                push_part(&road);
+            } else if !hn_val.is_empty() {
+                push_part(&hn_val);
+            }
+            push_part(&suburb);
+            push_part(&city);
+            push_part(&county);
+            push_part(&state);
+            push_part(&postcode);
+            push_part(&country);
+            let display_name = parts.join(", ");
+
+            if n > 0 {
+                out.push(',');
+            }
+            let _ = write!(&mut out, "{{\"place_id\":{place_id}");
+            if let Some((ot, oid)) = hit_osm {
+                let ot_str = match ot {
+                    b'N' => "node",
+                    b'W' => "way",
+                    b'R' => "relation",
+                    _ => "node",
+                };
+                out.push_str(",\"osm_type\":");
+                push_str_json(&mut out, ot_str);
+                let _ = write!(&mut out, ",\"osm_id\":{oid}");
+            }
+            let _ = write!(&mut out, ",\"lat\":\"{lat:.7}\",\"lon\":\"{lon:.7}\",\"category\":");
+            push_str_json(&mut out, &category);
+            out.push_str(",\"type\":");
+            push_str_json(&mut out, &osm_val);
+            let _ = write!(&mut out, ",\"importance\":{:.5},\"addresstype\":", e.imp as f64 / 255.0);
+            push_str_json(&mut out, addresstype);
+            out.push_str(",\"name\":");
+            push_str_json(&mut out, if !display_own_name.is_empty() { &display_own_name } else { &road });
+            out.push_str(",\"display_name\":");
+            push_str_json(&mut out, &display_name);
+            if let (Some(x), true) = (e.ext, !is_house) {
+                // Photon extent is [west, north, east, south]; Nominatim boundingbox is [south, north, west, east] strings
+                let (w, n_lat, e_lon, s_lat) = (x[0] as f64 / UNIT, x[1] as f64 / UNIT, x[2] as f64 / UNIT, x[3] as f64 / UNIT);
+                let _ = write!(&mut out, ",\"boundingbox\":[\"{s_lat:.7}\",\"{n_lat:.7}\",\"{w:.7}\",\"{e_lon:.7}\"]");
+            }
+            if addressdetails {
+                out.push_str(",\"address\":{");
+                let mut afirst = true;
+                let mut put_a = |k: &str, v: &str| {
+                    if v.is_empty() {
+                        return;
+                    }
+                    if !afirst {
+                        out.push(',');
+                    }
+                    afirst = false;
+                    out.push('"');
+                    out.push_str(k);
+                    out.push_str("\":");
+                    push_str_json(&mut out, v);
+                };
+                put_a("house_number", &hn_val);
+                put_a("road", &road);
+                put_a("suburb", &suburb);
+                put_a("city", &city);
+                put_a("county", &county);
+                put_a("state", &state);
+                put_a("postcode", &postcode);
+                put_a("country", &country);
+                put_a("country_code", &cc_lower);
+                out.push('}');
+            }
+            out.push('}');
+        }
+        if !single_object {
+            out.push(']');
+        }
+        out
+    }
+
+    fn photon_json_inner(&self, hits: &[Hit], lang: &str, debug_q: Option<&Query>, match_q: Option<&Query>) -> String {
         let mut out = String::with_capacity(256 + hits.len() * 400);
         out.push_str("{\"features\":[");
         let mut buf = String::with_capacity(64);
@@ -1354,10 +1570,40 @@ impl World {
                 put_id(&mut out, &mut first, "street", e.street, &mut buf);
             }
             // 17. type
-            if is_house {
-                put_str(&mut out, &mut first, "type", "house");
-            } else {
-                put_str(&mut out, &mut first, "type", ATYPE[ent_atype(&e)]);
+            let atype_str = if is_house { "house" } else { ATYPE[ent_atype(&e)] };
+            put_str(&mut out, &mut first, "type", atype_str);
+            if let Some(mq) = match_q {
+                let level = if h.interp != 0 {
+                    "interpolated"
+                } else if is_house || e.hnr != NONE || atype_str == "house" {
+                    "house"
+                } else if e.kind == 1 {
+                    "street"
+                } else if atype_str == "postcode" {
+                    "postcode"
+                } else if e.kind == 0 {
+                    "locality"
+                } else {
+                    "poi"
+                };
+                let parsed = crate::text::parse_for(&mq.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
+                let exact_pc = if e.postcode != NONE && !parsed.nums.is_empty() {
+                    let norm_epc = crate::build::norm_num(strs.get(e.postcode, &mut buf));
+                    !norm_epc.is_empty() && parsed.nums.iter().any(|(qn, d)| (*d == 0 || *d >= 4) && qn == &norm_epc)
+                } else {
+                    false
+                };
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                let _ = write!(
+                    &mut out,
+                    "\"match\":{{\"level\":\"{level}\",\"interpolated\":{},\"exact_postcode\":{},\"score\":{:.3}}}",
+                    h.interp != 0,
+                    exact_pc,
+                    h.score
+                );
             }
             if let Some(q) = debug_q {
                 let d = search::explain_hit(s, q, h);
@@ -1549,6 +1795,17 @@ impl Filter {
     pub fn is_empty(&self) -> bool {
         self.include.is_empty() && self.exclude.is_empty() && self.layers.is_empty() && self.country.is_none()
     }
+    /// Whether ISO country code `cc` passes this filter (supports single `"at"` or comma-separated `"at,de,fr"`).
+    #[inline]
+    pub fn matches_country(&self, cc: &str) -> bool {
+        let Some(want) = self.country.as_deref() else {
+            return true;
+        };
+        if !want.contains(',') {
+            return cc.eq_ignore_ascii_case(want);
+        }
+        want.split(',').any(|c| !c.is_empty() && cc.eq_ignore_ascii_case(c))
+    }
     /// Whether `layer=address` (every house number within radius, excluding POIs/streets) is requested.
     pub fn has_address_layer(&self) -> bool {
         self.layers.iter().any(|l| l == "address")
@@ -1588,7 +1845,7 @@ impl World {
             }
         }
         let strs = s.strs();
-        if let Some(want_cc) = f.country.as_deref() {
+        if f.country.is_some() {
             let mut ccbuf = String::new();
             let cc = if e.adm != NONE {
                 let cid = s.adm(e.adm).cc;
@@ -1596,7 +1853,7 @@ impl World {
             } else {
                 s.meta.cc.as_str()
             };
-            if !want_cc.eq_ignore_ascii_case(cc) {
+            if !f.matches_country(cc) {
                 return false;
             }
         }

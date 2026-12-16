@@ -1668,10 +1668,43 @@ impl Builder {
         let adm_ids = words.ids(&adm_items.iter().map(|e| (&e.texts[..], &e.hash[..])).collect::<Vec<_>>());
         let class_items: Vec<ListWords> = classes.iter().map(|&(k, v)| class_words_of(strs.get(k), strs.get(v), langs)).collect();
         let class_ids = words.ids(&class_items.iter().map(|e| (&e.texts[..], &e.hash[..])).collect::<Vec<_>>());
+        // Synthetic postcode tokens (`\x1f<norm_pc>`) in the shard dictionary so postcode-qualified queries
+        // can intersect a postcode's entries directly without changing the binary shard format.
+        let mut pc_map: HashMap<String, usize> = HashMap::new();
+        let mut pc_texts: Vec<String> = Vec::new();
+        let mut pc_hashes: Vec<u64> = Vec::new();
+        let mut entry_pc_idx: Vec<u32> = vec![NONE; n];
+        for (i, d) in drafts.iter().enumerate() {
+            if d.postcode != 0 {
+                let norm = norm_num(strs.get(d.postcode));
+                if norm.len() >= 3 && norm.len() <= 16 {
+                    let idx = if let Some(&existing) = pc_map.get(&norm) {
+                        existing
+                    } else {
+                        let key = format!("\x1f{norm}");
+                        let h = word_hash(&key);
+                        let idx = pc_texts.len();
+                        pc_texts.push(key);
+                        pc_hashes.push(h);
+                        pc_map.insert(norm, idx);
+                        idx
+                    };
+                    entry_pc_idx[i] = idx as u32;
+                }
+            }
+        }
+        drop(pc_map);
+        let pc_ids = if pc_texts.is_empty() {
+            Vec::new()
+        } else {
+            words.ids(&[(&pc_texts[..], &pc_hashes[..])])
+        };
+        drop((pc_texts, pc_hashes));
         // the dictionary sorted (words that begin alike are one range), numbers rewritten
         let (dict, final_id) = words.finish();
         let n_words = dict.len();
         let fin = |t: u32| final_id[(t & 7) as usize][(t >> 3) as usize];
+        let pc_word_ids: Vec<u32> = pc_ids.into_iter().map(fin).collect();
         std::thread::scope(|sc| {
             let piece = tok.len().div_ceil(par).max(1 << 16);
             for part in tok.chunks_mut(piece) {
@@ -1694,7 +1727,7 @@ impl Builder {
         }
         drop((adm_parts, class_items, adm_ids, class_ids, final_id));
 
-        // ---- postings: an entry is listed under its names, its extras, its street's words and what its kind is called
+        // ---- postings: an entry is listed under its names, its extras, its street's words, its kind, and its postcode
         let mut post_at = vec![0u32; n_words + 1];
         let each_word = |i: usize, f: &mut dyn FnMut(u32)| {
             for &t in &tok[tok_at[i] as usize..tok_at[i + 1] as usize] {
@@ -1702,6 +1735,10 @@ impl Builder {
             }
             for &t in &class_words[drafts[i].class as usize] {
                 f(t);
+            }
+            let pc = entry_pc_idx[i];
+            if pc != NONE {
+                f(pc_word_ids[pc as usize]);
             }
         };
         for i in 0..n {
@@ -1876,25 +1913,38 @@ impl Builder {
                 let blocks = format::write_front_coded(&mut w, &dict)?;
                 w.end();
                 w.section_u32(Sec::DictBlocks, &blocks)?;
-                // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes)
+                // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes; synthetic `\x1f` postcode
+                // tokens get zero mask/pairs/len so fuzzy typo scans skip them in O(1))
                 if v4 && rev >= 2 {
-                    let mut masks: Vec<u32> = dict.iter().map(|d| text::fold_mask(text::mask(d))).collect();
+                    let mut masks: Vec<u32> = dict
+                        .iter()
+                        .map(|d| if d.starts_with('\x1f') { 0 } else { text::fold_mask(text::mask(d)) })
+                        .collect();
                     if masks.len() % 2 == 1 {
                         masks.push(0);
                     }
                     w.section_u32(Sec::DictMask, &masks)?;
                 } else {
-                    let masks: Vec<u64> = dict.iter().map(|d| text::mask(d)).collect();
+                    let masks: Vec<u64> = dict
+                        .iter()
+                        .map(|d| if d.starts_with('\x1f') { 0 } else { text::mask(d) })
+                        .collect();
                     w.section_u64(Sec::DictMask, &masks)?;
                 }
                 if opts.word_pairs {
-                    let pairs: Vec<u64> = dict.iter().map(|d| text::pairs(d)).collect();
+                    let pairs: Vec<u64> = dict
+                        .iter()
+                        .map(|d| if d.starts_with('\x1f') { 0 } else { text::pairs(d) })
+                        .collect();
                     w.section_u64(Sec::DictPairs, &pairs)?;
                     drop(pairs);
                 } else {
                     w.section_u64(Sec::DictPairs, &[])?;
                 }
-                let lens: Vec<u8> = dict.iter().map(|d| d.chars().count().min(255) as u8).collect();
+                let lens: Vec<u8> = dict
+                    .iter()
+                    .map(|d| if d.starts_with('\x1f') { 0 } else { d.chars().count().min(255) as u8 })
+                    .collect();
                 w.section(Sec::DictLen, &lens)?;
                 Ok(w)
             }),
@@ -2424,6 +2474,10 @@ impl Builder {
                     let cut = |s: &str| s.char_indices().nth(k).map(|(i, _)| i).or((s.chars().count() == k).then_some(s.len()));
                     let mut i = 0;
                     while i < n_words {
+                        if dict[i].starts_with('\x1f') {
+                            i += 1;
+                            continue;
+                        }
                         let Some(end) = cut(&dict[i]) else {
                             i += 1;
                             continue;
@@ -2614,8 +2668,10 @@ impl Builder {
                     };
                     for wd in &dict {
                         set_word(0, wd.as_bytes());
-                        if let Some(p3) = format::prefix3(wd) {
-                            set_word(1, p3.as_bytes());
+                        if !wd.starts_with('\x1f') {
+                            if let Some(p3) = format::prefix3(wd) {
+                                set_word(1, p3.as_bytes());
+                            }
                         }
                     }
                 }

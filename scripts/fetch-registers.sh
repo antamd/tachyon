@@ -8,7 +8,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|lu|all> [...]" >&2
+  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|lu|all|overture:CC[,CC...]> [...]" >&2
   echo "See docs/registers.md for additional national portals and Overture Maps export instructions." >&2
   exit 2
 fi
@@ -159,6 +159,54 @@ sys.exit("No CSV resource found in Luxembourg BD-Adresses metadata")
   echo "Saved $OUT/lu.csv.gz"
 }
 
+fetch_overture() {
+  local raw_ccs="$1"
+  local ccs
+  ccs=$(printf '%s' "$raw_ccs" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
+  if ! printf '%s' "$ccs" | grep -Eq '^[A-Z]{2}(,[A-Z]{2})*$'; then
+    echo "Error: overture target expects comma-separated 2-letter ISO codes (e.g. overture:NL,DK,NO)" >&2
+    return 2
+  fi
+  if ! command -v duckdb >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1; then
+    echo "Error: overture export requires duckdb and zstd on PATH" >&2
+    return 1
+  fi
+  local release="${OVERTURE_RELEASE:-}"
+  if [ -z "$release" ]; then
+    release=$(curl -fsSL -A "$UA" --max-time 20 "https://stac.overturemaps.org/catalog.json" \
+      | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("latest", ""))')
+  fi
+  if ! printf '%s' "$release" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'; then
+    echo "Error: set OVERTURE_RELEASE (e.g. 2026-11-18.0) or check network access to stac.overturemaps.org" >&2
+    return 1
+  fi
+  local sql_list
+  sql_list=$(printf '%s' "$ccs" | sed "s/,/','/g")
+  local out_file="$OUT/overture.ndjson.zst"
+  echo "Exporting Overture Maps Addresses ($release) for $ccs to $out_file..."
+  duckdb -c "
+    INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';
+    COPY (
+      SELECT json_object(
+        'type', 'Feature',
+        'geometry', json_object('type', 'Point', 'coordinates', [ST_X(geometry), ST_Y(geometry)]),
+        'properties', json_object(
+          'country', country,
+          'street', street,
+          'number', number,
+          'postcode', postcode,
+          'address_levels', address_levels,
+          'sources', sources
+        )
+      ) AS line
+      FROM read_parquet('s3://overturemaps-us-west-2/release/${release}/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
+      WHERE country IN ('${sql_list}')
+    ) TO '/dev/stdout' (FORMAT CSV, HEADER false, QUOTE '')
+  " | zstd -T4 -3 -o "${out_file}.tmp"
+  mv "${out_file}.tmp" "$out_file"
+  echo "Saved $out_file"
+}
+
 for target in "$@"; do
   case "$target" in
     at) fetch_at ;;
@@ -167,6 +215,7 @@ for target in "$@"; do
     cz) fetch_cz ;;
     fr) fetch_fr ;;
     lu) fetch_lu ;;
+    overture:*) fetch_overture "${target#overture:}" ;;
     all)
       fetch_at
       fetch_be
@@ -176,7 +225,7 @@ for target in "$@"; do
       fetch_lu
       ;;
     *)
-      echo "Unknown register target: $target (direct flat-file presets: at, be, ch, cz, fr, lu, all; see docs/registers.md for Overture Maps and other national portals)" >&2
+      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, lu, all, overture:CC[,CC...]; see docs/registers.md)" >&2
       exit 2
       ;;
   esac
