@@ -2020,6 +2020,7 @@ fn run(
         // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
         // same first two digits)
         let (mut area_named, mut in_area) = (false, false);
+        let (mut exact_pc, mut same_sector_pc) = (false, false);
         // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
         // candidates that have none of those fields according to their hot row)
         if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr()) {
@@ -2082,6 +2083,7 @@ fn run(
             }
             if !postcode.is_empty() && postcode == q.as_str() {
                 score += 1.5;
+                exact_pc = true;
                 (area_named, in_area) = (true, true);
                 continue;
             }
@@ -2193,7 +2195,12 @@ fn run(
                         continue;
                     }
                     if postcode.len() == q.len() {
-                        let same_region = postcode.len() >= 2 && postcode.get(..2) == q.get(..2);
+                        let same_region = postcode.len() >= 2 && postcode.as_bytes()[..2] == q.as_bytes()[..2];
+                        if postcode.len() >= 4
+                            && postcode.as_bytes()[..postcode.len() - 1] == q.as_bytes()[..q.len() - 1]
+                        {
+                            same_sector_pc = true;
+                        }
                         in_area |= same_region;
                         score -= if same_region { 0.8 } else { 1.5 };
                         continue;
@@ -2215,6 +2222,13 @@ fn run(
             }
         }
         let is_house = num != NONE || interp != 0;
+        // A street crossing a sub-postcode line inside the same town (e.g. 4800 Verviers / 4802 Heusy): when an
+        // exact house number matched on a non-typo street and the queried town matched `adm_near`, soften the
+        // adjacent-sector postcode penalty so the exact house beats a houseless street segment in the neighbouring
+        // sub-postcode (an entry with both exact postcode and exact house still wins by a wide margin).
+        if same_sector_pc && !exact_pc && num != NONE && !street_typo && place_hits > 0 {
+            score += 0.7;
+        }
         if has_filter {
             let kept = if is_house { allow_houses && cc_ok } else { entry_ok };
             if !kept {

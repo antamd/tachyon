@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.2 (2026-12-16)
+
+Adds build-time value filtering (`#56`, thanks @heldchen), fixes Windows `mmap` builds (`#54`, thanks @weiserhase), fixes Japanese prefecture address ranking (`without_words` merge), fixes French postal street abbreviations and adjacent sub-postcode house ranking (`#59`, thanks @Danferno), and updates README, `docs/benchmark.md`, and reproducible Typst graphics (`#52`, `#53`, thanks @weiserhase) with full `v4 rev 2` planet benchmarks. 100% compatible with existing `v3` and `v4` shards; search improvements take effect immediately without rebuilding.
+
+### Added
+- **Build-time value allowlists and exclusion lists (`#55`, `#56`, `src/value_filter.rs`, `src/main.rs`, `docs/pipeline.md`, thanks @heldchen):** Repeatable `--allow-values <cc>:<key>:<value>:<field>=<file>` and `--exclude-values <cc>:<key>:<value>:<field>=<file>` options across `--dump`, `--pbf`, and `--txt` (including `--world`), supporting `name`, `postcode`, `city`, and `street` with exact string matching, allowlist union, exclude precedence, and per-scope atomic counters (zero overhead when unused).
+
+### Fixed
+- **French postal street abbreviations (`#59`, `src/text.rs`):** Expand French postal/AFNOR street abbreviations (`all -> allee`, `sq -> square`, `res -> residence`, `pass -> passage`, `crs -> cours`, `prom -> promenade`, `esp -> esplanade`, `rle -> ruelle`, `sent -> sentier`) at query time alongside literal tokens so queries like `all du merisier 88 93600 aulnay sous bois france` resolve directly to the house without rebuilding shards and without breaking literal words (such as English `All Saints` on bilingual `ca` shards).
+- **Adjacent sub-postcode house ranking inside the same town (`#59`, `src/search.rs`):** When a street crosses a sub-postcode line inside the same municipality (such as Belgian `4802 Heusy` vs `4800 Verviers, Heusy`), an exact house number on a non-typo street whose town matched `adm_near` and whose postcode shares the same `len - 1` prefix (`480x`) now softens the adjacent-sector penalty (`-0.8 -> -0.1`) so the exact house beats a houseless street segment in the neighbouring sub-postcode, while exact postcode + house still wins clearly and non-adjacent postcodes stay untouched.
+- **CJK prefecture addresses no longer overwritten by `without_words` (`4a349d8`, `src/search.rs`):** Merge `without_words` fallback hits with primary `run()` hits instead of discarding stronger matches, and skip redundant fallback runs on CJK n-gram queries when primary search already produced hits (lifting sealed Japan `address/with prefecture` back from `25/99` to `96/99` and overall Japan sealed accuracy to `92.6 %`).
+- **Windows build fix (`#54`, `src/format.rs`, thanks @weiserhase):** Gate `memmap2::Advice::WillNeed` behind `#[cfg(unix)]` so Windows builds succeed cleanly.
+
+### Docs & Dependencies
+- **Format `v4` benchmarks & Typst graphics (`#52`, `#53`, `README.md`, `docs/benchmark.md`, `docs/img/src/`):** Added reproducible Typst/CeTZ diagram sources (`figures.toml`, `scripts/render-graphics.py`) and updated all figures with full `v4 rev 2` planet benchmarks (`9.51 GiB` / `9.6x` smaller than Photon, `3,625 req/s` on 8 GB RAM, `757 req/s` on 2 GB RAM, `0.69 ms` p50 at 1,000 req/s, `3.0 s` 8 GB cold start ready, 20,292 sealed queries: AT `93.7 %`, DE `93.0 %`, GR `94.0 %`, JP `92.6 %`).
+- **Dependencies & CI (`#57`, `#58`):** Updated `zstd` to `0.14.5` (`zstd-safe 8.4.0`) and bumped SHA-pinned GitHub Actions (`codeql-action` `v4.39.6`, `upload-artifact` `v7.0.2`, `download-artifact` `v8.0.2`).
+
+### Verification
+- **Tests & Clippy:** `134/134` tests passing (`63` lib + `67` roundtrip + `4` value_filters, including `cjk_prefecture_address_not_overwritten_by_without_words` and `french_postal_abbr_and_adjacent_subpostcode_house_ranking`), `cargo clippy --all-targets --all-features --locked -- -D warnings` clean.
+- **Sealed accuracy (`idx-v4/world`, 20,292 queries):** Zero regressions (`AT 4,887/5,216` MRR `0.9494`, `DE 4,846/5,210` MRR `0.9410`, `GR 4,302/4,575` MRR `0.9563`, `JP 4,901/5,291` MRR `0.9406`).
+
 ## 0.2.1 (2026-12-13)
 
 Improves POI and landmark ranking for long prefixes, multilingual/Wikidata landmarks, and same-name accessories (`#51`, thanks @weiserhase). 100% compatible with existing `v3` and `v4` shards; search-side improvements take effect immediately and build-side `landmark_importance` applies on the next shard build.

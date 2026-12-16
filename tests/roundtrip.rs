@@ -5500,3 +5500,232 @@ fn cjk_prefecture_address_not_overwritten_by_without_words() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn french_postal_abbr_and_adjacent_subpostcode_house_ranking() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon_issue59_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // FR shard: "all du merisier 88 93600 aulnay sous bois france" must resolve to "Allée du Merisier 88"
+    let mut b_fr = Builder::new("fr", text::country_langs("fr"));
+    b_fr.add(&Place {
+        osm_type: b'W',
+        osm_id: 6001,
+        kind: Kind::Street,
+        names: vec!["Allée du Merisier".into()],
+        city: "Aulnay-sous-Bois".into(),
+        postcode: "93600".into(),
+        lon: 2.495,
+        lat: 48.951,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b_fr.add(&Place {
+        osm_type: b'N',
+        osm_id: 6002,
+        kind: Kind::House,
+        street: "Allée du Merisier".into(),
+        housenumber: "88".into(),
+        city: "Aulnay-sous-Bois".into(),
+        postcode: "93600".into(),
+        lon: 2.495,
+        lat: 48.951,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b_fr.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    // Bilingual CA shard (EN | FR): literal English "All Saints" must still match cleanly
+    let mut b_ca = Builder::new("ca", text::country_langs("ca"));
+    b_ca.add(&Place {
+        osm_type: b'N',
+        osm_id: 6101,
+        kind: Kind::Poi,
+        names: vec!["All Saints Church".into()],
+        city: "Ottawa".into(),
+        postcode: "K1N 7Y6".into(),
+        lon: -75.68,
+        lat: 45.43,
+        importance: 0.25,
+        key: "amenity".into(),
+        value: "place_of_worship".into(),
+        cc: "ca".into(),
+        ..Default::default()
+    });
+    b_ca.finish(&dir.join("ca.idx"), "test").unwrap();
+
+    // BE shard: street crossing sub-postcode line (4802 Heusy vs 4800 Verviers, Heusy) + non-adjacent guard (9940 vs 9032)
+    let mut b_be = Builder::new("be", text::country_langs("be"));
+    b_be.add(&Place {
+        osm_type: b'W',
+        osm_id: 6201,
+        kind: Kind::Street,
+        names: vec!["Avenue des Tilleuls".into()],
+        city: "Heusy".into(),
+        district: "Heusy".into(),
+        county: "Verviers".into(),
+        postcode: "4802".into(),
+        lon: 5.861,
+        lat: 50.578,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.add(&Place {
+        osm_type: b'N',
+        osm_id: 6202,
+        kind: Kind::House,
+        street: "Avenue des Tilleuls".into(),
+        housenumber: "18".into(),
+        city: "Heusy".into(),
+        district: "Heusy".into(),
+        county: "Verviers".into(),
+        postcode: "4802".into(),
+        lon: 5.861,
+        lat: 50.578,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.add(&Place {
+        osm_type: b'W',
+        osm_id: 6203,
+        kind: Kind::Street,
+        names: vec!["Avenue des Tilleuls".into()],
+        city: "Verviers".into(),
+        district: "Heusy".into(),
+        county: "Verviers".into(),
+        postcode: "4800".into(),
+        lon: 5.862,
+        lat: 50.578,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.add(&Place {
+        osm_type: b'N',
+        osm_id: 6204,
+        kind: Kind::House,
+        street: "Avenue des Tilleuls".into(),
+        housenumber: "22".into(),
+        city: "Verviers".into(),
+        district: "Heusy".into(),
+        county: "Verviers".into(),
+        postcode: "4800".into(),
+        lon: 5.862,
+        lat: 50.578,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    // Non-adjacent postcode guard: unmapped house 48 in 9940 Evergem must NOT jump to 9032 Gent
+    b_be.add(&Place {
+        osm_type: b'W',
+        osm_id: 6301,
+        kind: Kind::Street,
+        names: vec!["Spoorwegstraat".into()],
+        city: "Evergem".into(),
+        postcode: "9940".into(),
+        lon: 3.706,
+        lat: 51.107,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.add(&Place {
+        osm_type: b'N',
+        osm_id: 6302,
+        kind: Kind::House,
+        street: "Spoorwegstraat".into(),
+        housenumber: "46".into(),
+        city: "Evergem".into(),
+        postcode: "9940".into(),
+        lon: 3.706,
+        lat: 51.107,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.add(&Place {
+        osm_type: b'W',
+        osm_id: 6303,
+        kind: Kind::Street,
+        names: vec!["Spoorwegstraat".into()],
+        city: "Gent".into(),
+        postcode: "9032".into(),
+        lon: 3.71,
+        lat: 51.09,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.add(&Place {
+        osm_type: b'N',
+        osm_id: 6304,
+        kind: Kind::House,
+        street: "Spoorwegstraat".into(),
+        housenumber: "48".into(),
+        city: "Gent".into(),
+        postcode: "9032".into(),
+        lon: 3.71,
+        lat: 51.09,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "be".into(),
+        ..Default::default()
+    });
+    b_be.finish(&dir.join("be.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+
+    // Case 2: French "all" abbreviation expands to "allee" without rebuilding
+    let hits = w.search(&Query { q: "all du merisier 88 93600 aulnay sous bois".into(), limit: 5, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Allée du Merisier"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("88"), "{v}");
+
+    // Bilingual CA shard: literal "All Saints Church" stays intact
+    let hits_ca = w.search(&Query { q: "All Saints Church Ottawa".into(), limit: 3, typos: true, ..Default::default() });
+    let v_ca: serde_json::Value = serde_json::from_str(&w.photon_json(&hits_ca, "en")).unwrap();
+    assert_eq!(v_ca["features"][0]["properties"]["name"].as_str(), Some("All Saints Church"), "{v_ca}");
+
+    // Case 3: both query orders resolve to house 22 across the 4802/4800 sub-postcode boundary inside Verviers
+    for q in ["avenue des tilleuls 22 4802 verviers", "4802 verviers avenue des tilleuls 22"] {
+        let h = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let vb: serde_json::Value = serde_json::from_str(&w.photon_json(&h, "fr")).unwrap();
+        assert_eq!(vb["features"][0]["properties"]["street"].as_str(), Some("Avenue des Tilleuls"), "{q}: {vb}");
+        assert_eq!(vb["features"][0]["properties"]["housenumber"].as_str(), Some("22"), "{q}: {vb}");
+    }
+
+    // Exact postcode + house still wins cleanly
+    let h18 = w.search(&Query { q: "avenue des tilleuls 18 4802 heusy".into(), limit: 5, typos: true, ..Default::default() });
+    let v18: serde_json::Value = serde_json::from_str(&w.photon_json(&h18, "fr")).unwrap();
+    assert_eq!(v18["features"][0]["properties"]["housenumber"].as_str(), Some("18"), "{v18}");
+    assert_eq!(v18["features"][0]["properties"]["postcode"].as_str(), Some("4802"), "{v18}");
+
+    // Case 1 guard: unmapped house 48 in 9940 Evergem stays on 9940 street, never jumps to 9032 Gent
+    let h48 = w.search(&Query { q: "spoorwegstraat 48 9940".into(), limit: 5, typos: true, ..Default::default() });
+    let v48: serde_json::Value = serde_json::from_str(&w.photon_json(&h48, "nl")).unwrap();
+    assert_eq!(v48["features"][0]["properties"]["postcode"].as_str(), Some("9940"), "{v48}");
+    assert_eq!(v48["features"][0]["properties"]["city"].as_str(), Some("Evergem"), "{v48}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

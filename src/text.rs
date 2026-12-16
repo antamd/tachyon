@@ -329,6 +329,26 @@ pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
             }
         }
     }
+    // French postal/AFNOR street abbreviations that can also appear as ordinary words (e.g. English "all"/"pass"
+    // on bilingual CA shards or English-named POIs in FR/BE): expand at query time alongside the literal token so
+    // existing shards work without rebuilding and literal words stay intact.
+    if langs & FR != 0 && w.len() <= 4 {
+        let alt = match w {
+            "all" => Some("allee"),
+            "sq" => Some("square"),
+            "res" => Some("residence"),
+            "pass" => Some("passage"),
+            "crs" => Some("cours"),
+            "prom" => Some("promenade"),
+            "esp" => Some("esplanade"),
+            "rle" => Some("ruelle"),
+            "sent" => Some("sentier"),
+            _ => None,
+        };
+        if alt.is_some() {
+            return alt;
+        }
+    }
     None
 }
 const ABBR_FR: &[(&str, &str)] = &[
