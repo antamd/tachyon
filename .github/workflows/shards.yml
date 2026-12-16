@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       countries:
-        description: "Comma-separated ISO country codes (e.g. at,de,ch). Leave empty to build the entire planet + world.idx."
+        description: "Comma-separated ISO country codes (e.g. at,be,ch,cz,fr,lu). Leave empty to build the entire planet + world.idx."
         required: false
         default: ""
         type: string
-      include_bev:
-        description: "Enrich Austria (at.idx) with the official Austrian BEV address register (CC BY 4.0)"
+      include_registers:
+        description: "Enrich AT, BE, CH, CZ, FR, LU shards with official open national address registers"
         required: false
         default: true
         type: boolean
@@ -29,9 +29,9 @@ env:
   ORAS_SHA256: "d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1"
   PLANET_URL: "https://download1.graphhopper.com/public/photon-dump-planet-1.0-latest.jsonl.zst"
   AT_URL: "https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst"
-  BEV_URL: "https://data.bev.gv.at/download/Adressregister/Adresse_Relationale_Tabellen_Stichtagsdaten.zip"
   NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
   UA: "tachyon-shards-builder/1.0 (+https://github.com/marselnenaj/tachyon)"
+  REGISTER_COUNTRIES: "at be ch cz fr lu"
 
 jobs:
   build-and-publish:
@@ -42,9 +42,14 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.0.2
+        with:
+          sparse-checkout: |
+            scripts/fetch-registers.sh
+
       - name: Free runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
           df -h
 
       - name: Install tools (zstd, oras)
@@ -75,7 +80,8 @@ jobs:
       - name: Validate inputs and build shards
         env:
           COUNTRIES: ${{ inputs.countries }}
-          INCLUDE_BEV: ${{ inputs.include_bev }}
+          INCLUDE_REGISTERS: ${{ inputs.include_registers }}
+          TACHYON_UA: ${{ env.UA }}
         run: |
           set -euo pipefail
           COUNTRIES=$(printf '%s' "${COUNTRIES:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
@@ -85,29 +91,25 @@ jobs:
               exit 1
             fi
           fi
-          mkdir -p shards
+          mkdir -p shards registers
 
-          # Optional Austrian BEV address register when building Austria or the full planet
-          BEV_DIR=""
-          WANTS_AT=0
-          if [ -z "$COUNTRIES" ] || printf ',%s,' "$COUNTRIES" | grep -q ',at,'; then
-            WANTS_AT=1
-          fi
-          if [ "$WANTS_AT" = "1" ] && [ "${INCLUDE_BEV:-true}" != "false" ]; then
-            echo "Downloading Austrian BEV address register..."
-            if curl -fsSL -A "$UA" --retry 3 --retry-delay 15 --max-time 600 "$BEV_URL" -o bev.zip; then
-              mkdir -p bev
-              unzip -q -o bev.zip -d bev
-              rm -f bev.zip
-              if [ -f bev/ADRESSE.csv ] && [ -f bev/STRASSE.csv ] && [ -f bev/GEMEINDE.csv ]; then
-                BEV_DIR="$PWD/bev"
-              else
-                echo "Warning: BEV archive missing expected CSVs, continuing with OSM only"
-                rm -rf bev
+          # Fetch official open national address registers for matching countries (best-effort per country)
+          LOADED_REGS=""
+          if [ "${INCLUDE_REGISTERS:-true}" != "false" ]; then
+            for reg in $REGISTER_COUNTRIES; do
+              if [ -z "$COUNTRIES" ] || printf ',%s,' "$COUNTRIES" | grep -q ",${reg},"; then
+                if bash scripts/fetch-registers.sh registers "$reg"; then
+                  LOADED_REGS="${LOADED_REGS} ${reg}"
+                else
+                  echo "Warning: ${reg} register download failed, continuing with OSM only for ${reg}" >&2
+                fi
               fi
-            else
-              echo "Warning: BEV download failed, continuing with OSM only"
-            fi
+            done
+          fi
+          echo "Loaded registers:${LOADED_REGS:- none}"
+          REG_ARGS=()
+          if [ -n "$LOADED_REGS" ]; then
+            REG_ARGS=(--register-dir registers)
           fi
 
           download_resumable() {
@@ -127,39 +129,21 @@ jobs:
           if [ "$COUNTRIES" = "at" ]; then
             echo "Downloading Austria extract..."
             download_resumable "$AT_URL" at.jsonl.zst
-            if [ -n "$BEV_DIR" ]; then
-              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --register-at "$BEV_DIR" --out shards
-            else
-              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --out shards
-            fi
+            tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards
             rm -f at.jsonl.zst
           elif [ -n "$COUNTRIES" ]; then
             echo "Downloading planet dump for countries: $COUNTRIES..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
-            tachyon build --dump planet.jsonl.zst --only "$COUNTRIES" --name-langs "$NAME_LANGS" --out shards
+            tachyon build --dump planet.jsonl.zst --only "$COUNTRIES" --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards
             rm -f planet.jsonl.zst
-            if [ "$WANTS_AT" = "1" ] && [ -n "$BEV_DIR" ]; then
-              echo "Rebuilding at.idx with Austrian BEV register..."
-              rm -f shards/at.idx shards/at.*.idx
-              download_resumable "$AT_URL" at.jsonl.zst
-              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --register-at "$BEV_DIR" --out shards
-              rm -f at.jsonl.zst
-            fi
           else
             echo "Downloading full planet dump..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
             echo "Building full planet shards + world.idx..."
-            tachyon build --dump planet.jsonl.zst --name-langs "$NAME_LANGS" --out shards --world
+            tachyon build --dump planet.jsonl.zst --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards --world
             rm -f planet.jsonl.zst
-            if [ -n "$BEV_DIR" ]; then
-              echo "Rebuilding at.idx with Austrian BEV register..."
-              rm -f shards/at.idx shards/at.*.idx
-              download_resumable "$AT_URL" at.jsonl.zst
-              tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" --register-at "$BEV_DIR" --out shards
-              rm -f at.jsonl.zst
-            fi
           fi
-          rm -rf bev
+          rm -rf registers
 
           # Smoke-check built shards before publishing
           COUNT=$(find shards -maxdepth 1 -name '*.idx' | wc -l)
@@ -175,6 +159,15 @@ jobs:
           fi
           if [ -f shards/at.idx ]; then
             tachyon query --data shards/at.idx --limit 1 --json "Stephansplatz Wien" | grep -q "Stephansplatz"
+          fi
+          if [ -f shards/fr.idx ]; then
+            tachyon query --data shards/fr.idx --limit 1 --json "r saint dominique 145 75007 paris" | grep -q "145"
+          fi
+          if [ -f shards/ch.idx ]; then
+            tachyon query --data shards/ch.idx --limit 1 --json "Bahnhofstrasse 1 8001 Zurich" | grep -q "Bahnhofstrasse"
+          fi
+          if [ -f shards/be.idx ]; then
+            tachyon query --data shards/be.idx --limit 1 --json "Avenue des Tilleuls 22 4802 Verviers" | grep -q "22"
           fi
 
       - name: Push shards to GHCR via ORAS
@@ -199,6 +192,11 @@ jobs:
           - Places, streets, and objects: (c) OpenStreetMap contributors, ODbL 1.0 (https://www.openstreetmap.org/copyright).
           - Weekly Photon JSON exports: GraphHopper (https://download1.graphhopper.com/public/).
           - Austria (at.idx) additionally incorporates: (c) Oesterreichisches Adressregister, BEV (https://www.bev.gv.at), CC BY 4.0.
+          - Belgium (be.idx) additionally incorporates: BeST Address, BOSA / Regions of Belgium (https://opendata.bosa.be), Open Data / CC0.
+          - Switzerland (ch.idx) additionally incorporates: Amtliches Gebaeudeadressverzeichnis, swisstopo (https://www.swisstopo.admin.ch), Open Data.
+          - Czechia (cz.idx) additionally incorporates: RUIAN Address Register, CUZK (https://vdp.cuzk.cz), Open Data.
+          - France (fr.idx) additionally incorporates: Base Adresse Nationale (BAN), IGN / Etalab (https://adresse.data.gouv.fr), Licence Ouverte / Etalab 2.0.
+          - Luxembourg (lu.idx) additionally incorporates: BD-Adresses (CACLR), ACT Luxembourg (https://data.public.lu), CC0.
           EOF
 
           # Collect unique shard groups (e.g. at, de, us, world)

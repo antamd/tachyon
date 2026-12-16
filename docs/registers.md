@@ -91,9 +91,9 @@ duckdb -c "
 | **NZ** | Toitu Te Whenua LINZ NZ Street Addresses | 2.3M | CSV (WGS84 or WKT `POINT`), NZGD2000 | CC BY 4.0 | https://data.linz.govt.nz |
 | **CZ** | CUZK RUIAN Adresni mista | 2.9M | CSV, S-JTSK `EPSG:5514` / WGS84 | Open Data | https://vdp.cuzk.cz |
 | **PL** | GUGiK PRG (Panstwowy Rejestr Granic) | 8.5M | CSV / GeoJSON, PUWG 1992 `EPSG:2180` / WGS84 | Open Data | https://www.geoportal.gov.pl |
-| **BE** | BeST Address (Flanders / Wallonia / Brussels) | 4.8M | OpenAddresses / Overture CSV / GeoJSON | Open Data / CC0 | https://opendata.bosa.be |
-| **LU** | ACT Registre National des Localites et des Rues (CACLR) | 0.2M | CSV / GeoJSON, WGS84 | CC0 | https://data.public.lu |
+| **BE** | BeST Address (Flanders / Wallonia / Brussels) | 4.8M | Trilingual CSV (`streetname_nl/fr/de`, WGS84) | Open Data / CC0 | https://opendata.bosa.be |
+| **LU** | ACT BD-Adresses (CACLR) | 0.2M | CSV (`;`, WGS84 `lon_wgs84`/`lat_wgs84`) | CC0 | https://data.public.lu |
 | **EE / LV / LT / FI / SE** | National Cadastral Address Registers (Maa-amet ADS, VZD, RC, MML, Lantmateriet) | 12M+ | CSV / GeoJSON via national portals or Overture Maps | CC0 / CC BY 4.0 | National Open Data Portals |
 | **ES / IT / BR / PT** | CartoCiudad (IGN), ANNCSU, IBGE CNEFE, DGT | 120M+ | CSV / GeoJSON via national portals or Overture Maps | CC BY 4.0 / Open Data | National Open Data Portals |
 
-See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download commands for registries with stable public flat-file URLs.
+See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `lu`, `all`). The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches `at`, `be`, `ch`, `cz`, `fr`, and `lu` shards with these six official registers alongside OpenStreetMap.

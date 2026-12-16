@@ -3,12 +3,12 @@
 # into a directory suitable for `tachyon build --register-dir <dir>`.
 #
 # Usage:
-#   ./scripts/fetch-registers.sh ./registers fr ch
+#   ./scripts/fetch-registers.sh ./registers fr ch be
 #   ./scripts/fetch-registers.sh ./registers all
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <out-dir> <at|fr|ch|all> [...]" >&2
+  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|lu|all> [...]" >&2
   echo "See docs/registers.md for additional national portals and Overture Maps export instructions." >&2
   exit 2
 fi
@@ -16,20 +16,52 @@ fi
 OUT="$1"
 shift
 mkdir -p "$OUT"
+UA="${TACHYON_UA:-tachyon-registers/1.0 (+https://github.com/marselnenaj/tachyon)}"
 
-fetch_fr() {
-  echo "Downloading France BAN (Base Adresse Nationale, Licence Ouverte / Etalab 2.0)..."
-  curl -fL --retry 3 \
-    "https://adresse.data.gouv.fr/data/ban/adresses/latest/csv/adresses-france.csv.gz" \
-    -o "$OUT/fr.csv.gz.tmp"
-  mv "$OUT/fr.csv.gz.tmp" "$OUT/fr.csv.gz"
-  echo "Saved $OUT/fr.csv.gz"
+fetch_at() {
+  echo "Downloading Austria BEV Adressregister (CC BY 4.0, MGI)..."
+  local tmpzip="$OUT/at_bev.zip"
+  local tmpdir="$OUT/at.tmp"
+  rm -rf "$tmpzip" "$tmpdir"
+  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
+    "https://data.bev.gv.at/download/Adressregister/Adresse_Relationale_Tabellen_Stichtagsdaten.zip" \
+    -o "$tmpzip"
+  mkdir -p "$tmpdir"
+  unzip -q -o -j "$tmpzip" -d "$tmpdir"
+  rm -f "$tmpzip"
+  if [ ! -f "$tmpdir/ADRESSE.csv" ] || [ ! -f "$tmpdir/STRASSE.csv" ] || [ ! -f "$tmpdir/GEMEINDE.csv" ]; then
+    rm -rf "$tmpdir"
+    echo "Error: Austria BEV archive missing expected CSV tables" >&2
+    return 1
+  fi
+  rm -rf "$OUT/at"
+  mv "$tmpdir" "$OUT/at"
+  echo "Saved $OUT/at/"
+}
+
+fetch_be() {
+  echo "Downloading Belgium BOSA BeST Address (Flanders, Wallonia, Brussels; Open Data / CC0)..."
+  local tmpdir="$OUT/be.tmp"
+  rm -rf "$tmpdir"
+  mkdir -p "$tmpdir"
+  for region in bevlg bewal bebru; do
+    local tmpzip="$tmpdir/${region}.zip"
+    curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
+      "https://opendata.bosa.be/download/best/openaddress-${region}.zip" \
+      -o "$tmpzip"
+    unzip -p "$tmpzip" '*.csv' | gzip -1 > "$tmpdir/${region}.csv.gz"
+    rm -f "$tmpzip"
+  done
+  rm -rf "$OUT/be"
+  mv "$tmpdir" "$OUT/be"
+  echo "Saved $OUT/be/ (bevlg, bewal, bebru)"
 }
 
 fetch_ch() {
   echo "Downloading Switzerland swisstopo Amtliches Gebaeudeadressverzeichnis (Open Data, LV95)..."
   local tmpzip="$OUT/ch_2056.zip"
-  curl -fL --retry 3 \
+  rm -f "$tmpzip" "$OUT/ch.csv.gz.tmp"
+  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
     "https://data.geo.admin.ch/ch.swisstopo.amtliches-gebaeudeadressverzeichnis/amtliches-gebaeudeadressverzeichnis_ch/amtliches-gebaeudeadressverzeichnis_ch_2056.csv.zip" \
     -o "$tmpzip"
   unzip -p "$tmpzip" '*.csv' | gzip -1 > "$OUT/ch.csv.gz.tmp"
@@ -38,30 +70,113 @@ fetch_ch() {
   echo "Saved $OUT/ch.csv.gz"
 }
 
-fetch_at() {
-  echo "Downloading Austria BEV Adressregister (CC BY 4.0, MGI)..."
-  local tmpzip="$OUT/at_bev.zip"
-  curl -fL --retry 3 \
-    "https://data.bev.gv.at/download/Adressregister/Adressregister_Stichtagsdaten_aktuell.zip" \
-    -o "$tmpzip"
-  mkdir -p "$OUT/at"
-  unzip -o -j "$tmpzip" -d "$OUT/at" >/dev/null
+fetch_cz() {
+  echo "Downloading Czechia CUZK RUIAN Address Register (Open Data, S-JTSK)..."
+  local tmpzip="$OUT/cz_ruian.zip"
+  rm -f "$tmpzip" "$OUT/cz.csv.gz.tmp"
+  local url=""
+  # CUZK publishes monthly full snapshots named YYYYMMDD_OB_ADR_csv.zip on the last day of each month
+  for stamp in $(python3 - <<'PY'
+import calendar, datetime
+today = datetime.date.today()
+y, m = today.year, today.month
+for back in range(1, 5):
+    mm = m - back
+    yy = y
+    while mm <= 0:
+        mm += 12
+        yy -= 1
+    d = calendar.monthrange(yy, mm)[1]
+    print(f"{yy:04d}{mm:02d}{d:02d}")
+PY
+  ); do
+    local candidate="https://vdp.cuzk.cz/vymenny_format/csv/${stamp}_OB_ADR_csv.zip"
+    if curl -fsSL -I -A "$UA" --max-time 20 "$candidate" >/dev/null 2>&1; then
+      url="$candidate"
+      break
+    fi
+  done
+  if [ -z "$url" ]; then
+    echo "Error: could not locate recent CUZK RUIAN monthly snapshot" >&2
+    return 1
+  fi
+  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 "$url" -o "$tmpzip"
+  python3 - "$tmpzip" "$OUT/cz.csv.gz.tmp" <<'PY'
+import gzip, sys, zipfile
+
+zip_path, out_path = sys.argv[1], sys.argv[2]
+wrote_header = False
+with zipfile.ZipFile(zip_path) as zf, gzip.open(out_path, "wt", encoding="utf-8", compresslevel=1) as out:
+    for name in sorted(zf.namelist()):
+        if not name.lower().endswith(".csv"):
+            continue
+        with zf.open(name) as fp:
+            text = fp.read().decode("cp1250", errors="replace")
+        lines = text.splitlines()
+        if not lines:
+            continue
+        if not wrote_header:
+            out.write(lines[0] + "\n")
+            wrote_header = True
+        for line in lines[1:]:
+            if line:
+                out.write(line + "\n")
+if not wrote_header:
+    sys.exit("CZ RUIAN zip contained no CSV files")
+PY
+  mv "$OUT/cz.csv.gz.tmp" "$OUT/cz.csv.gz"
   rm -f "$tmpzip"
-  echo "Saved $OUT/at/"
+  echo "Saved $OUT/cz.csv.gz"
+}
+
+fetch_fr() {
+  echo "Downloading France BAN (Base Adresse Nationale, Licence Ouverte / Etalab 2.0)..."
+  rm -f "$OUT/fr.csv.gz.tmp"
+  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
+    "https://adresse.data.gouv.fr/data/ban/adresses/latest/csv/adresses-france.csv.gz" \
+    -o "$OUT/fr.csv.gz.tmp"
+  mv "$OUT/fr.csv.gz.tmp" "$OUT/fr.csv.gz"
+  echo "Saved $OUT/fr.csv.gz"
+}
+
+fetch_lu() {
+  echo "Downloading Luxembourg ACT BD-Adresses (CACLR, CC0)..."
+  rm -f "$OUT/lu.csv.gz.tmp"
+  local meta url
+  meta=$(curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 30 \
+    "https://data.public.lu/api/1/datasets/adresses-georeferencees-bd-adresses/")
+  url=$(printf '%s' "$meta" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for r in data.get("resources", []):
+    if (r.get("format") or "").lower() == "csv" and r.get("url"):
+        print(r["url"])
+        sys.exit(0)
+sys.exit("No CSV resource found in Luxembourg BD-Adresses metadata")
+')
+  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 300 "$url" | gzip -1 > "$OUT/lu.csv.gz.tmp"
+  mv "$OUT/lu.csv.gz.tmp" "$OUT/lu.csv.gz"
+  echo "Saved $OUT/lu.csv.gz"
 }
 
 for target in "$@"; do
   case "$target" in
-    fr) fetch_fr ;;
-    ch) fetch_ch ;;
     at) fetch_at ;;
+    be) fetch_be ;;
+    ch) fetch_ch ;;
+    cz) fetch_cz ;;
+    fr) fetch_fr ;;
+    lu) fetch_lu ;;
     all)
       fetch_at
+      fetch_be
       fetch_ch
+      fetch_cz
       fetch_fr
+      fetch_lu
       ;;
     *)
-      echo "Unknown register target: $target (direct flat-file presets: at, fr, ch, all; see docs/registers.md for Overture Maps and other national portals)" >&2
+      echo "Unknown register target: $target (direct flat-file presets: at, be, ch, cz, fr, lu, all; see docs/registers.md for Overture Maps and other national portals)" >&2
       exit 2
       ;;
   esac

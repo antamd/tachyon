@@ -92,6 +92,9 @@ pub fn infer_cc_from_path(path: &Path) -> Option<String> {
     if stem.contains("gebaeudeadressverzeichnis_ch") || stem.contains("swisstopo") {
         return Some("ch".into());
     }
+    if stem.starts_with("openaddress-be") {
+        return Some("be".into());
+    }
     None
 }
 
@@ -451,6 +454,7 @@ struct StreetGrouper {
 
 struct AddrRow<'a> {
     street: &'a str,
+    alt_streets: &'a [&'a str],
     number: &'a str,
     postcode: &'a str,
     city: &'a str,
@@ -482,6 +486,12 @@ impl StreetGrouper {
             cc: self.cc.clone(),
             numbers: Vec::new(),
         });
+        for &alt in r.alt_streets {
+            let alt = alt.trim();
+            if !alt.is_empty() && !entry.names.iter().any(|n| n.eq_ignore_ascii_case(alt)) {
+                entry.names.push(alt.to_string());
+            }
+        }
         if entry.district.is_empty() && !di.is_empty() {
             entry.district = di.to_string();
         }
@@ -589,7 +599,7 @@ fn read_ndjson(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io::R
                 }
             }
         }
-        grouper.push(AddrRow { street: &street, number: &number, postcode: &postcode, city: &city, district: &district, lon, lat });
+        grouper.push(AddrRow { street: &street, alt_streets: &[], number: &number, postcode: &postcode, city: &city, district: &district, lon, lat });
     }
     let (streets, numbers) = grouper.flush(each);
     let source_label = if is_overture {
@@ -610,16 +620,21 @@ struct CsvSchema {
     label: &'static str,
     sep: u8,
     street: Option<usize>,
+    street_alts: Vec<usize>,
+    street_fallback: Option<usize>,
     street_pre_dir: Option<usize>,
     street_type: Option<usize>,
     street_post_dir: Option<usize>,
     number: Option<usize>,
+    number_orient: Option<usize>,
     number_suffix: Option<usize>,
     number_extra: Option<usize>,
     postcode: Option<usize>,
     zip_label: Option<usize>,
     city: Option<usize>,
+    city_fallbacks: Vec<usize>,
     district: Option<usize>,
+    district_fallback: Option<usize>,
     lon: Option<usize>,
     lat: Option<usize>,
     wkt: Option<usize>,
@@ -638,6 +653,18 @@ fn find_any(headers: &[String], names: &[&str]) -> Option<usize> {
     None
 }
 
+fn find_all(headers: &[String], names: &[&str]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for &want in names {
+        if let Some(i) = headers.iter().position(|h| h == want) {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
 fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     // Check pipe separator (Australian G-NAF PSV) in addition to tab / semicolon / comma
     let pipes = header_line.bytes().filter(|&b| b == b'|').count();
@@ -648,7 +675,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     };
     let headers: Vec<String> = split_csv_line(header_line, sep)
         .into_iter()
-        .map(|h| h.trim().trim_start_matches('\u{feff}').to_ascii_lowercase())
+        .map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase())
         .collect();
     let has = |name: &str| headers.iter().any(|h| h == name);
 
@@ -658,6 +685,11 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         ("Base Adresse Nationale, IGN/Etalab (Licence Ouverte 2.0)", epsg, false)
     } else if has("stn_label") || (has("adr_easting") && has("adr_northing")) {
         ("Amtliches Gebäudeadressverzeichnis, swisstopo (Open Data)", Some(2056), false)
+    } else if has("streetname_nl") && has("streetname_fr") && has("house_number") {
+        let epsg = if has("epsg:4326_lon") && has("epsg:4326_lat") { Some(4326) } else { None };
+        ("BeST Address, BOSA / Regions of Belgium (Open Data / CC0)", epsg, false)
+    } else if has("id_caclr_rue") && has("lon_wgs84") && has("lat_wgs84") {
+        ("BD-Adresses (CACLR), ACT Luxembourg (CC0)", Some(4326), false)
     } else if has("openbareruimtenaam") && has("huisnummer") {
         let epsg = if has("lon") || has("longitude") { Some(4326) } else { Some(28992) };
         ("Basisregistratie Adressen en Gebouwen (BAG), Kadaster (CC0)", epsg, false)
@@ -692,6 +724,10 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "stn_label",
             "strname",
             "nom_voie",
+            "streetname_nl",
+            "streetname_fr",
+            "streetname_de",
+            "rue",
             "openbareruimtenaam",
             "vejnavn",
             "adressenavn",
@@ -708,6 +744,8 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "street",
         ],
     );
+    let street_alts = find_all(&headers, &["streetname_nl", "streetname_fr", "streetname_de"]);
+    let street_fallback = find_any(&headers, &["název části obce"]);
     let street_pre_dir = find_any(&headers, &["st_predir", "street_pre_dir"]);
     let street_type = find_any(&headers, &["st_postyp", "st_typ", "street_type", "street_type_code", "road_name_type"]);
     let street_post_dir = find_any(&headers, &["st_posdir", "street_dir", "road_name_suffix"]);
@@ -716,6 +754,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         &[
             "full_address_number",
             "adr_number",
+            "house_number",
             "numero",
             "huisnummer",
             "husnr",
@@ -725,8 +764,8 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "street_no",
             "address_number",
             "number_first",
-            "číslo orientační",
             "číslo domovní",
+            "číslo orientační",
             "hausnummer",
             "hnr",
             "numer",
@@ -734,6 +773,11 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "number",
         ],
     );
+    let number_orient = if has("číslo domovní") {
+        find_any(&headers, &["číslo orientační"])
+    } else {
+        None
+    };
     let number_suffix = find_any(
         &headers,
         &[
@@ -743,6 +787,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "bokstav",
             "address_number_suffix",
             "number_first_suffix",
+            "znak čísla orientačního",
             "adz",
             "zusatz",
             "hnr_zusatz",
@@ -771,6 +816,10 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         &[
             "nom_commune",
             "com_name",
+            "municipality_name_nl",
+            "municipality_name_fr",
+            "municipality_name_de",
+            "localite",
             "woonplaatsnaam",
             "postnrnavn",
             "poststed",
@@ -789,10 +838,20 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "locality",
         ],
     );
-    let district = find_any(&headers, &["suburb_locality", "kommunenavn", "ortsteil", "district", "suburb", "quartier"]);
+    let city_fallbacks = find_all(
+        &headers,
+        &["municipality_name_nl", "municipality_name_fr", "municipality_name_de", "postname_nl", "postname_fr", "commune"],
+    );
+    let district = find_any(
+        &headers,
+        &["suburb_locality", "kommunenavn", "ortsteil", "název momc", "commune", "district", "suburb", "quartier"],
+    );
+    let district_fallback = find_any(&headers, &["název části obce"]);
     let lon = find_any(
         &headers,
         &[
+            "epsg:4326_lon",
+            "lon_wgs84",
             "lon",
             "lng",
             "longitude",
@@ -810,6 +869,8 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     let lat = find_any(
         &headers,
         &[
+            "epsg:4326_lat",
+            "lat_wgs84",
             "lat",
             "latitude",
             "wgs84koordinat_bredde",
@@ -831,16 +892,21 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         label,
         sep,
         street,
+        street_alts,
+        street_fallback,
         street_pre_dir,
         street_type,
         street_post_dir,
         number,
+        number_orient,
         number_suffix,
         number_extra,
         postcode,
         zip_label,
         city,
+        city_fallbacks,
         district,
+        district_fallback,
         lon,
         lat,
         wkt,
@@ -878,7 +944,7 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
         if !status.is_empty()
             && matches!(
                 status.to_ascii_lowercase().as_str(),
-                "planned" | "projected" | "outdated" | "retired" | "demolished" | "historic"
+                "planned" | "projected" | "proposed" | "archived" | "outdated" | "retired" | "demolished" | "historic"
             )
         {
             continue;
@@ -897,8 +963,24 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
             continue;
         };
 
-        // Street name (assemble US/CA/AU/NZ component columns when present)
-        let base_st = get(sc.street);
+        // Street name (assemble US/CA/AU/NZ component columns, multilingual BE columns, or CZ rural fallback)
+        let mut alt_streets: Vec<&str> = Vec::new();
+        let mut base_st = get(sc.street);
+        if !sc.street_alts.is_empty() {
+            for &idx in &sc.street_alts {
+                let s = get(Some(idx));
+                if !s.is_empty() {
+                    if base_st.is_empty() {
+                        base_st = s;
+                    } else if !s.eq_ignore_ascii_case(base_st) && !alt_streets.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                        alt_streets.push(s);
+                    }
+                }
+            }
+        }
+        if base_st.is_empty() {
+            base_st = get(sc.street_fallback);
+        }
         if base_st.is_empty() {
             continue;
         }
@@ -922,26 +1004,18 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
             parts.join(" ")
         };
 
-        // House number (combine suffix / bis / ter / huisletter / toevoeging)
-        let base_hn = get(sc.number);
-        if base_hn.is_empty() {
-            continue;
-        }
-        let suf = get(sc.number_suffix);
-        let ext = get(sc.number_extra);
-        let number = if suf.is_empty() && ext.is_empty() {
-            base_hn.to_string()
-        } else if !ext.is_empty() {
-            format!("{base_hn}{suf}-{ext}")
-        } else if suf.len() > 1 {
-            format!("{base_hn} {suf}")
-        } else {
-            format!("{base_hn}{suf}")
-        };
-
-        // Postcode & city (handle swisstopo `ZIP_LABEL` = "8001 Zürich")
+        // Postcode & city (handle swisstopo `ZIP_LABEL` = "8001 Zürich" and multilingual BE fallbacks)
         let mut postcode = get(sc.postcode).to_string();
         let mut city = get(sc.city).to_string();
+        if city.is_empty() {
+            for &idx in &sc.city_fallbacks {
+                let c = get(Some(idx));
+                if !c.is_empty() {
+                    city = c.to_string();
+                    break;
+                }
+            }
+        }
         if (postcode.is_empty() || city.is_empty()) && sc.zip_label.is_some() {
             let zl = get(sc.zip_label);
             if let Some((z, loc)) = zl.split_once(' ') {
@@ -953,8 +1027,89 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
                 }
             }
         }
-        let district = get(sc.district);
-        grouper.push(AddrRow { street: &street, number: &number, postcode: &postcode, city: &city, district, lon, lat });
+        let mut district = get(sc.district);
+        if district.is_empty() {
+            district = get(sc.district_fallback);
+        }
+        if district.eq_ignore_ascii_case(&city) {
+            district = "";
+        }
+
+        // House number (combine suffix / bis / ter / huisletter / toevoeging, or Czech domovní + orientační)
+        let base_hn = get(sc.number);
+        let orient = get(sc.number_orient);
+        let suf = get(sc.number_suffix);
+        let ext = get(sc.number_extra);
+        if sc.number_orient.is_some() {
+            if base_hn.is_empty() && orient.is_empty() {
+                continue;
+            }
+            if !orient.is_empty() {
+                let orient_full = if suf.is_empty() {
+                    orient.to_string()
+                } else {
+                    format!("{orient}{suf}")
+                };
+                if !base_hn.is_empty() {
+                    let combined = format!("{base_hn}/{orient_full}");
+                    grouper.push(AddrRow {
+                        street: &street,
+                        alt_streets: &alt_streets,
+                        number: &combined,
+                        postcode: &postcode,
+                        city: &city,
+                        district,
+                        lon,
+                        lat,
+                    });
+                }
+                grouper.push(AddrRow {
+                    street: &street,
+                    alt_streets: &alt_streets,
+                    number: &orient_full,
+                    postcode: &postcode,
+                    city: &city,
+                    district,
+                    lon,
+                    lat,
+                });
+            } else {
+                grouper.push(AddrRow {
+                    street: &street,
+                    alt_streets: &alt_streets,
+                    number: base_hn,
+                    postcode: &postcode,
+                    city: &city,
+                    district,
+                    lon,
+                    lat,
+                });
+            }
+            continue;
+        }
+        if base_hn.is_empty() {
+            continue;
+        }
+        let number = if suf.is_empty() && ext.is_empty() {
+            base_hn.to_string()
+        } else if !ext.is_empty() {
+            format!("{base_hn}{suf}-{ext}")
+        } else if suf.len() > 1 {
+            format!("{base_hn} {suf}")
+        } else {
+            format!("{base_hn}{suf}")
+        };
+
+        grouper.push(AddrRow {
+            street: &street,
+            alt_streets: &alt_streets,
+            number: &number,
+            postcode: &postcode,
+            city: &city,
+            district,
+            lon,
+            lat,
+        });
     }
     let (streets, numbers) = grouper.flush(each);
     Ok(RegisterInfo { source_label: sc.label.to_string(), streets, numbers })
@@ -1001,6 +1156,79 @@ mod tests {
         assert_eq!(s.path, PathBuf::from("/tmp/adresses-france.csv.gz"));
         assert_eq!(infer_cc_from_path(Path::new("ch_2056.csv.zst")).as_deref(), Some("ch"));
         assert_eq!(infer_cc_from_path(Path::new("nl.csv.gz")).as_deref(), Some("nl"));
+        assert_eq!(infer_cc_from_path(Path::new("openaddress-bebru.csv.gz")).as_deref(), Some("be"));
         assert_eq!(infer_cc_from_path(Path::new("overture-addresses.ndjson.zst")), None);
+    }
+
+    #[test]
+    fn parses_be_lu_and_cz_national_schemas() {
+        let dir = std::env::temp_dir().join(format!("tachyon-reg-schemas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Belgium BOSA BeST (trilingual Brussels + status filter + duplicate box dedup)
+        let be_path = dir.join("be.csv");
+        std::fs::write(
+            &be_path,
+            concat!(
+                "EPSG:3812_x,EPSG:3812_y,EPSG:4326_lat,EPSG:4326_lon,address_id,box_number,house_number,municipality_id,municipality_name_de,municipality_name_fr,municipality_name_nl,postcode,postname_fr,postname_nl,street_id,streetname_de,streetname_fr,streetname_nl,region_code,status\n",
+                "646320,669504,50.83595,4.31653,1,A,475,21001,,Anderlecht,Anderlecht,1070,,,4568,,Chaussée de Mons,Bergense Steenweg,BE-BRU,current\n",
+                "646320,669504,50.83595,4.31653,2,B,475,21001,,Anderlecht,Anderlecht,1070,,,4568,,Chaussée de Mons,Bergense Steenweg,BE-BRU,current\n",
+                "646320,669504,50.83595,4.31653,3,,477,21001,,Anderlecht,Anderlecht,1070,,,4568,,Chaussée de Mons,Bergense Steenweg,BE-BRU,proposed\n"
+            ),
+        )
+        .unwrap();
+        let mut be_streets = Vec::new();
+        let be_info = read(&be_path, "be", |s| be_streets.push(s)).unwrap();
+        assert!(be_info.source_label.contains("BeST"), "{}", be_info.source_label);
+        assert_eq!(be_streets.len(), 1);
+        assert_eq!(be_streets[0].names, vec!["Bergense Steenweg", "Chaussée de Mons"]);
+        assert_eq!(be_streets[0].numbers.len(), 1);
+        assert_eq!(be_streets[0].numbers[0].0, "475");
+
+        // 2. Luxembourg ACT BD-Adresses
+        let lu_path = dir.join("lu.csv");
+        std::fs::write(
+            &lu_path,
+            concat!(
+                "\u{feff}rue;numero;localite;code_postal;id_caclr_rue;id_caclr_bat;lat_wgs84;lon_wgs84;coord_est_luref;coord_nord_luref;id_geoportail;commune;lau2\n",
+                "Kaesfurterstrooss;20;Hupperdange;9755;7984;210309;50.09489;6.06294;72473;128979;058F;Clervaux;0501\n"
+            ),
+        )
+        .unwrap();
+        let mut lu_streets = Vec::new();
+        let lu_info = read(&lu_path, "lu", |s| lu_streets.push(s)).unwrap();
+        assert!(lu_info.source_label.contains("CACLR"), "{}", lu_info.source_label);
+        assert_eq!(lu_streets.len(), 1);
+        assert_eq!(lu_streets[0].names, vec!["Kaesfurterstrooss"]);
+        assert_eq!(lu_streets[0].city, "Hupperdange");
+        assert_eq!(lu_streets[0].district, "Clervaux");
+        assert_eq!(lu_streets[0].numbers[0].0, "20");
+
+        // 3. Czechia CUZK RUIAN (mixed-case Unicode header, conscription-only + orientation+suffix, rural fallback)
+        let cz_path = dir.join("cz.csv");
+        std::fs::write(
+            &cz_path,
+            concat!(
+                "Kód ADM;Kód obce;Název obce;Kód MOMC;Název MOMC;Kód obvodu Prahy;Název obvodu Prahy;Kód části obce;Název části obce;Kód ulice;Název ulice;Typ SO;Číslo domovní;Číslo orientační;Znak čísla orientačního;PSČ;Souřadnice Y;Souřadnice X;Platí Od\n",
+                "1;500011;Želechovice nad Dřevnicí;;;;;195901;Želechovice nad Dřevnicí;796824;Přílucká;č.p.;1;;;76311;515561.05;1166540.03;2014-02-12\n",
+                "2;554782;Praha;500054;Praha 1;19;Praha 1;490130;Nové Město;477273;Václavské náměstí;č.p.;813;57;a;11000;742965.0;1043453.0;2014-02-12\n",
+                "3;500099;Horní Ves;;;;;195999;Horní Ves;;;č.p.;12;;;76311;515561.05;1166540.03;2014-02-12\n"
+            ),
+        )
+        .unwrap();
+        let mut cz_streets = Vec::new();
+        let cz_info = read(&cz_path, "cz", |s| cz_streets.push(s)).unwrap();
+        assert!(cz_info.source_label.contains("RÚIAN"), "{}", cz_info.source_label);
+        assert_eq!(cz_streets.len(), 3);
+        let prague = cz_streets.iter().find(|s| s.city == "Praha").unwrap();
+        assert_eq!(prague.names, vec!["Václavské náměstí"]);
+        let prague_nums: Vec<&str> = prague.numbers.iter().map(|n| n.0.as_str()).collect();
+        assert!(prague_nums.contains(&"813/57a") && prague_nums.contains(&"57a"), "{prague_nums:?}");
+        let village = cz_streets.iter().find(|s| s.city == "Horní Ves").unwrap();
+        assert_eq!(village.names, vec!["Horní Ves"]);
+        assert_eq!(village.numbers[0].0, "12");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

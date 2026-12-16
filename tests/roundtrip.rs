@@ -5729,3 +5729,71 @@ fn french_postal_abbr_and_adjacent_subpostcode_house_ranking() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn french_afnor_abbreviations_and_street_number_matching_house_number() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-issue60", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("fr", text::FR);
+    let cases = [
+        (7101, "Rue Saint-Dominique", "145", "75007", "Paris", 2.303, 48.859),
+        (7102, "Chemin de la Bruyère", "77", "37340", "Ambillou", 0.448, 47.448),
+        (7103, "Hameau du Pont Blanc", "19", "59520", "Marquette-lez-Lille", 3.066, 50.675),
+        (7104, "Lotissement les Sources", "14", "84350", "Courthézon", 4.884, 44.088),
+        (7105, "Passage de l'Imprimerie", "67", "34070", "Montpellier", 3.872, 43.599),
+        (7106, "Avenue du 3 Septembre", "3", "06320", "Cap-d'Ail", 7.405, 43.721),
+    ];
+    for (id, street, hn, pc, city, lon, lat) in cases {
+        b.add(&Place {
+            osm_type: b'W',
+            osm_id: id,
+            kind: Kind::Street,
+            names: vec![street.into()],
+            city: city.into(),
+            postcode: pc.into(),
+            lon,
+            lat,
+            importance: 0.1,
+            key: "highway".into(),
+            value: "residential".into(),
+            cc: "fr".into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id + 1000,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: hn.into(),
+            city: city.into(),
+            postcode: pc.into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "fr".into(),
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    for (q, want_street, want_hn) in [
+        ("r saint dominique 145 75007 paris", "Rue Saint-Dominique", "145"),
+        ("che de la bruyere 77 37340 ambillou", "Chemin de la Bruyère", "77"),
+        ("ham du pont blanc 19 59520 marquette lez lille", "Hameau du Pont Blanc", "19"),
+        ("lot les sources 14 84350 courthezon", "Lotissement les Sources", "14"),
+        ("pas de l'imprimerie 67 34070 montpellier", "Passage de l'Imprimerie", "67"),
+        ("av du 3 septembre 3 06320 cap d ail", "Avenue du 3 Septembre", "3"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some(want_street), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some(want_hn), "{q}: {v}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

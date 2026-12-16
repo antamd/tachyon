@@ -1669,12 +1669,24 @@ fn run(
             let pre = begins(t);
             let hit = m.get(t);
             if has_num_word && j < nn {
-                for (k, &word) in num_word.iter().enumerate().take(32) {
-                    if word == t {
-                        num_named |= 1 << k;
-                        if j < nw && j < 32 {
-                            covered |= 1 << j;
-                            exact |= 1 << j;
+                let mut already_alt = false;
+                if j >= nw {
+                    for (k, &word) in num_word.iter().enumerate().take(32) {
+                        if word == t && num_named & (1 << k) != 0 {
+                            already_alt = true;
+                            break;
+                        }
+                    }
+                }
+                if !already_alt {
+                    for (k, &word) in num_word.iter().enumerate().take(32) {
+                        if word == t && num_named & (1 << k) == 0 {
+                            num_named |= 1 << k;
+                            if j < nw && j < 32 {
+                                covered |= 1 << j;
+                                exact |= 1 << j;
+                            }
+                            break;
                         }
                     }
                 }

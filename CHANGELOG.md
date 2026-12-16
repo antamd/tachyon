@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.3 (2026-12-16)
+
+Improves French address matching (`#60`, thanks @Danferno) by completing French AFNOR NF Z 10-011 postal street abbreviations and fixing duplicate-number street names, adds native support for Belgium (BOSA BeST), Luxembourg (ACT BD-Adresses), and Czechia (CUZK RUIAN) address registers, and expands the weekly prebuilt shards pipeline to automatically enrich `at`, `be`, `ch`, `cz`, `fr`, and `lu` with official open national address registers (~40M authoritative addresses alongside OpenStreetMap). 100% compatible with existing `v3` and `v4` shards.
+
+### Added
+- **Six official open national address registers in prebuilt shards (`.github/workflows/shards.yml`, `scripts/fetch-registers.sh`, `docs/registers.md`):** Weekly `Prebuilt Shards` builds now fetch and merge official open registers via `--register-dir` for Austria (BEV, CC BY 4.0), Belgium (BOSA BeST Flanders/Wallonia/Brussels, Open Data / CC0), Switzerland (swisstopo, Open Data), Czechia (CUZK RUIAN, Open Data), France (IGN/Etalab BAN, 26.1M addresses, Licence Ouverte 2.0), and Luxembourg (ACT BD-Adresses, CC0), with full per-country attribution in `ATTRIBUTION.txt` and fixed BEV archive URL in `scripts/fetch-registers.sh`.
+- **Native BE, LU, and CZ register schema support (`src/register.rs`):** Added trilingual (`streetname_nl`/`fr`/`de`) Belgian BOSA BeST parsing with status filtering (`proposed`/`archived`) and apartment box deduplication, Luxembourg ACT BD-Adresses (`rue`, `localite`, `lon_wgs84`/`lat_wgs84`) parsing, Unicode `.to_lowercase()` header detection for Czech/Danish/German CSV headers, and Czech RUIAN `Cislo domovni` + `Cislo orientacni` + rural village fallback support.
+
+### Fixed
+- **French AFNOR NF Z 10-011 postal street abbreviations (`#60`, `src/text.rs`):** Expanded query-time French postal street abbreviations in `directional_alt` (`r -> rue`, `che -> chemin`, `pas -> passage`, `lot -> lotissement`, `ham -> hameau`, `mte -> montee`, `tra -> traverse`, `qua`/`quar -> quartier`, `dom -> domaine`, `ven -> venelle`, `fbg -> faubourg`, `sen -> sentier`, `vla -> villa`, `vge -> village`, `car -> carrefour`) alongside literal tokens so queries like `r saint dominique 145 75007 paris`, `che de la bruyere 77`, and `ham du pont blanc 19` match without rebuilding shards and without breaking literal words.
+- **Streets whose name contains the same number as the house number (`#60`, `src/search.rs`):** Fixed `num_named` bitmask matching so a single number token inside a street name (for example `3` in `Avenue du 3 Septembre 3`) consumes only one matching occurrence in `nums` instead of consuming all duplicates, allowing the remaining occurrence to match the house number.
+
+### Verification
+- **Tests & Clippy:** `136/136` tests passing (`64` lib + `68` roundtrip + `4` value_filters, including `parses_be_lu_and_cz_national_schemas` and `french_afnor_abbreviations_and_street_number_matching_house_number`), `cargo clippy --all-targets --offline --locked -- -D warnings` clean, `bash -n scripts/fetch-registers.sh` clean.
+- **Issue `#60` France benchmark (`536` queries with house numbers):** `v0.2.1` OSM-only `40/536` (`7.5 %`) -> `v0.2.3` OSM-only `78/536` (`14.6 %`) -> `v0.2.3` + FR BAN `311/536` (`58.0 %`, `7.8x` improvement on the failing set).
+- **Sealed accuracy (`idx-v4/world`, 20,292 queries):** Zero regressions (`AT 4,887/5,216`, `DE 4,846/5,210`, `GR 4,303/4,575` [+1], `JP 4,901/5,291`).
+
 ## 0.2.2 (2026-12-16)
 
 Adds build-time value filtering (`#56`, thanks @heldchen), fixes Windows `mmap` builds (`#54`, thanks @weiserhase), fixes Japanese prefecture address ranking (`without_words` merge), fixes French postal street abbreviations and adjacent sub-postcode house ranking (`#59`, thanks @Danferno), and updates README, `docs/benchmark.md`, and reproducible Typst graphics (`#52`, `#53`, thanks @weiserhase) with full `v4 rev 2` planet benchmarks. 100% compatible with existing `v3` and `v4` shards; search improvements take effect immediately without rebuilding.

@@ -329,20 +329,33 @@ pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
             }
         }
     }
-    // French postal/AFNOR street abbreviations that can also appear as ordinary words (e.g. English "all"/"pass"
-    // on bilingual CA shards or English-named POIs in FR/BE): expand at query time alongside the literal token so
-    // existing shards work without rebuilding and literal words stay intact.
+    // French postal/AFNOR NF Z 10-011 street abbreviations that can also appear as ordinary words (e.g.
+    // English "all"/"pass"/"lot"/"car" on bilingual CA shards or English-named POIs in FR/BE): expand at
+    // query time alongside the literal token so existing shards work without rebuilding and literal words stay intact.
     if langs & FR != 0 && w.len() <= 4 {
         let alt = match w {
+            "r" => Some("rue"),
+            "che" => Some("chemin"),
             "all" => Some("allee"),
             "sq" => Some("square"),
             "res" => Some("residence"),
-            "pass" => Some("passage"),
+            "pas" | "pass" => Some("passage"),
             "crs" => Some("cours"),
             "prom" => Some("promenade"),
             "esp" => Some("esplanade"),
             "rle" => Some("ruelle"),
-            "sent" => Some("sentier"),
+            "sen" | "sent" => Some("sentier"),
+            "lot" => Some("lotissement"),
+            "ham" => Some("hameau"),
+            "mte" => Some("montee"),
+            "tra" => Some("traverse"),
+            "qua" | "quar" => Some("quartier"),
+            "dom" => Some("domaine"),
+            "ven" => Some("venelle"),
+            "fbg" => Some("faubourg"),
+            "vla" => Some("villa"),
+            "vge" => Some("village"),
+            "car" => Some("carrefour"),
             _ => None,
         };
         if alt.is_some() {
