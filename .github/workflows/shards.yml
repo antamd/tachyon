@@ -352,7 +352,7 @@ jobs:
               "ATTRIBUTION.txt:text/plain"
           )
 
-      - name: Prune untagged GHCR shard versions older than 14 days
+      - name: Prune untagged GHCR shard versions older than 7 days
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -361,15 +361,40 @@ jobs:
         run: |
           set -euo pipefail
           PKG=$(python3 -c 'import urllib.parse, sys; r = sys.argv[1].split("/", 1)[1].lower(); print(urllib.parse.quote(f"{r}/shards", safe=""))' "$REPO")
-          CUTOFF=$(date -u -d '14 days ago' +"%Y-%m-%dT%H:%M:%SZ")
-          IDS=$(gh api --paginate "/users/${OWNER}/packages/container/${PKG}/versions?per_page=100" \
-            --jq ".[] | select((.metadata.container.tags | length) == 0 and .updated_at < \"${CUTOFF}\") | .id" 2>/dev/null || true)
+          OWNER_TYPE=$(gh api "/users/${OWNER}" --jq '.type' 2>/dev/null || echo "User")
+          API_PREFIX="users/${OWNER}"
+          if [ "$OWNER_TYPE" = "Organization" ]; then
+            API_PREFIX="orgs/${OWNER}"
+          fi
+          CUTOFF=$(date -u -d '7 days ago' +"%Y-%m-%dT%H:%M:%SZ")
+          TMP_JSON=$(mktemp)
+          trap 'rm -f "$TMP_JSON"' EXIT
+          if ! err=$(gh api --paginate --slurp "/${API_PREFIX}/packages/container/${PKG}/versions?per_page=100" 2>&1 >"$TMP_JSON"); then
+            err_one_line=$(printf '%s' "$err" | tr '\r\n' ' ')
+            echo "::warning::Failed to list GHCR versions for ${PKG} (${err_one_line}); check that this repo has Admin access under Package Settings -> Manage Actions access."
+            exit 0
+          fi
+          UNTAGGED_TOTAL=$(jq '[add // [] | .[] | select((.metadata.container.tags // [] | length) == 0)] | length' "$TMP_JSON")
+          IDS=$(jq -r --arg cutoff "$CUTOFF" 'add // [] | .[] | select((.metadata.container.tags // [] | length) == 0 and .updated_at < $cutoff) | .id' "$TMP_JSON")
+          echo "Found ${UNTAGGED_TOTAL} untagged shard version(s) total (cutoff: ${CUTOFF})"
           deleted=0
+          failed=0
+          first_err=""
           for id in $IDS; do
             id_re='^[0-9]+$'
             if ! ( LC_ALL=C; [[ "$id" =~ $id_re ]] ); then
               continue
             fi
-            gh api -X DELETE "/users/${OWNER}/packages/container/${PKG}/versions/${id}" >/dev/null 2>&1 && deleted=$((deleted + 1)) || true
+            if err=$(gh api -X DELETE "/${API_PREFIX}/packages/container/${PKG}/versions/${id}" 2>&1); then
+              deleted=$((deleted + 1))
+            else
+              failed=$((failed + 1))
+              if [ -z "$first_err" ]; then
+                first_err=$(printf '%s' "$err" | tr '\r\n' ' ')
+              fi
+            fi
           done
-          echo "Pruned $deleted untagged shard versions older than 14 days"
+          echo "Pruned ${deleted} untagged shard version(s) older than 7 days (${failed} failed)"
+          if [ "$failed" -gt 0 ]; then
+            echo "::warning::Failed to delete ${failed} GHCR shard version(s). First error: ${first_err}"
+          fi
