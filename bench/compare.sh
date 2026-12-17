@@ -11,7 +11,7 @@
 # Ortolan holds its German shard, Photon its import of the German export, both for either region. Every engine
 # runs under the 8 GB cap (Typesense's index of Germany takes 2.6 GB of memory).
 # The engine must be ready to start (bench/engines/ for the three others). Results: bench/results/final2/.
-set -u
+set -eu
 E=$1; RG=$2
 G=${LOAD_ROOT:-./bench-data}
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -58,21 +58,21 @@ if [ ! -s $F/sealed-$RG-$E.json ]; then
     python3 -I bench/run.py --sealed --set $QSET --engine $E-$RG=$URL --passes 0 --record $REC2 --json $F/sealed-$RG-$E.json > $L/sealed-$RG-$E.txt 2>&1
     # Pelias also by its search endpoint (whole questions parsed by libpostal), as a client asks once a question is complete
     if [ $E = pelias ]; then
-      kill $A; PELIAS_SEARCH=1 python3 -I bench/engines/adapter.py --engine $E --upstream http://127.0.0.1:$port --listen 127.0.0.1:8972 > $L/adapter-$E-search.log 2>&1 & A=$!
+      kill $A 2>/dev/null || true; PELIAS_SEARCH=1 python3 -I bench/engines/adapter.py --engine $E --upstream http://127.0.0.1:$port --listen 127.0.0.1:8972 > $L/adapter-$E-search.log 2>&1 & A=$!
       wait_up 8972 "$UP" && python3 -I bench/run.py --sealed --set $QSET --engine $E-search-$RG=$URL --passes 0 --record $REC2 --json $F/sealed-$RG-$E-search.json > $L/sealed-$RG-$E-search.txt 2>&1
     fi
   else
     echo "$E did not come up" >> $L/steps.log
   fi
-  [ -n "${A:-}" ] && kill $A
-  kill $P 2>/dev/null; wait $P 2>/dev/null
-  case $E in nominatim|pelias) sh bench/engines/${E}_run.sh stop > /dev/null 2>&1;; esac
+  if [ -n "${A:-}" ]; then kill $A 2>/dev/null || true; fi
+  kill $P 2>/dev/null || true; wait $P 2>/dev/null || true
+  case $E in nominatim|pelias) sh bench/engines/${E}_run.sh stop > /dev/null 2>&1 || true;; esac
 fi
 
 # ---- load: the ladder from 25 a second until the engine breaks, sessions of the region
 TAG=$RG-$TAG_SUFFIX
 RATES=25,50,100,200,500,1000,1500,2000,2500,3000
 EXTRA=""
-[ "$E" = ortolan ] && EXTRA="--ortolan $ORTOLAN_BIN --serve-args=--answer-cache-mb=0"
+if [ "$E" = ortolan ]; then EXTRA="--ortolan $ORTOLAN_BIN --serve-args=--answer-cache-mb=0"; fi
 [ -s $R/bench/results/load/$E-$CAP-steps-$TAG.json ] || { echo "== $(date -Is) load $E $RG" >> $L/steps.log; \
   python3 -I bench/load.py --engine $E $EXTRA --cap $CAP --from-set $LSET --phase warm,steps --rates $RATES --tag $TAG > $L/load-$E-$RG.txt 2>&1; }

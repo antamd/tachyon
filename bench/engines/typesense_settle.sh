@@ -3,6 +3,7 @@
 # two snapshots (each truncates the log before the previous one; the copy a snapshot writes goes to a temporary
 # folder that is removed), prints the sizes, stops the server.
 #   bench/engines/typesense_settle.sh
+set -eu
 T=${ENGINES:-${LOAD_ROOT:-./bench-data}/engines}/typesense
 KEY=bench-typesense
 PORT=8908
@@ -21,4 +22,4 @@ done
 rm -rf "$T/snap-tmp"
 curl -s -H "X-TYPESENSE-API-KEY: $KEY" "127.0.0.1:$PORT/collections/de" | head -c 300; echo
 du -sh "$T/data/db" "$T/data/state/log" "$T/data/state/snapshot" "$T/data"
-kill $S; wait $S
+kill $S 2>/dev/null || true; wait $S 2>/dev/null || true

@@ -31,3 +31,10 @@ lto = "fat"
 codegen-units = 1
 debug = false
 strip = true
+
+[lints.rust]
+missing_debug_implementations = "allow"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"

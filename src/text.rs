@@ -154,9 +154,9 @@ pub fn is_ngram_script(c: char) -> bool {
 
 /// Half-width katakana (U+FF66..=U+FF9D) mapped to hiragana (U+FF70 is the long-vowel bar, dropped).
 const HALFWIDTH_KANA: [char; 56] = [
-    'を', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'っ', 'ー', 'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ', 'し', 'す',
-    'せ', 'そ', 'た', 'ち', 'つ', 'て', 'と', 'な', 'に', 'ぬ', 'ね', 'の', 'は', 'ひ', 'ふ', 'へ', 'ほ', 'ま', 'み', 'む', 'め', 'も', 'や', 'ゆ',
-    'よ', 'ら', 'り', 'る', 'れ', 'ろ', 'わ', 'ん',
+    'を', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'っ', 'ー', 'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ',
+    'し', 'す', 'せ', 'そ', 'た', 'ち', 'つ', 'て', 'と', 'な', 'に', 'ぬ', 'ね', 'の', 'は', 'ひ', 'ふ', 'へ', 'ほ', 'ま', 'み', 'む',
+    'め', 'も', 'や', 'ゆ', 'よ', 'ら', 'り', 'る', 'れ', 'ろ', 'わ', 'ん',
 ];
 
 /// Lower case, accents off, anything but letters and digits a space, single spaces.
@@ -455,20 +455,8 @@ const ABBR_PL: &[(&str, &str)] = &[
     ("ks", "ksiedza"),
     ("sw", "swietego"),
 ];
-const ABBR_CS: &[(&str, &str)] = &[
-    ("ul", "ulice"),
-    ("nam", "namesti"),
-    ("tr", "trida"),
-    ("nabr", "nabrezi"),
-    ("sidl", "sidliste"),
-];
-const ABBR_SK: &[(&str, &str)] = &[
-    ("ul", "ulica"),
-    ("nam", "namestie"),
-    ("tr", "trieda"),
-    ("nabr", "nabrezie"),
-    ("sidl", "sidlisko"),
-];
+const ABBR_CS: &[(&str, &str)] = &[("ul", "ulice"), ("nam", "namesti"), ("tr", "trida"), ("nabr", "nabrezi"), ("sidl", "sidliste")];
+const ABBR_SK: &[(&str, &str)] = &[("ul", "ulica"), ("nam", "namestie"), ("tr", "trieda"), ("nabr", "nabrezie"), ("sidl", "sidlisko")];
 const ABBR_RU: &[(&str, &str)] = &[
     ("ул", "улица"),
     ("пер", "переулок"),
@@ -522,17 +510,8 @@ const ABBR_TR: &[(&str, &str)] = &[
     ("mah", "mahallesi"),
     ("mh", "mahallesi"),
 ];
-const ABBR_BG: &[(&str, &str)] = &[
-    ("ул", "улица"),
-    ("бул", "булевард"),
-    ("пл", "площад"),
-];
-const ABBR_YU: &[(&str, &str)] = &[
-    ("ul", "ulica"),
-    ("bul", "bulevar"),
-    ("ул", "улица"),
-    ("бул", "булевар"),
-];
+const ABBR_BG: &[(&str, &str)] = &[("ул", "улица"), ("бул", "булевард"), ("пл", "площад")];
+const ABBR_YU: &[(&str, &str)] = &[("ul", "ulica"), ("bul", "bulevar"), ("ул", "улица"), ("бул", "булевар")];
 const ABBR_RO: &[(&str, &str)] = &[
     ("str", "strada"),
     ("bd", "bulevardul"),
@@ -545,83 +524,23 @@ const ABBR_RO: &[(&str, &str)] = &[
     ("intr", "intrarea"),
     ("spl", "splaiul"),
 ];
-const ABBR_HU: &[(&str, &str)] = &[
-    ("u", "utca"),
-    ("krt", "korut"),
-    ("rkp", "rakpart"),
-    ("sgt", "sugarut"),
-    ("stny", "setany"),
-    ("ltp", "lakotelep"),
-];
-const ABBR_EL: &[(&str, &str)] = &[
-    ("λεωφ", "λεωφοροσ"),
-    ("πλ", "πλατεια"),
-    ("οδ", "οδοσ"),
-    ("παρ", "παροδοσ"),
-    ("leof", "leoforos"),
-];
-const ABBR_SV: &[(&str, &str)] = &[
-    ("gt", "gatan"),
-    ("vg", "vagen"),
-    ("pl", "platsen"),
-    ("gr", "grand"),
-];
-const ABBR_NO: &[(&str, &str)] = &[
-    ("gt", "gata"),
-    ("vn", "veien"),
-    ("pl", "plass"),
-];
-const ABBR_DA: &[(&str, &str)] = &[
-    ("gd", "gade"),
-    ("blvd", "boulevard"),
-    ("pl", "plads"),
-];
-const ABBR_FI: &[(&str, &str)] = &[
-    ("kt", "katu"),
-    ("pk", "polku"),
-    ("kj", "kuja"),
-    ("rn", "ranta"),
-];
-const ABBR_LT: &[(&str, &str)] = &[
-    ("aik", "aikste"),
-    ("skg", "skersgatvis"),
-];
-const ABBR_LV: &[(&str, &str)] = &[
-    ("iel", "iela"),
-    ("bulv", "bulvaris"),
-    ("pr", "prospekts"),
-    ("gat", "gatve"),
-    ("lauk", "laukums"),
-    ("al", "aleja"),
-];
-const ABBR_ET: &[(&str, &str)] = &[
-    ("tn", "tanav"),
-    ("mnt", "maantee"),
-    ("pst", "puiestee"),
-    ("pl", "plats"),
-];
-const ABBR_ID: &[(&str, &str)] = &[
-    ("psn", "persiaran"),
-    ("lbh", "lebuh"),
-    ("lbr", "lebuhraya"),
-    ("kp", "kampung"),
-    ("kg", "kampung"),
-];
+const ABBR_HU: &[(&str, &str)] =
+    &[("u", "utca"), ("krt", "korut"), ("rkp", "rakpart"), ("sgt", "sugarut"), ("stny", "setany"), ("ltp", "lakotelep")];
+const ABBR_EL: &[(&str, &str)] = &[("λεωφ", "λεωφοροσ"), ("πλ", "πλατεια"), ("οδ", "οδοσ"), ("παρ", "παροδοσ"), ("leof", "leoforos")];
+const ABBR_SV: &[(&str, &str)] = &[("gt", "gatan"), ("vg", "vagen"), ("pl", "platsen"), ("gr", "grand")];
+const ABBR_NO: &[(&str, &str)] = &[("gt", "gata"), ("vn", "veien"), ("pl", "plass")];
+const ABBR_DA: &[(&str, &str)] = &[("gd", "gade"), ("blvd", "boulevard"), ("pl", "plads")];
+const ABBR_FI: &[(&str, &str)] = &[("kt", "katu"), ("pk", "polku"), ("kj", "kuja"), ("rn", "ranta")];
+const ABBR_LT: &[(&str, &str)] = &[("aik", "aikste"), ("skg", "skersgatvis")];
+const ABBR_LV: &[(&str, &str)] =
+    &[("iel", "iela"), ("bulv", "bulvaris"), ("pr", "prospekts"), ("gat", "gatve"), ("lauk", "laukums"), ("al", "aleja")];
+const ABBR_ET: &[(&str, &str)] = &[("tn", "tanav"), ("mnt", "maantee"), ("pst", "puiestee"), ("pl", "plats")];
+const ABBR_ID: &[(&str, &str)] = &[("psn", "persiaran"), ("lbh", "lebuh"), ("lbr", "lebuhraya"), ("kp", "kampung"), ("kg", "kampung")];
 const ABBR_VI: &[(&str, &str)] = &[("dg", "duong")];
 const ABBR_AR: &[(&str, &str)] = &[("ش", "شارع"), ("ط", "طريق")];
 const ABBR_HE: &[(&str, &str)] = &[("רח", "רחוב"), ("שד", "שדרות"), ("דר", "דרך"), ("ככר", "כיכר")];
-const ABBR_UZ: &[(&str, &str)] = &[
-    ("koch", "kochasi"),
-    ("kuch", "kochasi"),
-    ("кўч", "кўчаси"),
-    ("куч", "кўчаси"),
-];
-const ABBR_AZ: &[(&str, &str)] = &[
-    ("kuc", "kucesi"),
-    ("pr", "prospekti"),
-    ("dong", "dongesi"),
-    ("meyd", "meydani"),
-];
+const ABBR_UZ: &[(&str, &str)] = &[("koch", "kochasi"), ("kuch", "kochasi"), ("кўч", "кўчаси"), ("куч", "кўчаси")];
+const ABBR_AZ: &[(&str, &str)] = &[("kuc", "kucesi"), ("pr", "prospekti"), ("dong", "dongesi"), ("meyd", "meydani")];
 const ABBR_IS: &[(&str, &str)] = &[("gt", "gata"), ("br", "braut"), ("vg", "vegur")];
 const ABBR_SQ: &[(&str, &str)] = &[("rr", "rruga"), ("blv", "bulevardi"), ("sh", "sheshi")];
 const ABBR_KA: &[(&str, &str)] = &[("ქ", "ქუჩა"), ("გამზ", "გამზირი"), ("ჩიხ", "ჩიხი"), ("შეს", "შესახვევი")];
@@ -890,7 +809,8 @@ pub fn normalize_numbers(q: &str) -> String {
         let c = chars[i];
         let prev = out.last();
         // a dash of any kind between digits
-        if matches!(c, '−' | '‐' | '‑' | '‒' | '–' | '—' | 'ー' | '―' | '－' | 'ｰ') && digit(prev) && digit(chars.get(i + 1)) {
+        if matches!(c, '−' | '‐' | '‑' | '‒' | '–' | '—' | 'ー' | '―' | '－' | 'ｰ') && digit(prev) && digit(chars.get(i + 1))
+        {
             out.push('-');
             i += 1;
             continue;
@@ -962,10 +882,7 @@ fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
         p.len() == 2
             && p[0].is_ascii_alphabetic()
             && p[1].is_ascii_alphabetic()
-            && !matches!(
-                (p[0].to_ascii_lowercase(), p[1].to_ascii_lowercase()),
-                (b's', b'a') | (b's', b'd') | (b's', b's')
-            )
+            && !matches!((p[0].to_ascii_lowercase(), p[1].to_ascii_lowercase()), (b's', b'a') | (b's', b'd') | (b's', b's'))
     }
     let b = t.as_bytes();
     if !t.is_ascii() || b.len() < 4 || !matches!(b[0], b'1'..=b'9') || !b[1..4].iter().all(u8::is_ascii_digit) {
@@ -1020,8 +937,7 @@ impl PostcodeMode {
 /// A Canadian postal code (`K1A 0B1` or `K1A0B1`, format `A1A 1A1`). Unambiguous globally.
 fn ca_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
     fn valid_letter(b: u8) -> bool {
-        b.is_ascii_alphabetic()
-            && !matches!(b.to_ascii_lowercase(), b'd' | b'f' | b'i' | b'o' | b'q' | b'u')
+        b.is_ascii_alphabetic() && !matches!(b.to_ascii_lowercase(), b'd' | b'f' | b'i' | b'o' | b'q' | b'u')
     }
     fn fsa(s: &[u8]) -> bool {
         s.len() == 3
@@ -1055,8 +971,7 @@ fn ie_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
         s.len() == 3
             && s[0].is_ascii_alphabetic()
             && s[1].is_ascii_digit()
-            && (s[2].is_ascii_digit()
-                || (s[0].eq_ignore_ascii_case(&b'd') && s[1] == b'6' && s[2].eq_ignore_ascii_case(&b'w')))
+            && (s[2].is_ascii_digit() || (s[0].eq_ignore_ascii_case(&b'd') && s[1] == b'6' && s[2].eq_ignore_ascii_case(&b'w')))
     }
     fn eircode_char(b: u8) -> bool {
         b.is_ascii_digit()
@@ -1076,11 +991,7 @@ fn ie_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
         if let Some(rn) = raw_next {
             let clean = rn.trim_end_matches([',', ';']);
             let nb = clean.as_bytes();
-            if clean.is_ascii()
-                && nb.len() == 4
-                && nb.iter().all(|&c| eircode_char(c))
-                && nb.iter().any(u8::is_ascii_digit)
-            {
+            if clean.is_ascii() && nb.len() == 4 && nb.iter().all(|&c| eircode_char(c)) && nb.iter().any(u8::is_ascii_digit) {
                 return Some((crate::build::norm_num(&format!("{t}{clean}")), true));
             }
         }
@@ -1303,17 +1214,14 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             }
             attach_letter = false;
             // Standalone house-number prefix before a digit token ("N° 681", "Nr. 12", "No. 12")
-            if is_standalone_num_prefix(raw, seg_has_text)
-                && next.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
-            {
+            if is_standalone_num_prefix(raw, seg_has_text) && next.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
                 continue;
             }
             // Trailing apartment / unit designator + number after a house number ("DEPTO 503", "Top 5", "Apt 4")
             if !out.nums.is_empty()
                 && is_unit_label(t)
-                && next.is_some_and(|n| {
-                    n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().take_while(u8::is_ascii_digit).count() <= 4
-                })
+                && next
+                    .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().take_while(u8::is_ascii_digit).count() <= 4)
             {
                 skip_next = true;
                 continue;
@@ -1618,24 +1526,34 @@ const STREET_KIND_DE: &[&str] = &[
     "stiege",
 ];
 const STREET_KIND_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "kade", "dijk", "singel", "steeg", "pad", "dreef"];
-const STREET_KIND_EN: &[&str] = &[
-    "st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy",
-];
+const STREET_KIND_EN: &[&str] =
+    &["st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy"];
 const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage", "faubourg"];
 const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
 const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
-const STREET_KIND_PL: &[&str] = &[
-    "ulica", "aleja", "aleje", "plac", "osiedle", "rynek", "bulwar", "skwer", "rondo", "droga", "szosa", "wybrzeze", "trakt", "pasaz",
-];
+const STREET_KIND_PL: &[&str] =
+    &["ulica", "aleja", "aleje", "plac", "osiedle", "rynek", "bulwar", "skwer", "rondo", "droga", "szosa", "wybrzeze", "trakt", "pasaz"];
 const STREET_KIND_CS: &[&str] = &["ulice", "namesti", "trida", "nabrezi", "sidliste", "cesta", "alej", "sad", "sady", "pasaz"];
 const STREET_KIND_SK: &[&str] = &["ulica", "namestie", "trieda", "nabrezie", "sidlisko", "cesta", "alej"];
 const STREET_KIND_RU: &[&str] = &[
-    "улица", "переулок", "проспект", "набережная", "бульвар", "площадь", "шоссе", "тупик", "проезд", "аллея", "тракт", "линия", "вал", "спуск",
+    "улица",
+    "переулок",
+    "проспект",
+    "набережная",
+    "бульвар",
+    "площадь",
+    "шоссе",
+    "тупик",
+    "проезд",
+    "аллея",
+    "тракт",
+    "линия",
+    "вал",
+    "спуск",
 ];
-const STREET_KIND_UK: &[&str] = &[
-    "вулиця", "провулок", "проспект", "набережна", "бульвар", "площа", "шосе", "тупик", "проізд", "алея", "узвіз", "маидан",
-];
+const STREET_KIND_UK: &[&str] =
+    &["вулиця", "провулок", "проспект", "набережна", "бульвар", "площа", "шосе", "тупик", "проізд", "алея", "узвіз", "маидан"];
 const STREET_KIND_KK: &[&str] = &["көшесі", "даңғылы", "орамы", "алаңы", "тасжолы", "жолы", "тұиығы"];
 const STREET_KIND_TR: &[&str] = &["caddesi", "cadde", "sokak", "sokagi", "bulvari", "bulvar", "meydani", "yolu"];
 const STREET_KIND_BG: &[&str] = &["улица", "булевард", "площад"];
@@ -1666,11 +1584,46 @@ const STREET_KIND_KO: &[&str] = &["대로", "로", "길"];
 const STREET_KIND_TL: &[&str] = &["barangay", "subdivision", "kalye"];
 
 const STREET_KIND_TABLES: [&[&str]; 40] = [
-    STREET_KIND_DE, STREET_KIND_EN, STREET_KIND_FR, STREET_KIND_NL, STREET_KIND_ES, STREET_KIND_PT, STREET_KIND_IT, STREET_KIND_PL,
-    STREET_KIND_CS, STREET_KIND_SK, STREET_KIND_RU, STREET_KIND_UK, STREET_KIND_KK, STREET_KIND_TR, STREET_KIND_BG, STREET_KIND_YU,
-    STREET_KIND_RO, STREET_KIND_HU, STREET_KIND_EL, STREET_KIND_SV, STREET_KIND_NO, STREET_KIND_DA, STREET_KIND_FI, STREET_KIND_LT,
-    STREET_KIND_LV, STREET_KIND_ET, STREET_KIND_ID, STREET_KIND_VI, STREET_KIND_AR, STREET_KIND_HE, STREET_KIND_UZ, STREET_KIND_AZ,
-    STREET_KIND_IS, STREET_KIND_SQ, STREET_KIND_KA, STREET_KIND_HY, STREET_KIND_FA, STREET_KIND_TH, STREET_KIND_KO, STREET_KIND_TL,
+    STREET_KIND_DE,
+    STREET_KIND_EN,
+    STREET_KIND_FR,
+    STREET_KIND_NL,
+    STREET_KIND_ES,
+    STREET_KIND_PT,
+    STREET_KIND_IT,
+    STREET_KIND_PL,
+    STREET_KIND_CS,
+    STREET_KIND_SK,
+    STREET_KIND_RU,
+    STREET_KIND_UK,
+    STREET_KIND_KK,
+    STREET_KIND_TR,
+    STREET_KIND_BG,
+    STREET_KIND_YU,
+    STREET_KIND_RO,
+    STREET_KIND_HU,
+    STREET_KIND_EL,
+    STREET_KIND_SV,
+    STREET_KIND_NO,
+    STREET_KIND_DA,
+    STREET_KIND_FI,
+    STREET_KIND_LT,
+    STREET_KIND_LV,
+    STREET_KIND_ET,
+    STREET_KIND_ID,
+    STREET_KIND_VI,
+    STREET_KIND_AR,
+    STREET_KIND_HE,
+    STREET_KIND_UZ,
+    STREET_KIND_AZ,
+    STREET_KIND_IS,
+    STREET_KIND_SQ,
+    STREET_KIND_KA,
+    STREET_KIND_HY,
+    STREET_KIND_FA,
+    STREET_KIND_TH,
+    STREET_KIND_KO,
+    STREET_KIND_TL,
 ];
 
 /// Whether `w` (in canonical index form) is a generic thoroughfare kind word for `langs` (e.g. `strasse`,

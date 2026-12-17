@@ -100,7 +100,18 @@ fn postcode_index_and_rural_commune_rescue_multi_country() {
 
     // French bis / range / AFNOR
     add_street_and_house(&mut b_fr, "fr", 2006, vec!["Rue du Château d'Eau"], "31-33", "75010", "Paris", 2.357, 48.871, 0.15);
-    add_street_and_house(&mut b_fr, "fr", 2007, vec!["Avenue du Général Leclerc"], "100 bis", "06700", "Saint-Laurent-du-Var", 7.19, 43.67, 0.12);
+    add_street_and_house(
+        &mut b_fr,
+        "fr",
+        2007,
+        vec!["Avenue du Général Leclerc"],
+        "100 bis",
+        "06700",
+        "Saint-Laurent-du-Var",
+        7.19,
+        43.67,
+        0.12,
+    );
     b_fr.finish(&dir.join("fr.idx"), "test").unwrap();
 
     // Belgium: bilingual Brussels street
@@ -258,7 +269,8 @@ fn nominatim_search_reverse_structured_api_match_metadata_and_validation() {
         assert_eq!(v["features"][0]["properties"]["match"]["interpolated"], false, "{v}");
 
         // 2. Structured parameters directly on /api (without q) + multi-country countrycodes filter
-        let (st, body) = http_get(port, "/api?street=Rue%20Saint-Dominique&housenumber=145&postalcode=75007&city=Paris&countrycodes=at,fr&match=1");
+        let (st, body) =
+            http_get(port, "/api?street=Rue%20Saint-Dominique&housenumber=145&postalcode=75007&city=Paris&countrycodes=at,fr&match=1");
         assert_eq!(st, 200, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["features"][0]["properties"]["housenumber"], "145", "{v}");
@@ -338,10 +350,7 @@ fn postcode_plus_town_and_abbreviated_town_ranks_postcode_first() {
     // Germany shard: Berlin city centre + 13599 postcode + BMW POI in 13599,
     // plus Neustadt in Holstein (23730) + pier "W" vs 67434 Neustadt an der Weinstrasse.
     let mut b_de = Builder::new("de", text::DE);
-    b_de.countries.insert(
-        "de".into(),
-        [("name".into(), "Deutschland".into()), ("en".into(), "Germany".into())].into_iter().collect(),
-    );
+    b_de.countries.insert("de".into(), [("name".into(), "Deutschland".into()), ("en".into(), "Germany".into())].into_iter().collect());
     b_de.add(&Place {
         osm_type: b'R',
         osm_id: 62422,

@@ -161,8 +161,9 @@ pub fn run(addr: &str, paths: &[String], clients: usize, seconds: f64) {
                                 }
                             }
                         }
+                        let Some(c) = conn.as_mut() else { continue };
                         let t = Instant::now();
-                        match ask(conn.as_mut().unwrap(), addr, path) {
+                        match ask(c, addr, path) {
                             Ok((_, n, close)) => {
                                 times.push(t.elapsed().as_micros().min(u32::MAX as u128) as u32);
                                 bytes += n as u64;
@@ -233,7 +234,7 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                 let mut mine: Vec<(usize, Record)> = Vec::new();
                 loop {
                     let i = {
-                        let mut q = queue.lock().unwrap();
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(i) = q.0.pop_front() {
                                 break Some(i);
@@ -241,7 +242,7 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                             if q.1 {
                                 break None;
                             }
-                            q = ready.wait(q).unwrap();
+                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let Some(i) = i else { break };
@@ -277,8 +278,8 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                     // (a kept connection the server has closed meanwhile fails before any answer: asked again once on
                     // a fresh connection, as a proxy does for a GET; the time of both counts)
                     let mut again = used;
-                    loop {
-                        match ask(conn.as_mut().unwrap(), addr, &schedule[i].1) {
+                    while let Some(c) = conn.as_mut() {
+                        match ask(c, addr, &schedule[i].1) {
                             Ok((status, n, close)) => {
                                 r.status = status;
                                 r.bytes = n.min(u32::MAX as usize) as u32;
@@ -311,7 +312,7 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                     r.done = now();
                     mine.push((i, r));
                 }
-                let mut all = records.lock().unwrap();
+                let mut all = records.lock().unwrap_or_else(|e| e.into_inner());
                 for (i, r) in mine {
                     let released = all[i].released;
                     all[i] = Record { released, ..r };
@@ -334,18 +335,18 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                 }
             }
             let t = now();
-            records.lock().unwrap()[i].released = t;
+            records.lock().unwrap_or_else(|e| e.into_inner())[i].released = t;
             lags.push(t - at);
-            queue.lock().unwrap().0.push_back(i);
+            queue.lock().unwrap_or_else(|e| e.into_inner()).0.push_back(i);
             ready.notify_one();
         }
-        queue.lock().unwrap().1 = true;
+        queue.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         ready.notify_all();
         lags.sort_unstable();
         let lag = |p: f64| if lags.is_empty() { 0 } else { lags[((lags.len() as f64 * p) as usize).min(lags.len() - 1)] };
         eprintln!("dispatch lag us: p50 {} p99 {} max {}", lag(0.5), lag(0.99), lag(1.0));
     });
-    let records = records.into_inner().unwrap();
+    let records = records.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut w = std::io::BufWriter::new(out);
     let (mut ok, mut failed, mut gave_up, mut other) = (0u64, 0u64, 0u64, 0u64);
     for (i, r) in records.iter().enumerate() {

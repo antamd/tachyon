@@ -270,13 +270,8 @@ impl World {
             }
             return Vec::new();
         }
-        let mut country: Vec<(u64, usize)> = self
-            .shards
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| Some(i) != self.world)
-            .map(|(i, s)| (s.meta.entries, i))
-            .collect();
+        let mut country: Vec<(u64, usize)> =
+            self.shards.iter().enumerate().filter(|&(i, _)| Some(i) != self.world).map(|(i, s)| (s.meta.entries, i)).collect();
         if country.len() <= REGIONAL_CAP {
             country.sort_unstable_by(|a, b| b.cmp(a));
             return country.into_iter().map(|(_, i)| i).collect();
@@ -404,9 +399,7 @@ impl World {
                     .iter()
                     .enumerate()
                     .filter(|(idx, s)| {
-                        Some(*idx) != self.world
-                            && flt.matches_country(&s.meta.cc)
-                            && bbox_shards.as_ref().is_none_or(|a| a.contains(idx))
+                        Some(*idx) != self.world && flt.matches_country(&s.meta.cc) && bbox_shards.as_ref().is_none_or(|a| a.contains(idx))
                     })
                     .map(|(idx, _)| idx)
                     .collect();
@@ -476,10 +469,8 @@ impl World {
         }
         if hits.is_empty() && p.typos && self.shards.len() > 1 {
             let fallback = self.fallback_shards(p);
-            let retry: Vec<usize> = fallback
-                .into_iter()
-                .filter(|&i| !asked.contains(&i) || (guessed > 0 && Some(i) != self.world))
-                .collect();
+            let retry: Vec<usize> =
+                fallback.into_iter().filter(|&i| !asked.contains(&i) || (guessed > 0 && Some(i) != self.world)).collect();
             if !retry.is_empty() {
                 let (more, more_asked) = self.ask(p, &retry, 0, None);
                 for i in more_asked {
@@ -621,7 +612,11 @@ impl World {
             let raw_words = if mode != crate::text::PostcodeMode::Default {
                 let parsed = search::parse_of(&p.q, mode);
                 let w = search::words_query_of(&parsed.text, langs, !ends_dot);
-                if w.is_empty() { search::words_query_of(&p.q, langs, !ends_dot) } else { w }
+                if w.is_empty() {
+                    search::words_query_of(&p.q, langs, !ends_dot)
+                } else {
+                    w
+                }
             } else {
                 search::words_query_of(&p.q, langs, !ends_dot)
             };
@@ -641,22 +636,17 @@ impl World {
             let may_have = words.iter().enumerate().all(|(k, w)| {
                 (skip_digits && w.as_bytes()[0].is_ascii_digit())
                     || (skip_kind && is_kind(w))
-                    || if k + 1 == n {
-                        s.may_have_prefix(w)
-                    } else {
-                        s.may_have_word(w)
-                    }
+                    || if k + 1 == n { s.may_have_prefix(w) } else { s.may_have_word(w) }
                     || (n >= 2
                         && crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
                     || crate::text::directional_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
                     || (k + 1 == n
-                        && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt))
-                            || {
-                                let st = crate::text::synonym_of(w, syn);
-                                st != *w && s.may_have_word(st)
-                            }))
+                        && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
+                            let st = crate::text::synonym_of(w, syn);
+                            st != *w && s.may_have_word(st)
+                        }))
             });
             if !may_have {
                 continue;
@@ -808,11 +798,7 @@ impl World {
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
             if h.is_street_house() {
-                let n = if h.num != NONE {
-                    s.num(&e, h.num).map(|n| n.0).unwrap_or_default()
-                } else {
-                    h.interp.to_string()
-                };
+                let n = if h.num != NONE { s.num(&e, h.num).map(|n| n.0).unwrap_or_default() } else { h.interp.to_string() };
                 let near = |k: &SeenNum| search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 150.0;
                 if seen_num.iter().any(|k| k.shard == h.shard && k.name == e.name && k.num == n && near(k)) {
                     continue;
@@ -1058,7 +1044,11 @@ impl World {
                                     if entry_ok || (allow_houses && e.nnum > 0) {
                                         let cc = if e.adm != NONE {
                                             let cid = s.adm(e.adm).cc;
-                                            if cid != NONE { strs.get(cid, ccbuf) } else { "" }
+                                            if cid != NONE {
+                                                strs.get(cid, ccbuf)
+                                            } else {
+                                                ""
+                                            }
                                         } else {
                                             s.meta.cc.as_str()
                                         };
@@ -1073,17 +1063,18 @@ impl World {
                                     let cid = e.class as usize;
                                     let mut cached = class_ok.get(cid).copied().unwrap_or(0);
                                     if cached == 0 {
-                                        let flt = f.unwrap();
-                                        let class = s.class(e.class);
-                                        let k = strs.get(class.key, kbuf);
-                                        let v = strs.get(class.value, vbuf);
-                                        let is = |p: &(Option<String>, Option<String>)| {
-                                            p.0.as_deref().is_none_or(|x| x == k) && p.1.as_deref().is_none_or(|x| x == v)
-                                        };
-                                        let ok = (flt.include.is_empty() || flt.include.iter().any(is)) && !flt.exclude.iter().any(is);
-                                        cached = if ok { 2 } else { 1 };
-                                        if let Some(slot) = class_ok.get_mut(cid) {
-                                            *slot = cached;
+                                        if let Some(flt) = f {
+                                            let class = s.class(e.class);
+                                            let k = strs.get(class.key, kbuf);
+                                            let v = strs.get(class.value, vbuf);
+                                            let is = |p: &(Option<String>, Option<String>)| {
+                                                p.0.as_deref().is_none_or(|x| x == k) && p.1.as_deref().is_none_or(|x| x == v)
+                                            };
+                                            let ok = (flt.include.is_empty() || flt.include.iter().any(is)) && !flt.exclude.iter().any(is);
+                                            cached = if ok { 2 } else { 1 };
+                                            if let Some(slot) = class_ok.get_mut(cid) {
+                                                *slot = cached;
+                                            }
                                         }
                                     }
                                     entry_ok = cached == 2;
@@ -1126,7 +1117,11 @@ impl World {
                                             let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
                                             if d_sq <= max_d_sq {
                                                 let d = d_sq.sqrt();
-                                                found.push((d, d, Hit { shard: i as u16, ent: id, num: k, interp: 0, score: 0.0, x: nx, y: ny }));
+                                                found.push((
+                                                    d,
+                                                    d,
+                                                    Hit { shard: i as u16, ent: id, num: k, interp: 0, score: 0.0, x: nx, y: ny },
+                                                ));
                                             }
                                         });
                                     } else {
@@ -1816,9 +1811,8 @@ impl Filter {
     }
     /// Whether house-number hits (`osm_key=place`, `osm_value=house`, `layer=house` or `layer=address`) can pass this filter.
     pub fn allows_house_number(&self) -> bool {
-        let is = |p: &(Option<String>, Option<String>)| {
-            p.0.as_ref().is_none_or(|x| x == "place") && p.1.as_ref().is_none_or(|x| x == "house")
-        };
+        let is =
+            |p: &(Option<String>, Option<String>)| p.0.as_ref().is_none_or(|x| x == "place") && p.1.as_ref().is_none_or(|x| x == "house");
         (self.include.is_empty() || self.include.iter().any(is))
             && !self.exclude.iter().any(is)
             && (self.layers.is_empty() || self.layers.iter().any(|l| l == "house" || l == "address"))
@@ -1849,7 +1843,11 @@ impl World {
             let mut ccbuf = String::new();
             let cc = if e.adm != NONE {
                 let cid = s.adm(e.adm).cc;
-                if cid != NONE { strs.get(cid, &mut ccbuf) } else { "" }
+                if cid != NONE {
+                    strs.get(cid, &mut ccbuf)
+                } else {
+                    ""
+                }
             } else {
                 s.meta.cc.as_str()
             };
@@ -1882,8 +1880,7 @@ impl World {
 /// BR `01310-100`), both standalone and (for unambiguous shapes) embedded inside full address queries.
 fn postcode_country(q: &str) -> Option<&'static str> {
     fn is_ca_letter(b: u8) -> bool {
-        b.is_ascii_alphabetic()
-            && !matches!(b.to_ascii_lowercase(), b'd' | b'f' | b'i' | b'o' | b'q' | b'u')
+        b.is_ascii_alphabetic() && !matches!(b.to_ascii_lowercase(), b'd' | b'f' | b'i' | b'o' | b'q' | b'u')
     }
     fn is_eircode_char(b: u8) -> bool {
         b.is_ascii_digit()
@@ -1941,7 +1938,12 @@ fn postcode_country(q: &str) -> Option<&'static str> {
                         && ((out[1].is_ascii_alphabetic() && out[2].is_ascii_digit())
                             || (out[1].is_ascii_digit() && out[2].is_ascii_alphanumeric()))
                 }
-                4 => out[0].is_ascii_alphabetic() && out[1].is_ascii_alphabetic() && out[2].is_ascii_digit() && out[3].is_ascii_alphanumeric(),
+                4 => {
+                    out[0].is_ascii_alphabetic()
+                        && out[1].is_ascii_alphabetic()
+                        && out[2].is_ascii_digit()
+                        && out[3].is_ascii_alphanumeric()
+                }
                 _ => false,
             };
             if ok {
@@ -2038,11 +2040,7 @@ fn postcode_country(q: &str) -> Option<&'static str> {
                 }
             }
         }
-        prev = if t.is_ascii() && (2..=4).contains(&tb.len()) && tb.iter().all(u8::is_ascii_alphanumeric) {
-            Some(t)
-        } else {
-            None
-        };
+        prev = if t.is_ascii() && (2..=4).contains(&tb.len()) && tb.iter().all(u8::is_ascii_alphanumeric) { Some(t) } else { None };
     }
     None
 }

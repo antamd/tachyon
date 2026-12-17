@@ -223,7 +223,8 @@ fn mask(bits: u8) -> u32 {
 #[inline(always)]
 fn load(b: &[u8], bit: usize) -> u64 {
     let at = bit >> 3;
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) >> (bit & 7)
+    let chunk: [u8; 8] = b[at..at + 8].try_into().expect("8-byte window");
+    u64::from_le_bytes(chunk) >> (bit & 7)
 }
 
 /// The words' letter masks (`Shard::masks`).
@@ -341,8 +342,8 @@ pub fn get(b: &[u8], pos: &mut usize) -> u64 {
             }
         }
         // three to eight bytes: load eight at once, end at the first clear high bit, pack the 7-bit groups
-        if let Some(w) = b.get(p..p + 8) {
-            let w = u64::from_le_bytes(w.try_into().unwrap());
+        if let Some(w) = b.get(p..p + 8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+            let w = u64::from_le_bytes(w);
             let stop = !w & 0x8080_8080_8080_8080;
             if stop != 0 {
                 let n = (stop.trailing_zeros() >> 3) + 1;
@@ -1149,6 +1150,8 @@ pub const LEVEL1: [Sec; 18] = [
 ];
 
 fn cast<T>(b: &[u8]) -> &[T] {
+    // SAFETY: Caller only passes primitive/POD integer/array types `T` whose bit patterns are valid for any bytes;
+    // alignment is verified immediately below.
     let (a, mid, _) = unsafe { b.align_to::<T>() };
     assert!(a.is_empty(), "section not aligned");
     mid
@@ -1183,19 +1186,20 @@ impl Shard {
             let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
             file_ident(path, &m)
         };
+        // SAFETY: Shard files are immutable read-only index files; callers follow the documented shard threat model.
         let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: {e}", path.display()))?;
         if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_V3 && &map[..8] != MAGIC_LEGACY) {
             return Err(format!("{}: not a shard of this version", path.display()));
         }
         let v4 = &map[..8] == MAGIC;
-        let n = u64::from_le_bytes(map[8..16].try_into().unwrap()) as usize;
+        let n = u64::from_le_bytes(map[8..16].try_into().expect("8-byte header count")) as usize;
         if n > 256 || map.len() < 16 + n * 24 {
             return Err(format!("{}: truncated section table", path.display()));
         }
         let mut sec = [(0usize, 0usize); N_SEC];
         for i in 0..n {
             let at = 16 + i * 24;
-            let f = |k: usize| u64::from_le_bytes(map[at + k * 8..at + k * 8 + 8].try_into().unwrap()) as usize;
+            let f = |k: usize| u64::from_le_bytes(map[at + k * 8..at + k * 8 + 8].try_into().expect("8-byte section field")) as usize;
             let (id, off, len) = (f(0), f(1), f(2));
             if !off.checked_add(len).is_some_and(|end| end <= map.len()) {
                 return Err(format!("{}: a section lies outside the file", path.display()));
@@ -1292,10 +1296,7 @@ impl Shard {
             Masks::Wide(m) => m.len(),
             Masks::Folded(m) => m.len(),
         };
-        if masks_len < nw
-            || (pairs_len != 0 && pairs_len < nw)
-            || self.s(Sec::DictLen).len() < nw
-        {
+        if masks_len < nw || (pairs_len != 0 && pairs_len < nw) || self.s(Sec::DictLen).len() < nw {
             return Err(format!("{}: word metadata sections shorter than meta.words ({nw})", path.display()));
         }
         check_u32("PostOff", Sec::PostOff, Sec::PostData, if nw > 0 { nw + 1 } else { 0 })?;
@@ -1383,6 +1384,7 @@ impl Shard {
                     let _ = self.map.advise_range(memmap2::Advice::WillNeed, at, n);
                     let mut sum = 0u8;
                     for p in (at..at + n).step_by(4096) {
+                        // SAFETY: `p` is within `at..at + n <= end <= self.map.len()`, so `&self.map[p]` is a valid mapped byte.
                         sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&self.map[p]) });
                     }
                     std::hint::black_box(sum);
@@ -1664,14 +1666,17 @@ impl Shard {
             let data = self.s(Sec::EntData);
             let fblk = far_id as usize / ENT_BLOCK;
             if fblk < blocks.len() {
+                // SAFETY: `fblk < blocks.len()`, and `_mm_prefetch` is a non-faulting hint.
                 unsafe { _mm_prefetch(blocks.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
             }
             let nblk = near_id as usize / ENT_BLOCK;
             if nblk < blocks.len() {
                 let off = blocks[nblk] as usize;
                 if off < data.len() {
+                    // SAFETY: `off < data.len()`, and `_mm_prefetch` is a non-faulting hint.
                     unsafe { _mm_prefetch(data.as_ptr().add(off) as *const i8, _MM_HINT_T0) };
                     if off + 64 < data.len() {
+                        // SAFETY: `off + 64 < data.len()`, and `_mm_prefetch` is a non-faulting hint.
                         unsafe { _mm_prefetch(data.as_ptr().add(off + 64) as *const i8, _MM_HINT_T0) };
                     }
                 }
@@ -1688,11 +1693,7 @@ impl Shard {
         let data = self.s(Sec::EntData);
         let blk = id as usize / ENT_BLOCK;
         let idx = id as usize % ENT_BLOCK;
-        let (mut cur_idx, mut p) = if cursor.0 == blk && cursor.1 <= idx {
-            (cursor.1, cursor.2)
-        } else {
-            (0, blocks[blk] as usize)
-        };
+        let (mut cur_idx, mut p) = if cursor.0 == blk && cursor.1 <= idx { (cursor.1, cursor.2) } else { (0, blocks[blk] as usize) };
         while cur_idx < idx {
             let n = get(data, &mut p) as usize;
             p += n;
@@ -2006,11 +2007,7 @@ impl Shard {
     /// Hoisted view over this shard's street polylines so reverse geocoding avoids repeated section lookups.
     #[inline]
     pub fn geom_view(&self) -> GeomView<'_> {
-        GeomView {
-            idx: cast(self.s(Sec::GeomOff)),
-            data: self.s(Sec::GeomData),
-            v4: self.v4,
-        }
+        GeomView { idx: cast(self.s(Sec::GeomOff)), data: self.s(Sec::GeomData), v4: self.v4 }
     }
     /// Simplified polylines of a street (each polyline as `(x, y)` in units of 1e-5 degrees).
     /// Returns true if the street had stored geometry.
@@ -2027,12 +2024,7 @@ impl Shard {
                 if other.is_empty() {
                     return None;
                 }
-                self.meta
-                    .name_langs
-                    .iter()
-                    .take(11)
-                    .position(|l| l.eq_ignore_ascii_case(other))
-                    .map(|i| 4 + i as u64)?
+                self.meta.name_langs.iter().take(11).position(|l| l.eq_ignore_ascii_case(other)).map(|i| 4 + i as u64)?
             }
         };
         let v: &[u64] = cast(self.s(Sec::LangNames));
@@ -2241,6 +2233,7 @@ impl<'a> HotView<'a> {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let fblk = far_id as usize / HOT_BLOCK;
             if fblk < self.offs.len() {
+                // SAFETY: `fblk < self.offs.len()`, and `_mm_prefetch` is a non-faulting hint.
                 unsafe { _mm_prefetch(self.offs.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
             }
             let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
@@ -2250,9 +2243,11 @@ impl<'a> HotView<'a> {
                 let at = base + ((idx * self.l.row) >> 3);
                 let words = base + self.l.rows_len(rows);
                 if at < self.data.len() {
+                    // SAFETY: `at < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
                     unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
                 }
                 if words < self.data.len() {
+                    // SAFETY: `words < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
                     unsafe { _mm_prefetch(self.data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
                 }
             }
@@ -2584,7 +2579,8 @@ mod tests {
             assert_eq!(fc.lower_bound(missing), want, "lower_bound missing({missing:?})");
         }
         for pfx in ["", "a", "ber", "blk01", "blk015", "mü", "東京", "zzz", &"a".repeat(70)] {
-            let want_lo = refs.iter().position(|w| w.starts_with(pfx)).map(|i| i as u32).unwrap_or_else(|| refs.partition_point(|&w| w < pfx) as u32);
+            let want_lo =
+                refs.iter().position(|w| w.starts_with(pfx)).map(|i| i as u32).unwrap_or_else(|| refs.partition_point(|&w| w < pfx) as u32);
             let want_hi = refs.iter().rposition(|w| w.starts_with(pfx)).map(|i| (i + 1) as u32).unwrap_or(want_lo);
             assert_eq!(fc.prefix_range(pfx), (want_lo, want_hi), "prefix_range({pfx:?})");
         }

@@ -304,6 +304,7 @@ pub unsafe extern "C" fn tachyon_close(world: *mut TachyonWorld) {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
     use crate::build::{BuildOptions, Builder, Kind, Place};
@@ -326,7 +327,19 @@ mod tests {
         unsafe {
             assert!(tachyon_open(std::ptr::null(), 0).is_null());
             assert_eq!(tachyon_reload(std::ptr::null_mut()), -1);
-            assert!(tachyon_search(std::ptr::null(), std::ptr::null(), f64::NAN, f64::NAN, f64::NAN, 0, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()).is_null());
+            assert!(tachyon_search(
+                std::ptr::null(),
+                std::ptr::null(),
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null()
+            )
+            .is_null());
             assert!(tachyon_reverse(std::ptr::null(), 16.37, 48.20, 0, 1.0, std::ptr::null(), std::ptr::null(), std::ptr::null()).is_null());
             assert!(tachyon_info(std::ptr::null()).is_null());
             tachyon_string_free(std::ptr::null_mut());
@@ -340,7 +353,20 @@ mod tests {
         assert_eq!(take_string(unsafe { tachyon_info(w) }), "[]");
         let cq = CString::new("Stephansplatz").unwrap();
         assert_eq!(
-            take_string(unsafe { tachyon_search(w, cq.as_ptr(), f64::NAN, f64::NAN, f64::NAN, 5, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()) }),
+            take_string(unsafe {
+                tachyon_search(
+                    w,
+                    cq.as_ptr(),
+                    f64::NAN,
+                    f64::NAN,
+                    f64::NAN,
+                    5,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            }),
             r#"{"features":[],"type":"FeatureCollection"}"#
         );
 
@@ -405,11 +431,14 @@ mod tests {
         // Forward search with house number + English lang
         let q_hnr = CString::new("Stephansplatz 3 Wien").unwrap();
         let lang_en = CString::new("en").unwrap();
-        let res = take_string(unsafe { tachyon_search(w, q_hnr.as_ptr(), 16.37, 48.21, 14.0, 5, lang_en.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()) });
+        let res = take_string(unsafe {
+            tachyon_search(w, q_hnr.as_ptr(), 16.37, 48.21, 14.0, 5, lang_en.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null())
+        });
         assert!(res.contains("\"housenumber\":\"3\""), "expected house 3 in {res}");
 
         // Reverse geocoding
-        let rev = take_string(unsafe { tachyon_reverse(w, 16.3726, 48.2086, 3, 0.5, lang_en.as_ptr(), std::ptr::null(), std::ptr::null()) });
+        let rev =
+            take_string(unsafe { tachyon_reverse(w, 16.3726, 48.2086, 3, 0.5, lang_en.as_ptr(), std::ptr::null(), std::ptr::null()) });
         assert!(rev.contains("Stephansplatz"), "expected Stephansplatz in {rev}");
 
         unsafe { tachyon_close(w) };

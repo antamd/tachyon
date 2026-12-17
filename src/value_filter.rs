@@ -55,7 +55,7 @@ pub fn parse(args: &[String]) -> Result<Vec<Rule>, String> {
                     kept: AtomicU64::new(0),
                     excluded: AtomicU64::new(0),
                 });
-                rules.last_mut().unwrap()
+                rules.last_mut().expect("rule was just pushed")
             }
         };
         let file = std::fs::read_to_string(path).map_err(|e| format!("{flag} {path}: {e}"))?;

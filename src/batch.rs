@@ -211,11 +211,7 @@ impl RowOut {
         };
         let entry_name = s.str(name_id).unwrap_or_default();
         let (name, street, housenumber, kind) = if h.is_street_house() {
-            let hn = if h.num != NONE {
-                s.num(&e, h.num).map(|n| n.0).unwrap_or_default()
-            } else {
-                h.interp.to_string()
-            };
+            let hn = if h.num != NONE { s.num(&e, h.num).map(|n| n.0).unwrap_or_default() } else { h.interp.to_string() };
             (String::new(), entry_name, hn, "house".to_string())
         } else {
             (
@@ -272,11 +268,7 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "query column {:?} not found in header {:?}",
-                        opts.col.as_deref().unwrap_or("q"),
-                        headers
-                    ),
+                    format!("query column {:?} not found in header {:?}", opts.col.as_deref().unwrap_or("q"), headers),
                 ));
             }
         }
@@ -316,16 +308,9 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
     }
     writer.write_all(b"\n")?;
 
-    let threads = if opts.threads > 0 {
-        opts.threads.clamp(1, 32)
-    } else {
-        std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
-    };
-    let radius_km = if opts.radius_km.is_finite() && opts.radius_km > 0.0 {
-        opts.radius_km.clamp(0.001, 50.0)
-    } else {
-        1.0
-    };
+    let threads =
+        if opts.threads > 0 { opts.threads.clamp(1, 32) } else { std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) };
+    let radius_km = if opts.radius_km.is_finite() && opts.radius_km > 0.0 { opts.radius_km.clamp(0.001, 50.0) } else { 1.0 };
 
     let mut stats = BatchStats::default();
     let mut raw_chunk: Vec<String> = Vec::with_capacity(CHUNK_ROWS);
@@ -350,10 +335,7 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
         let parsed_rows: Vec<Vec<String>> = raw_chunk.iter().map(|l| split_csv_line(l, sep)).collect();
         let n_rows = parsed_rows.len();
         let results: Vec<RowOut> = if threads == 1 || n_rows < 16 {
-            parsed_rows
-                .iter()
-                .map(|row| geocode_row(w, row, q_idx, lon_idx, lat_idx, opts, radius_km))
-                .collect()
+            parsed_rows.iter().map(|row| geocode_row(w, row, q_idx, lon_idx, lat_idx, opts, radius_km)).collect()
         } else {
             let chunk_size = n_rows.div_ceil(threads);
             let mut parts: Vec<Vec<RowOut>> = Vec::with_capacity(threads);
@@ -361,10 +343,7 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
                 let mut handles = Vec::new();
                 for slice in parsed_rows.chunks(chunk_size) {
                     handles.push(scope.spawn(move || {
-                        slice
-                            .iter()
-                            .map(|row| geocode_row(w, row, q_idx, lon_idx, lat_idx, opts, radius_km))
-                            .collect::<Vec<_>>()
+                        slice.iter().map(|row| geocode_row(w, row, q_idx, lon_idx, lat_idx, opts, radius_km)).collect::<Vec<_>>()
                     }));
                 }
                 for h in handles {

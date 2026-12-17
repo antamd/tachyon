@@ -7,14 +7,15 @@
 # On SIGTERM `serve` stops cleanly: podman passes the signal on, and the script inside stops gunicorn and Postgres.
 # NOM: the engine's folder (default ${LOAD_ROOT:-./bench-data}/engines/nominatim); OSM: the folder mounted at /osm.
 # The image is pinned by its digest. An import is stopped when the data disk has less than MIN_FREE_GB (43) free.
+set -eu
 HERE=$(dirname "$(readlink -f "$0")")
 E=${ENGINES:-${LOAD_ROOT:-./bench-data}/engines}
 NOM=${NOM:-$E/nominatim}
 OSM=${OSM:-$E/osm/dl}
 IMAGE=docker.io/mediagis/nominatim@sha256:ebe33d68b77144da943e530fb22d35d49136361d3851de463bb1dce9f08a0ca0
-MODE=$1
+MODE=${1:-}
 if [ "$MODE" = stop ]; then
-    for c in $("$HERE/pod" ps --format '{{.Names}}' | grep '^nominatim-'); do "$HERE/pod" stop -t 30 "$c" >/dev/null; "$HERE/pod" rm -f "$c" >/dev/null 2>&1; echo "stopped $c"; done
+    for c in $("$HERE/pod" ps --format '{{.Names}}' | grep '^nominatim-' || true); do "$HERE/pod" stop -t 30 "$c" >/dev/null || true; "$HERE/pod" rm -f "$c" >/dev/null 2>&1 || true; echo "stopped $c"; done
     exit 0
 fi
 mkdir -p "$NOM/data"
@@ -36,7 +37,7 @@ while kill -0 $P 2>/dev/null; do
     echo "$(date +%T) free ${free}G $(du -s -BG "$NOM/data" 2>/dev/null | cut -f1)" >> "$NOM/disk.log"
     if [ "$free" -lt "$MIN" ]; then
         echo "$(date +%T) less than ${MIN}G free: stopping the import" | tee -a "$NOM/disk.log"
-        "$HERE/pod" stop -t 30 "$NAME"
+        "$HERE/pod" stop -t 30 "$NAME" || true
     fi
     sleep 30
 done

@@ -47,7 +47,19 @@ fn block_bits(lens: &[u8], a: u8, span: u8) -> u32 {
 /// Hardware POPCNT variant of `typo_body` (used when `popcnt` or ARM64 `cnt` is available).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn typo_body_popcnt<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+fn typo_body_popcnt<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    qm: u64,
+    qp: u64,
+    maxd: usize,
+    out: &mut Vec<u32>,
+) {
     if b < a || lo >= hi {
         return;
     }
@@ -75,7 +87,17 @@ fn typo_body_popcnt<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize,
 /// Hardware POPCNT variant of `prefix_body`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn prefix_body_popcnt<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+fn prefix_body_popcnt<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    longer: u8,
+    qm: u64,
+    qp: u64,
+    out: &mut Vec<u32>,
+) {
     if longer == u8::MAX || lo >= hi {
         return;
     }
@@ -100,7 +122,19 @@ fn prefix_body_popcnt<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usiz
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn typo_body<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+fn typo_body<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    qm: u64,
+    qp: u64,
+    maxd: usize,
+    out: &mut Vec<u32>,
+) {
     if b < a || lo >= hi {
         return;
     }
@@ -160,11 +194,27 @@ unsafe fn avx2_block_bits32(ptr: *const u8, va: std::arch::x86_64::__m256i, vspa
     _mm256_movemask_epi8(ok) as u32
 }
 
+/// # Safety
+/// - CPU must support `avx2`, `popcnt`, and `bmi1`.
+/// - Caller must guarantee `lo <= hi`, `hi <= lens.len()`, `hi <= masks.len()`, and `pairs.is_empty() || hi <= pairs.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn typo_avx2<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+unsafe fn typo_avx2<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    qm: u64,
+    qp: u64,
+    maxd: usize,
+    out: &mut Vec<u32>,
+) {
     use std::arch::x86_64::*;
+    debug_assert!(lo <= hi && hi <= lens.len() && hi <= masks.len() && (pairs.is_empty() || hi <= pairs.len()));
     if b < a || lo >= hi {
         return;
     }
@@ -208,11 +258,25 @@ unsafe fn typo_avx2<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize,
     }
 }
 
+/// # Safety
+/// - CPU must support `avx2`, `popcnt`, and `bmi1`.
+/// - Caller must guarantee `lo <= hi`, `hi <= lens.len()`, `hi <= masks.len()`, and `pairs.is_empty() || hi <= pairs.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn prefix_avx2<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+unsafe fn prefix_avx2<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    longer: u8,
+    qm: u64,
+    qp: u64,
+    out: &mut Vec<u32>,
+) {
     use std::arch::x86_64::*;
+    debug_assert!(lo <= hi && hi <= lens.len() && hi <= masks.len() && (pairs.is_empty() || hi <= pairs.len()));
     if longer == u8::MAX || lo >= hi {
         return;
     }
@@ -256,7 +320,12 @@ unsafe fn prefix_avx2<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usiz
 /// ARM64 NEON 16-lane length filter + hardware `cnt` popcount.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn neon_block_bits16(ptr: *const u8, va: std::arch::aarch64::uint8x16_t, vspan: std::arch::aarch64::uint8x16_t, vbit: std::arch::aarch64::uint8x16_t) -> u16 {
+unsafe fn neon_block_bits16(
+    ptr: *const u8,
+    va: std::arch::aarch64::uint8x16_t,
+    vspan: std::arch::aarch64::uint8x16_t,
+    vbit: std::arch::aarch64::uint8x16_t,
+) -> u16 {
     use std::arch::aarch64::*;
     let v = vld1q_u8(ptr);
     let diff = vsubq_u8(v, va);
@@ -267,11 +336,27 @@ unsafe fn neon_block_bits16(ptr: *const u8, va: std::arch::aarch64::uint8x16_t, 
     lo | (hi << 8)
 }
 
+/// # Safety
+/// - CPU must support `neon`.
+/// - Caller must guarantee `lo <= hi`, `hi <= lens.len()`, `hi <= masks.len()`, and `pairs.is_empty() || hi <= pairs.len()`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn typo_neon<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+unsafe fn typo_neon<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    qm: u64,
+    qp: u64,
+    maxd: usize,
+    out: &mut Vec<u32>,
+) {
     use std::arch::aarch64::*;
+    debug_assert!(lo <= hi && hi <= lens.len() && hi <= masks.len() && (pairs.is_empty() || hi <= pairs.len()));
     if b < a || lo >= hi {
         return;
     }
@@ -302,11 +387,25 @@ unsafe fn typo_neon<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize,
     }
 }
 
+/// # Safety
+/// - CPU must support `neon`.
+/// - Caller must guarantee `lo <= hi`, `hi <= lens.len()`, `hi <= masks.len()`, and `pairs.is_empty() || hi <= pairs.len()`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn prefix_neon<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+unsafe fn prefix_neon<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    longer: u8,
+    qm: u64,
+    qp: u64,
+    out: &mut Vec<u32>,
+) {
     use std::arch::aarch64::*;
+    debug_assert!(lo <= hi && hi <= lens.len() && hi <= masks.len() && (pairs.is_empty() || hi <= pairs.len()));
     if longer == u8::MAX || lo >= hi {
         return;
     }
@@ -347,7 +446,8 @@ fn fast() -> bool {
     use std::sync::OnceLock;
     static FAST: OnceLock<bool> = OnceLock::new();
     *FAST.get_or_init(|| {
-        std::env::var_os("TACHYON_NO_SIMD").is_none() && std::env::var_os("ORTOLAN_NO_SIMD").is_none()
+        std::env::var_os("TACHYON_NO_SIMD").is_none()
+            && std::env::var_os("ORTOLAN_NO_SIMD").is_none()
             && is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("popcnt")
             && is_x86_feature_detected!("bmi1")
@@ -356,16 +456,38 @@ fn fast() -> bool {
 
 /// The words in [lo, hi) of length a..=b whose letters and pairs are within `maxd` typos of the query word's
 /// (`qm`, `qp`), in order, appended to `out`.
+///
+/// # Panics
+/// Panics if `lo > hi`, `hi > lens.len()`, `hi > masks.len()`, or `!pairs.is_empty() && hi > pairs.len()`.
 #[allow(clippy::too_many_arguments)]
-pub fn typo<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize, out: &mut Vec<u32>) {
+pub fn typo<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    qm: u64,
+    qp: u64,
+    maxd: usize,
+    out: &mut Vec<u32>,
+) {
+    assert!(
+        lo <= hi && hi <= lens.len() && hi <= masks.len() && (pairs.is_empty() || hi <= pairs.len()),
+        "scan::typo range [{lo}..{hi}) out of bounds (lens={}, masks={}, pairs={})",
+        lens.len(),
+        masks.len(),
+        pairs.len()
+    );
     #[cfg(target_arch = "x86_64")]
     if fast() {
-        // SAFETY: the processor has AVX2, POPCNT and BMI1 (checked once above)
+        // SAFETY: the processor has AVX2, POPCNT and BMI1 (checked once above), and [lo..hi) bounds were asserted above.
         return unsafe { typo_avx2(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out) };
     }
     #[cfg(target_arch = "aarch64")]
     if fast_neon() {
-        // SAFETY: NEON is mandatory on aarch64
+        // SAFETY: NEON is mandatory on aarch64, and [lo..hi) bounds were asserted above.
         return unsafe { typo_neon(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out) };
     }
     typo_body(lens, masks, pairs, lo, hi, a, b, qm, qp, maxd, out)
@@ -373,29 +495,54 @@ pub fn typo<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usi
 
 /// The words in [lo, hi) longer than `longer` that have the query word's letters but one and its pairs but three:
 /// the candidates for a typo in a word still being typed, in order, appended to `out`.
+///
+/// # Panics
+/// Panics if `lo > hi`, `hi > lens.len()`, `hi > masks.len()`, or `!pairs.is_empty() && hi > pairs.len()`.
 #[allow(clippy::too_many_arguments)]
 pub fn prefix<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64, out: &mut Vec<u32>) {
+    assert!(
+        lo <= hi && hi <= lens.len() && hi <= masks.len() && (pairs.is_empty() || hi <= pairs.len()),
+        "scan::prefix range [{lo}..{hi}) out of bounds (lens={}, masks={}, pairs={})",
+        lens.len(),
+        masks.len(),
+        pairs.len()
+    );
     #[cfg(target_arch = "x86_64")]
     if fast() {
-        // SAFETY: as above
+        // SAFETY: the processor has AVX2, POPCNT and BMI1 (checked once above), and [lo..hi) bounds were asserted above.
         return unsafe { prefix_avx2(lens, masks, pairs, lo, hi, longer, qm, qp, out) };
     }
     #[cfg(target_arch = "aarch64")]
     if fast_neon() {
-        // SAFETY: NEON is mandatory on aarch64
+        // SAFETY: NEON is mandatory on aarch64, and [lo..hi) bounds were asserted above.
         return unsafe { prefix_neon(lens, masks, pairs, lo, hi, longer, qm, qp, out) };
     }
     prefix_body(lens, masks, pairs, lo, hi, longer, qm, qp, out)
 }
 
 /// The loop `typo` replaced.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn scalar_typo<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, a: u8, b: u8, qm: u64, qp: u64, maxd: usize) -> Vec<u32> {
+pub fn scalar_typo<M: Mask>(
+    lens: &[u8],
+    masks: &[M],
+    pairs: &[u64],
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    qm: u64,
+    qp: u64,
+    maxd: usize,
+) -> Vec<u32> {
     let mut out = Vec::new();
     for (k, _) in lens[lo..hi].iter().enumerate().filter(|(_, &l)| l >= a && l <= b) {
         let i = lo + k;
         let m = masks[i].wide();
-        if (qm & !m).count_ones() as usize > maxd || (m & !qm).count_ones() as usize > maxd || (qp & !pairs[i]).count_ones() as usize > 3 * maxd {
+        if (qm & !m).count_ones() as usize > maxd
+            || (m & !qm).count_ones() as usize > maxd
+            || (qp & !pairs[i]).count_ones() as usize > 3 * maxd
+        {
             continue;
         }
         out.push(i as u32);
@@ -404,6 +551,7 @@ pub fn scalar_typo<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, 
 }
 
 /// The loop `prefix` replaced.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn scalar_prefix<M: Mask>(lens: &[u8], masks: &[M], pairs: &[u64], lo: usize, hi: usize, longer: u8, qm: u64, qp: u64) -> Vec<u32> {
     let mut out = Vec::new();
@@ -498,5 +646,77 @@ mod tests {
             assert!(whole.iter().all(|i| got.binary_search(i).is_ok()));
         }
         assert!(more > 0, "random masks this dense must fold some letters together");
+    }
+
+    #[test]
+    fn empty_and_pairless_ranges_are_safe() {
+        let mut out = Vec::new();
+        typo::<u64>(&[], &[], &[], 0, 0, 1, 5, 0, 0, 1, &mut out);
+        prefix::<u64>(&[], &[], &[], 0, 0, 1, 0, 0, &mut out);
+        assert!(out.is_empty());
+
+        let lens = vec![6u8; 65];
+        let masks = vec![0u64; 65];
+        typo(&lens, &masks, &[], 0, 65, 5, 7, 0, 0, 1, &mut out);
+        assert_eq!(out.len(), 65);
+        out.clear();
+        prefix(&lens, &masks, &[], 0, 65, 5, 0, 0, &mut out);
+        assert_eq!(out.len(), 65);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn typo_rejects_hi_past_lens() {
+        let mut out = Vec::new();
+        typo(&[5u8; 4], &[0u64; 64], &[0u64; 64], 0, 64, 4, 6, 0, 0, 1, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn typo_rejects_hi_past_masks() {
+        let mut out = Vec::new();
+        typo(&[5u8; 64], &[0u64; 4], &[0u64; 64], 0, 64, 4, 6, 0, 0, 1, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn typo_rejects_hi_past_pairs() {
+        let mut out = Vec::new();
+        typo(&[5u8; 64], &[0u64; 64], &[0u64; 4], 0, 64, 4, 6, 0, 0, 1, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn typo_rejects_inverted_range() {
+        let mut out = Vec::new();
+        typo(&[5u8; 64], &[0u64; 64], &[], 10, 5, 4, 6, 0, 0, 1, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn prefix_rejects_hi_past_lens() {
+        let mut out = Vec::new();
+        prefix(&[5u8; 4], &[0u64; 64], &[0u64; 64], 0, 64, 3, 0, 0, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn prefix_rejects_hi_past_masks() {
+        let mut out = Vec::new();
+        prefix(&[5u8; 64], &[0u64; 4], &[0u64; 64], 0, 64, 3, 0, 0, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn prefix_rejects_hi_past_pairs() {
+        let mut out = Vec::new();
+        prefix(&[5u8; 64], &[0u64; 64], &[0u64; 4], 0, 64, 3, 0, 0, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn prefix_rejects_inverted_range() {
+        let mut out = Vec::new();
+        prefix(&[5u8; 64], &[0u64; 64], &[], 10, 5, 3, 0, 0, &mut out);
     }
 }

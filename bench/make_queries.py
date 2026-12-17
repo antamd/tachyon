@@ -341,18 +341,58 @@ def lines(a):
     if not a.dump:
         yield from sys.stdin
         return
-    cmd = f"zstd -dc {shq(a.dump)}" if a.dump.endswith(".zst") else f"cat {shq(a.dump)}"
-    if a.grep:
-        pat = "|".join(a.cc.split(","))
-        cmd += f" | LC_ALL=C grep -E '\"country_code\":\"({pat})\"|NominatimDumpFile'"
-    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-    yield from p.stdout
-    p.wait()
+    zstd_proc = None
+    src_file = None
+    grep_proc = None
+    try:
+        if a.dump.endswith(".zst"):
+            zstd_proc = subprocess.Popen(
+                ["zstd", "-dc", "--", a.dump],
+                stdout=subprocess.PIPE,
+                **({} if a.grep else {"text": True, "encoding": "utf-8", "errors": "replace"}),
+            )
+            if not a.grep:
+                yield from zstd_proc.stdout
+                return
+            grep_stdin = zstd_proc.stdout
+        else:
+            if not a.grep:
+                with open(a.dump, "r", encoding="utf-8", errors="replace") as f:
+                    yield from f
+                return
+            src_file = open(a.dump, "rb")
+            grep_stdin = src_file
 
-
-def shq(s):
-    return "'" + s.replace("'", "'\\''") + "'"
-
+        ccs = [re.sub(r"([.^$*+?{}\[\]\\|()])", r"\\\1", c.strip()) for c in a.cc.split(",") if c.strip()]
+        pat = f'"country_code":"({"|".join(ccs)})"|NominatimDumpFile'
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+        grep_proc = subprocess.Popen(
+            ["grep", "-E", "--", pat],
+            stdin=grep_stdin,
+            stdout=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if zstd_proc is not None and zstd_proc.stdout is not None:
+            zstd_proc.stdout.close()
+        if src_file is not None:
+            src_file.close()
+            src_file = None
+        yield from grep_proc.stdout
+    finally:
+        if grep_proc is not None:
+            if grep_proc.stdout is not None:
+                grep_proc.stdout.close()
+            grep_proc.wait()
+        if zstd_proc is not None:
+            if zstd_proc.stdout is not None:
+                zstd_proc.stdout.close()
+            zstd_proc.wait()
+        if src_file is not None:
+            src_file.close()
 
 NAME_RE = re.compile(r'"name":\{"name":"((?:[^"\\]|\\.)*)"')
 HN_RE = re.compile(r'"housenumber":"((?:[^"\\]|\\.)*)"')

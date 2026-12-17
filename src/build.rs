@@ -4,7 +4,9 @@
 //! Entries are numbered by rank (importance first), so every posting list starts with its most important
 //! entries and a search that cannot look at all of a common word's entries looks at the best ones.
 use crate::category;
-use crate::format::{self, put, put_signed, Hot, Meta, Sec, SecWrite, Sections, Writer, CELL, ENT_BLOCK, HOT_BLOCK, NONE, PFX_KEY, PFX_MIN_WORDS, PFX_TOP};
+use crate::format::{
+    self, put, put_signed, Hot, Meta, Sec, SecWrite, Sections, Writer, CELL, ENT_BLOCK, HOT_BLOCK, NONE, PFX_KEY, PFX_MIN_WORDS, PFX_TOP,
+};
 use crate::text;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::hash::BuildHasherDefault;
@@ -527,7 +529,15 @@ pub fn is_mobile_poi(key: &str, value: &str, importance: f32) -> bool {
         "highway" => matches!(value, "bus_stop" | "services" | "rest_area" | "motorway_junction"),
         "leisure" => matches!(
             value,
-            "park" | "swimming_pool" | "sports_centre" | "stadium" | "fitness_centre" | "playground" | "marina" | "beach_resort" | "water_park"
+            "park"
+                | "swimming_pool"
+                | "sports_centre"
+                | "stadium"
+                | "fitness_centre"
+                | "playground"
+                | "marina"
+                | "beach_resort"
+                | "water_park"
         ),
         "historic" => matches!(value, "castle" | "monument" | "memorial" | "ruins" | "archaeological_site"),
         "natural" => matches!(value, "peak" | "beach" | "glacier" | "spring" | "hot_spring" | "cave_entrance" | "waterfall"),
@@ -853,7 +863,14 @@ impl Numbers {
         self.classes.len() as u32 - 1
     }
     fn adm(&mut self, city: &str, district: &str, county: &str, state: &str, cc: &str, locality: &str) -> u32 {
-        let k = [self.strs.id(city), self.strs.id(district), self.strs.id(county), self.strs.id(state), self.strs.id(cc), self.strs.id(locality)];
+        let k = [
+            self.strs.id(city),
+            self.strs.id(district),
+            self.strs.id(county),
+            self.strs.id(state),
+            self.strs.id(cc),
+            self.strs.id(locality),
+        ];
         self.adm_of(k)
     }
     fn adm_of(&mut self, k: [u32; 6]) -> u32 {
@@ -875,7 +892,6 @@ impl Numbers {
             _ => self.street_key(if first_name { &p.names[0] } else { &p.street }),
         }
     }
-
 
     /// Reuses the previous tuple when its texts match.
     fn place_adm(&mut self, p: &Place) -> u32 {
@@ -993,11 +1009,8 @@ impl Numbers {
             lines
         };
         let (osm_type, osm_id) = if opts.keep_osm_id { (p.osm_type, p.osm_id) } else { (0, 0) };
-        let ext = if poi && !opts.keep_poi_ext {
-            [0; 4]
-        } else {
-            p.bbox.map(|b| [e7(b[0]), e7(b[1]), e7(b[2]), e7(b[3])]).unwrap_or([0; 4])
-        };
+        let ext =
+            if poi && !opts.keep_poi_ext { [0; 4] } else { p.bbox.map(|b| [e7(b[0]), e7(b[1]), e7(b[2]), e7(b[3])]).unwrap_or([0; 4]) };
         rec.entry = Some(Box::new(Entry {
             kind: p.kind,
             osm_type,
@@ -1069,7 +1082,15 @@ pub fn number_batch(langs: u64, places: Vec<Place>) -> LocalBatch {
         let r = n.rec(&p, lines, opts);
         items.push(Item::Rec(r, n.marks()));
     }
-    LocalBatch { strs: n.strs.list, str_hashes: n.strs.hashes, keys: n.keys.list, key_hashes: n.keys.hashes, adms: n.adms, classes: n.classes, items }
+    LocalBatch {
+        strs: n.strs.list,
+        str_hashes: n.strs.hashes,
+        keys: n.keys.list,
+        key_hashes: n.keys.hashes,
+        adms: n.adms,
+        classes: n.classes,
+        items,
+    }
 }
 
 /// A batch's numbers in the builder's: filled up to a place's marks just before that place.
@@ -1202,7 +1223,7 @@ impl Builder {
             self.merging = Some((tx, h));
         }
         self.queued += recs.len() as u64;
-        let (tx, _) = self.merging.as_ref().unwrap();
+        let Some((tx, _)) = self.merging.as_ref() else { return };
         tx.send(recs).expect("the merging thread stopped");
     }
     pub fn add_register_street(&mut self, s: RegisterStreet) {
@@ -1551,7 +1572,8 @@ impl Builder {
             if !self.m.drafts[from as usize].register {
                 continue;
             }
-            let have: std::collections::HashSet<String> = self.m.drafts[piece as usize].nums.iter().map(|n| norm_num(self.n.strs.get(n.0))).collect();
+            let have: std::collections::HashSet<String> =
+                self.m.drafts[piece as usize].nums.iter().map(|n| norm_num(self.n.strs.get(n.0))).collect();
             let strs = &self.n.strs;
             self.m.drafts[from as usize].nums.retain(|n| !have.contains(&norm_num(strs.get(n.0))));
         }
@@ -1611,8 +1633,8 @@ impl Builder {
                         keyed.dedup_by(|a, b| {
                             if a.1 == b.1 {
                                 const FROM_HOUSE: u64 = 1u64 << 61;
-                                if a.2.3 != 0 && (b.2.3 == 0 || ((b.2.3 & FROM_HOUSE) == 0 && (a.2.3 & FROM_HOUSE) != 0)) {
-                                    b.2.3 = a.2.3;
+                                if a.2 .3 != 0 && (b.2 .3 == 0 || ((b.2 .3 & FROM_HOUSE) == 0 && (a.2 .3 & FROM_HOUSE) != 0)) {
+                                    b.2 .3 = a.2 .3;
                                 }
                                 true
                             } else {
@@ -1694,11 +1716,7 @@ impl Builder {
             }
         }
         drop(pc_map);
-        let pc_ids = if pc_texts.is_empty() {
-            Vec::new()
-        } else {
-            words.ids(&[(&pc_texts[..], &pc_hashes[..])])
-        };
+        let pc_ids = if pc_texts.is_empty() { Vec::new() } else { words.ids(&[(&pc_texts[..], &pc_hashes[..])]) };
         drop((pc_texts, pc_hashes));
         // the dictionary sorted (words that begin alike are one range), numbers rewritten
         let (dict, final_id) = words.finish();
@@ -1846,7 +1864,8 @@ impl Builder {
         // (a v4 shard's meta is written last: it holds widths found while writing the hot rows)
         let mut meta = meta;
         if !v4 {
-            w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
+            let meta_bytes = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+            w.section(Sec::Meta, &meta_bytes)?;
         }
         let hot_tails = std::sync::Mutex::new((0u8, 0u8));
         let hot_tails = &hot_tails;
@@ -1916,35 +1935,24 @@ impl Builder {
                 // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes; synthetic `\x1f` postcode
                 // tokens get zero mask/pairs/len so fuzzy typo scans skip them in O(1))
                 if v4 && rev >= 2 {
-                    let mut masks: Vec<u32> = dict
-                        .iter()
-                        .map(|d| if d.starts_with('\x1f') { 0 } else { text::fold_mask(text::mask(d)) })
-                        .collect();
+                    let mut masks: Vec<u32> =
+                        dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { text::fold_mask(text::mask(d)) }).collect();
                     if masks.len() % 2 == 1 {
                         masks.push(0);
                     }
                     w.section_u32(Sec::DictMask, &masks)?;
                 } else {
-                    let masks: Vec<u64> = dict
-                        .iter()
-                        .map(|d| if d.starts_with('\x1f') { 0 } else { text::mask(d) })
-                        .collect();
+                    let masks: Vec<u64> = dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { text::mask(d) }).collect();
                     w.section_u64(Sec::DictMask, &masks)?;
                 }
                 if opts.word_pairs {
-                    let pairs: Vec<u64> = dict
-                        .iter()
-                        .map(|d| if d.starts_with('\x1f') { 0 } else { text::pairs(d) })
-                        .collect();
+                    let pairs: Vec<u64> = dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { text::pairs(d) }).collect();
                     w.section_u64(Sec::DictPairs, &pairs)?;
                     drop(pairs);
                 } else {
                     w.section_u64(Sec::DictPairs, &[])?;
                 }
-                let lens: Vec<u8> = dict
-                    .iter()
-                    .map(|d| if d.starts_with('\x1f') { 0 } else { d.chars().count().min(255) as u8 })
-                    .collect();
+                let lens: Vec<u8> = dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { d.chars().count().min(255) as u8 }).collect();
                 w.section(Sec::DictLen, &lens)?;
                 Ok(w)
             }),
@@ -2143,7 +2151,7 @@ impl Builder {
                         assert!(max_word_at <= u16::MAX as u32 && max_cold_at <= u16::MAX as u32, "a block of entries too large");
                     } else {
                         (h.word_at, h.cold_at) = (Hot::bits(max_word_at as u64), Hot::bits(max_cold_at as u64));
-                        *hot_tails.lock().unwrap() = (h.word_at, h.cold_at);
+                        *hot_tails.lock().unwrap_or_else(|e| e.into_inner()) = (h.word_at, h.cold_at);
                     }
                     let l = format::Layout::of(&h, rev).expect("hot row widths");
                     let mut rows = format::BitWriter::default();
@@ -2492,7 +2500,7 @@ impl Builder {
                             for wd in i..j {
                                 for &e in list(wd) {
                                     if heap.len() >= PFX_TOP * 2 {
-                                        if e >= *heap.peek().unwrap() {
+                                        if heap.peek().is_some_and(|&top| e >= top) {
                                             break;
                                         }
                                         heap.pop();
@@ -2697,9 +2705,10 @@ impl Builder {
         }
         if v4 {
             if rev >= 2 {
-                (meta.hot.word_at, meta.hot.cold_at) = *hot_tails.lock().unwrap();
+                (meta.hot.word_at, meta.hot.cold_at) = *hot_tails.lock().unwrap_or_else(|e| e.into_inner());
             }
-            w.section(Sec::Meta, &serde_json::to_vec(&meta).unwrap())?;
+            let meta_bytes = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+            w.section(Sec::Meta, &meta_bytes)?;
         }
 
         let bytes = w.finish()?;
@@ -2722,10 +2731,8 @@ fn threads() -> usize {
 fn on_threads<T: Sync, R: Send>(items: &[T], par: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Vec<R>> {
     let f = &f;
     std::thread::scope(|sc| {
-        let hs: Vec<_> = items
-            .chunks(items.len().div_ceil(par).max(1))
-            .map(|c| sc.spawn(move || c.iter().map(f).collect::<Vec<R>>()))
-            .collect();
+        let hs: Vec<_> =
+            items.chunks(items.len().div_ceil(par).max(1)).map(|c| sc.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
         hs.into_iter().map(|h| h.join().expect("a worker thread")).collect()
     })
 }
@@ -3039,5 +3046,5 @@ fn spread(points: impl Iterator<Item = (i32, i32)> + Clone) -> Option<([i32; 4],
     ys.sort_unstable();
     let (mx, my) = (xs[xs.len() / 2], ys[ys.len() / 2]);
     let best = points.min_by_key(|p| (p.0 - mx).abs() as i64 + (p.1 - my).abs() as i64)?;
-    Some(([xs[0], *ys.last().unwrap(), *xs.last().unwrap(), ys[0]], best.0, best.1))
+    Some(([xs[0], *ys.last()?, *xs.last()?, ys[0]], best.0, best.1))
 }

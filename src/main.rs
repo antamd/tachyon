@@ -18,17 +18,18 @@
 //!   tachyon load  --at host:port --schedule <file> --out <file> [--connections 256] [--give-up-ms 10000] [--session]
 //!                 the same in an open loop: each line of the schedule is "microseconds<TAB>path[<TAB>session]"
 //!   tachyon info  --data <dir or shard>                    what is in the shards and how large each part is
+//!   tachyon healthcheck [--addr 127.0.0.1:8789] [--path /health] [--timeout-ms 2000]  exit 0 when /health returns 200
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod value_filter;
 
-use tachyon::build::{number_batch, Builder, Kind, LocalBatch, Place};
-use tachyon::{batch, dump, format, load, osm, register, register_at, search, serve, text, txt, world};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use tachyon::build::{number_batch, Builder, Kind, LocalBatch, Place};
+use tachyon::{batch, dump, format, load, osm, register, register_at, search, serve, text, txt, world};
 
 /// the shard files this run has written
 static FRESH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -55,6 +56,15 @@ fn flag(args: &[String], k: &str) -> bool {
     args.iter().any(|a| a == k)
 }
 
+fn die(code: i32, msg: impl std::fmt::Display) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(code)
+}
+
+fn req_arg(args: &[String], k: &str, usage: &str) -> String {
+    arg(args, k).unwrap_or_else(|| die(2, usage))
+}
+
 /// Whether a place belongs into the world shard: what people search for from anywhere.
 fn worldwide(p: &Place) -> bool {
     match p.kind {
@@ -79,7 +89,7 @@ fn sanitize_cc(raw: &str) -> String {
 }
 
 fn prune_stale_parts(out: &Path) {
-    let fresh: Vec<PathBuf> = FRESH.lock().unwrap().clone();
+    let fresh: Vec<PathBuf> = FRESH.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut built_ccs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in &fresh {
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
@@ -132,31 +142,24 @@ struct Worker<T> {
     handle: std::thread::JoinHandle<T>,
 }
 impl<T: Send + 'static> Worker<T> {
-    fn start(mut b: Builder, then: impl FnOnce(Builder) -> T + Send + 'static) -> Worker<T> {
+    fn start(mut b: Builder, then: impl FnOnce(Builder) -> T + Send + 'static) -> Result<Worker<T>, std::io::Error> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<LocalBatch>(16);
         // frees batches off the builder thread
         let (bin, bin_rx) = std::sync::mpsc::sync_channel::<LocalBatch>(16);
-        std::thread::Builder::new()
-            .name(format!("free {}", b.cc))
-            .spawn(move || bin_rx.into_iter().for_each(drop))
-            .expect("a thread to free places");
-        let handle = std::thread::Builder::new()
-            .name(format!("build {}", b.cc))
-            .stack_size(8 << 20)
-            .spawn(move || {
-                for mut batch in rx {
-                    b.add_local(&mut batch);
-                    let _ = bin.send(batch);
-                }
-                drop(bin);
-                then(b)
-            })
-            .expect("a builder thread");
-        Worker { tx, handle }
+        std::thread::Builder::new().name(format!("free {}", b.cc)).spawn(move || bin_rx.into_iter().for_each(drop))?;
+        let handle = std::thread::Builder::new().name(format!("build {}", b.cc)).stack_size(8 << 20).spawn(move || {
+            for mut batch in rx {
+                b.add_local(&mut batch);
+                let _ = bin.send(batch);
+            }
+            drop(bin);
+            then(b)
+        })?;
+        Ok(Worker { tx, handle })
     }
     fn send(&self, batch: LocalBatch) {
-        if !batch.is_empty() {
-            self.tx.send(batch).expect("a shard's builder stopped");
+        if !batch.is_empty() && self.tx.send(batch).is_err() {
+            die(1, "a shard's builder stopped unexpectedly");
         }
     }
     fn close(self) -> std::thread::JoinHandle<T> {
@@ -177,7 +180,7 @@ fn finish(b: Builder, out: &Path, stamp: &str) {
     }
     // (a country that comes a second time in a dump that is not sorted gets a second file)
     let file = {
-        let mut fresh = FRESH.lock().unwrap();
+        let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = out.join(format!("{cc}.idx"));
         let mut part = 2;
         while fresh.contains(&file) {
@@ -243,13 +246,7 @@ fn add_registers(b: &mut Builder, regs: &[register::RegisterSpec]) {
                     if !b.sources.iter().any(|s| s == &info.source_label) {
                         b.sources.push(info.source_label.clone());
                     }
-                    eprintln!(
-                        "{}: register {}: {} streets, {} house numbers",
-                        b.cc,
-                        spec.path.display(),
-                        info.streets,
-                        info.numbers
-                    );
+                    eprintln!("{}: register {}: {} streets, {} house numbers", b.cc, spec.path.display(), info.streets, info.numbers);
                 }
             }
             Err(e) => {
@@ -322,7 +319,7 @@ fn build(args: &[String]) {
             }
         }
     }
-    let out = PathBuf::from(arg(args, "--out").expect("--out <dir>"));
+    let out = PathBuf::from(req_arg(args, "--out", "--out <dir>"));
     // (--format 3: shards a server before format 4 can read)
     match arg(args, "--format").as_deref() {
         None if flag(args, "--format") => {
@@ -374,9 +371,8 @@ fn build(args: &[String]) {
         opts.keep_osm_id = false;
     }
     tachyon::build::set_default_options(opts);
-    let states: Option<Vec<String>> = arg(args, "--state").map(|s| {
-        s.split(',').map(|x| text::fold(x.trim())).filter(|x| !x.is_empty()).collect()
-    });
+    let states: Option<Vec<String>> =
+        arg(args, "--state").map(|s| s.split(',').map(|x| text::fold(x.trim())).filter(|x| !x.is_empty()).collect());
     if states.is_none() && flag(args, "--state") {
         eprintln!("--state needs a comma-separated list of state names");
         std::process::exit(2)
@@ -396,7 +392,9 @@ fn build(args: &[String]) {
     // Reuse the state filter's fast path when neither option is set.
     let select = (states.is_some() || !rules.is_empty())
         .then_some(|p: &Place| states.as_deref().is_none_or(|st| state_matches(p, st)) && value_filter::keep(&rules, p));
-    std::fs::create_dir_all(&out).expect("the output directory");
+    if let Err(e) = std::fs::create_dir_all(&out) {
+        die(1, format!("cannot create output directory {}: {e}", out.display()));
+    }
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
     let mut registers: Vec<register::RegisterSpec> = Vec::new();
     if let Some(dir) = arg(args, "--register-at") {
@@ -492,7 +490,7 @@ fn build(args: &[String]) {
                 b.add(&p)
             },
         )
-        .expect("reading the extract");
+        .unwrap_or_else(|e| die(1, format!("reading {pbf}: {e}")));
         eprintln!(
             "{cc}: {} places from {} blocks, {} boundaries, {} nodes kept ({:.0} s)",
             st.places,
@@ -544,10 +542,11 @@ fn build(args: &[String]) {
         b.data_date = stamp.clone();
         add_registers(&mut b, &registers);
         // An explicit separator wins; otherwise the extension picks tab for .tsv/.tab and the first line is sniffed.
-        let delimiter = separator.or_else(|| match Path::new(&table).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("tsv" | "tab") => Some(b'\t'),
-            _ => None,
-        });
+        let delimiter =
+            separator.or_else(|| match Path::new(&table).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                Some("tsv" | "tab") => Some(b'\t'),
+                _ => None,
+            });
         let input: Box<dyn std::io::BufRead> = if table == "-" {
             Box::new(std::io::stdin().lock())
         } else {
@@ -600,12 +599,13 @@ fn build(args: &[String]) {
         eprintln!("--dump <file or ->");
         std::process::exit(2)
     });
-    let file = (dump != "-").then(|| std::fs::File::open(&dump).expect("the dump"));
+    let file = (dump != "-").then(|| std::fs::File::open(&dump).unwrap_or_else(|e| die(1, format!("{dump}: {e}"))));
     // Only a regular file is mapped (read-only, and not changed while the build runs); a named pipe or a
     // process substitution is read as a stream, like stdin.
     let frames = file
         .as_ref()
         .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+        // SAFETY: `f` is a regular file opened read-only and not modified while the build reads it.
         .and_then(|f| unsafe { memmap2::Mmap::map(f) }.ok());
     let multi = frames.as_ref().is_some_and(|m| dump::is_multi_frame(m));
     let input: Box<dyn std::io::Read + Send> = if multi {
@@ -626,13 +626,13 @@ fn build(args: &[String]) {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => panic!("the dump: {e}"),
+                Err(e) => die(1, format!("reading {dump}: {e}")),
             }
         }
         let chained = std::io::Read::chain(std::io::Cursor::new(head[..n].to_vec()), stream);
         let stream = std::io::BufReader::with_capacity(1 << 20, chained);
         if dump::is_zstd(&head[..n]) {
-            Box::new(zstd::stream::read::Decoder::with_buffer(stream).expect("the dump's zstd"))
+            Box::new(zstd::stream::read::Decoder::with_buffer(stream).unwrap_or_else(|e| die(1, format!("zstd decoder for {dump}: {e}"))))
         } else {
             Box::new(stream)
         }
@@ -644,7 +644,7 @@ fn build(args: &[String]) {
     let world = with_world.then(|| {
         let mut wb = Builder::new("world", 0);
         wb.name_langs = name_langs.clone();
-        Worker::start(wb, |b| b)
+        Worker::start(wb, |b| b).unwrap_or_else(|e| die(1, format!("cannot spawn world builder thread: {e}")))
     });
     // On the reading threads (DuckDB's morsels): everything about a place that needs no other place, numbering
     // included. Here, in the dump's order: the batches go to their shard's builder.
@@ -732,7 +732,9 @@ fn build(args: &[String]) {
                     running.push(w.close());
                 }
                 while live >= jobs {
-                    ended_rx.recv().expect("a shard's builder");
+                    if ended_rx.recv().is_err() {
+                        die(1, "a shard's builder terminated unexpectedly");
+                    }
                     live -= 1;
                 }
                 if done.contains(&cc) {
@@ -750,16 +752,17 @@ fn build(args: &[String]) {
                 }
                 add_registers(&mut b, &registers);
                 let (out, stamp, ended) = (out.clone(), stamp.clone(), Ended(ended_tx.clone()));
-                cur = Some((
-                    cc.clone(),
-                    Worker::start(b, move |b| {
-                        let _ended = ended;
-                        finish(b, &out, &stamp);
-                    }),
-                ));
+                let worker = Worker::start(b, move |b| {
+                    let _ended = ended;
+                    finish(b, &out, &stamp);
+                })
+                .unwrap_or_else(|e| die(1, format!("cannot spawn builder thread for {cc}: {e}")));
+                cur = Some((cc.clone(), worker));
                 live += 1;
             }
-            cur.as_ref().unwrap().1.send(lb);
+            if let Some((_, w)) = cur.as_ref() {
+                w.send(lb);
+            }
         }
         if let (Some(w), Some(lb)) = (world.as_ref(), m.world) {
             w.send(lb);
@@ -769,15 +772,17 @@ fn build(args: &[String]) {
         Some(data) if multi => dump::read_frames(data, threads, map, &mut each),
         _ => dump::read_batches(input, threads, map, &mut each),
     };
-    let (lines, bad) = res.expect("reading the dump");
+    let (lines, bad) = res.unwrap_or_else(|e| die(1, format!("reading {dump}: {e}")));
     if let Some((_, w)) = cur.take() {
         running.push(w.close());
     }
     for h in running {
-        h.join().expect("a shard's builder");
+        if h.join().is_err() {
+            die(1, "a shard's builder thread panicked");
+        }
     }
     if let Some(w) = world {
-        let mut w = w.close().join().expect("the world shard's builder");
+        let mut w = w.close().join().unwrap_or_else(|_| die(1, "the world shard's builder thread panicked"));
         w.data_date = date.clone();
         w.sources.push("OpenStreetMap (ODbL) via a Photon dump".into());
         w.countries = countries.clone();
@@ -810,7 +815,7 @@ fn main() {
     match cmd {
         "build" => build(&args),
         "serve" => {
-            let data = arg(&args, "--data").expect("--data");
+            let data = req_arg(&args, "--data", "--data <dir or shard>");
             let memo = arg(&args, "--expand-cache-mb").and_then(|v| v.parse().ok()).unwrap_or(world::MEMO_MB);
             let workers = arg(&args, "--workers")
                 .and_then(|v| v.parse().ok())
@@ -835,36 +840,41 @@ fn main() {
             serve::run(&data, &arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8789".into()), &o);
         }
         "load" if arg(&args, "--schedule").is_some() => {
-            let at = arg(&args, "--at").expect("--at host:port");
-            let file = arg(&args, "--schedule").unwrap();
+            let at = req_arg(&args, "--at", "--at host:port");
+            let file = req_arg(&args, "--schedule", "--schedule <file>");
             // each line: microseconds, the path, and optionally the session the request belongs to, which
             // --session sends along as the parameter `session` (only to an engine that reads it)
             let session = flag(&args, "--session");
-            let schedule: Vec<(u64, String)> = std::fs::read_to_string(&file)
-                .expect("the schedule")
-                .lines()
-                .filter_map(|l| {
-                    let mut f = l.split('\t');
-                    let t = f.next()?.parse().expect("microseconds");
-                    let mut path = f.next()?.to_string();
-                    if let (true, Some(s)) = (session, f.next()) {
-                        path.push_str(if path.contains('?') { "&session=" } else { "?session=" });
-                        path.push_str(s);
-                    }
-                    Some((t, path))
-                })
-                .collect();
+            let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| die(1, format!("{file}: {e}")));
+            let mut schedule: Vec<(u64, String)> = Vec::new();
+            for (idx, l) in raw.lines().enumerate() {
+                let mut f = l.split('\t');
+                let Some(t_str) = f.next() else { continue };
+                let Some(p_str) = f.next() else { continue };
+                let t: u64 = t_str.parse().unwrap_or_else(|e| die(2, format!("{file}:{}: invalid microseconds {t_str:?}: {e}", idx + 1)));
+                let mut path = p_str.to_string();
+                if let (true, Some(s)) = (session, f.next()) {
+                    path.push_str(if path.contains('?') { "&session=" } else { "?session=" });
+                    path.push_str(s);
+                }
+                schedule.push((t, path));
+            }
             let connections = arg(&args, "--connections").and_then(|v| v.parse().ok()).unwrap_or(256);
             let give_up = arg(&args, "--give-up-ms").and_then(|v| v.parse().ok()).unwrap_or(10_000);
-            let mut out = std::fs::File::create(arg(&args, "--out").expect("--out <file>")).expect("the output");
+            let out_path = req_arg(&args, "--out", "--out <file>");
+            let mut out = std::fs::File::create(&out_path).unwrap_or_else(|e| die(1, format!("{out_path}: {e}")));
             load::open_loop(&at, &schedule, connections, give_up, &mut out);
         }
         "load" => {
             // for the benchmark: tachyon load --at 127.0.0.1:8789 --paths <file of request paths> --clients 8 --seconds 10
-            let at = arg(&args, "--at").expect("--at host:port");
-            let file = arg(&args, "--paths").expect("--paths <file>");
-            let paths: Vec<String> =
-                std::fs::read_to_string(&file).expect("the paths").lines().filter(|l| !l.is_empty()).map(String::from).collect();
+            let at = req_arg(&args, "--at", "--at host:port");
+            let file = req_arg(&args, "--paths", "--paths <file>");
+            let paths: Vec<String> = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| die(1, format!("{file}: {e}")))
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
             let clients = arg(&args, "--clients").and_then(|v| v.parse().ok()).unwrap_or(1);
             let seconds = arg(&args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(10.0);
             load::run(&at, &paths, clients, seconds);
@@ -1019,8 +1029,8 @@ fn main() {
         }
         "check" => {
             let w = open();
-            let file = arg(&args, "--expect").expect("--expect <file>");
-            let text = std::fs::read_to_string(&file).expect("the file of expectations");
+            let file = req_arg(&args, "--expect", "--expect <file>");
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|e| die(1, format!("{file}: {e}")));
             let mut bad = 0;
             // each line: the query, a tab, "lon,lat" or nothing, a tab, what the first answer must contain
             for l in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
@@ -1094,8 +1104,16 @@ fn main() {
                 }
             }
         }
+        "healthcheck" => {
+            let addr = arg(&args, "--addr").unwrap_or_else(|| "127.0.0.1:8789".into());
+            let path = arg(&args, "--path").unwrap_or_else(|| "/health".into());
+            let timeout_ms = arg(&args, "--timeout-ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(2000).clamp(100, 30_000);
+            if let Err(e) = probe_health(&addr, &path, std::time::Duration::from_millis(timeout_ms)) {
+                die(1, format!("healthcheck: {e}"));
+            }
+        }
         _ => {
-            eprintln!("tachyon build | serve | query | reverse | batch | check | info   (see the README)");
+            eprintln!("tachyon build | serve | query | reverse | batch | check | info | healthcheck   (see the README)");
             std::process::exit(2);
         }
     }
@@ -1126,4 +1144,81 @@ fn line(w: &world::World, h: &search::Hit) -> String {
     }
     parts.retain(|p| !p.is_empty());
     format!("{out} | {} | {}={}", parts.join(", "), s.str(class.key).unwrap_or_default(), s.str(class.value).unwrap_or_default())
+}
+
+/// Performs a lightweight HTTP GET health probe without external tools (used by `Dockerfile` `HEALTHCHECK`).
+fn probe_health(addr: &str, path: &str, timeout: std::time::Duration) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!("invalid healthcheck path {path:?}"));
+    }
+    let addrs: Vec<_> = addr.to_socket_addrs().map_err(|e| format!("resolve {addr}: {e}"))?.collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {addr}"));
+    }
+    let mut last_err = None;
+    let mut stream = None;
+    for sock in addrs {
+        match TcpStream::connect_timeout(&sock, timeout) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut s = match stream {
+        Some(s) => s,
+        None => return Err(format!("connect {addr}: {}", last_err.map_or_else(|| "unknown error".into(), |e| e.to_string()))),
+    };
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| format!("write {addr}: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(s.take(256)).read_line(&mut line).map_err(|e| format!("read {addr}: {e}"))?;
+    let mut parts = line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if (proto == "HTTP/1.1" || proto == "HTTP/1.0") && code == "200" {
+        Ok(())
+    } else {
+        Err(format!("unexpected status from {addr}{path}: {:?}", line.trim()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn serve_once(response: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let h = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(response);
+            }
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn healthcheck_accepts_200_and_rejects_errors() {
+        let (ok_addr, h1) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(probe_health(&ok_addr, "/health", Duration::from_secs(1)).is_ok());
+        h1.join().unwrap();
+
+        let (err_addr, h2) = serve_once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        assert!(probe_health(&err_addr, "/health", Duration::from_secs(1)).is_err());
+        h2.join().unwrap();
+
+        assert!(probe_health("127.0.0.1:1", "/health\r\nX-Inject: 1", Duration::from_millis(200)).is_err());
+    }
 }

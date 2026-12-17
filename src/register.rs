@@ -118,10 +118,8 @@ pub fn scan_dir(dir: &Path) -> io::Result<Vec<RegisterSpec>> {
             } else {
                 // Allow per-country subdirectories like `registers/de/by.csv.gz`, `registers/de/nw.csv.gz`
                 let dir_cc = infer_cc_from_path(&p);
-                let mut sub: Vec<PathBuf> = std::fs::read_dir(&p)?
-                    .filter_map(|e| e.ok().map(|x| x.path()))
-                    .filter(|x| x.is_file())
-                    .collect();
+                let mut sub: Vec<PathBuf> =
+                    std::fs::read_dir(&p)?.filter_map(|e| e.ok().map(|x| x.path())).filter(|x| x.is_file()).collect();
                 sub.sort();
                 for f in sub {
                     let cc = dir_cc.clone().or_else(|| infer_cc_from_path(&f));
@@ -151,17 +149,8 @@ pub fn lv95_to_wgs84(e: f64, n: f64) -> Option<(f64, f64)> {
     }
     let y = (e - 2_600_000.0) / 1_000_000.0;
     let x = (n - 1_200_000.0) / 1_000_000.0;
-    let lon = 2.6779094
-        + 4.728982 * y
-        + 0.791484 * y * x
-        + 0.1306 * y * x * x
-        - 0.0436 * y * y * y;
-    let lat = 16.9023892
-        + 3.238272 * x
-        - 0.270978 * y * y
-        - 0.002528 * x * x
-        - 0.0447 * y * y * x
-        - 0.0140 * x * x * x;
+    let lon = 2.6779094 + 4.728982 * y + 0.791484 * y * x + 0.1306 * y * x * x - 0.0436 * y * y * y;
+    let lat = 16.9023892 + 3.238272 * x - 0.270978 * y * y - 0.002528 * x * x - 0.0447 * y * y * x - 0.0140 * x * x * x;
     Some((lon * 100.0 / 36.0, lat * 100.0 / 36.0))
 }
 
@@ -212,16 +201,8 @@ pub fn tm_wgs84_inverse(easting: f64, northing: f64, lon0_deg: f64, k0: f64, fal
     const F: f64 = 1.0 / 298.257223563;
     let n = F / (2.0 - F);
     let a = A / (1.0 + n) * (1.0 + n * n / 4.0 + n.powi(4) / 64.0);
-    let beta = [
-        n / 2.0 - 2.0 * n * n / 3.0 + 37.0 * n.powi(3) / 96.0,
-        n * n / 48.0 + n.powi(3) / 15.0,
-        17.0 * n.powi(3) / 480.0,
-    ];
-    let delta = [
-        2.0 * n - 2.0 * n * n / 3.0 - 2.0 * n.powi(3),
-        7.0 * n * n / 3.0 - 8.0 * n.powi(3) / 5.0,
-        56.0 * n.powi(3) / 15.0,
-    ];
+    let beta = [n / 2.0 - 2.0 * n * n / 3.0 + 37.0 * n.powi(3) / 96.0, n * n / 48.0 + n.powi(3) / 15.0, 17.0 * n.powi(3) / 480.0];
+    let delta = [2.0 * n - 2.0 * n * n / 3.0 - 2.0 * n.powi(3), 7.0 * n * n / 3.0 - 8.0 * n.powi(3) / 5.0, 56.0 * n.powi(3) / 15.0];
     let xi = (northing - false_n) / (k0 * a);
     let eta = (easting - false_e) / (k0 * a);
     let (mut xi2, mut eta2) = (xi, eta);
@@ -317,8 +298,7 @@ pub fn sjtsk_to_wgs84(y_west: f64, x_south: f64) -> Option<(f64, f64)> {
     let ad = std::f64::consts::FRAC_PI_2 - UQ;
     let theta = y.atan2(x);
     let d_rot = theta / n;
-    let s_ob = 2.0 * ((rho0 / r).powf(1.0 / n) * (S0 / 2.0 + std::f64::consts::FRAC_PI_4).tan()).atan()
-        - std::f64::consts::FRAC_PI_2;
+    let s_ob = 2.0 * ((rho0 / r).powf(1.0 / n) * (S0 / 2.0 + std::f64::consts::FRAC_PI_4).tan()).atan() - std::f64::consts::FRAC_PI_2;
     let u = (ad.cos() * s_ob.sin() - ad.sin() * s_ob.cos() * d_rot.cos()).clamp(-1.0, 1.0).asin();
     let dv = (s_ob.cos() * d_rot.sin() / u.cos()).clamp(-1.0, 1.0).asin();
     let lam_ferro = 42.5_f64.to_radians() - dv / alpha;
@@ -334,11 +314,7 @@ pub fn sjtsk_to_wgs84(y_west: f64, x_south: f64) -> Option<(f64, f64)> {
     const DY: f64 = 76.0;
     const DZ: f64 = 480.0;
     let nb = A_B / (1.0 - E2_B * phi_b.sin().powi(2)).sqrt();
-    let (xb, yb, zb) = (
-        nb * phi_b.cos() * lam_b.cos() + DX,
-        nb * phi_b.cos() * lam_b.sin() + DY,
-        nb * (1.0 - E2_B) * phi_b.sin() + DZ,
-    );
+    let (xb, yb, zb) = (nb * phi_b.cos() * lam_b.cos() + DX, nb * phi_b.cos() * lam_b.sin() + DY, nb * (1.0 - E2_B) * phi_b.sin() + DZ);
     const WGS_A: f64 = 6_378_137.0;
     const WGS_F: f64 = 1.0 / 298.257223563;
     let e2w = WGS_F * (2.0 - WGS_F);
@@ -542,10 +518,9 @@ fn read_ndjson(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io::R
             }
         }
         let coords = v.get("geometry").and_then(|g| g.get("coordinates")).and_then(|c| c.as_array());
-        let (Some(lon), Some(lat)) = (
-            coords.and_then(|c| c.first()).and_then(|x| x.as_f64()),
-            coords.and_then(|c| c.get(1)).and_then(|y| y.as_f64()),
-        ) else {
+        let (Some(lon), Some(lat)) =
+            (coords.and_then(|c| c.first()).and_then(|x| x.as_f64()), coords.and_then(|c| c.get(1)).and_then(|y| y.as_f64()))
+        else {
             continue;
         };
         let Some((lon, lat)) = resolve_coords(lon, lat, cc, None) else {
@@ -599,7 +574,16 @@ fn read_ndjson(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io::R
                 }
             }
         }
-        grouper.push(AddrRow { street: &street, alt_streets: &[], number: &number, postcode: &postcode, city: &city, district: &district, lon, lat });
+        grouper.push(AddrRow {
+            street: &street,
+            alt_streets: &[],
+            number: &number,
+            postcode: &postcode,
+            city: &city,
+            district: &district,
+            lon,
+            lat,
+        });
     }
     let (streets, numbers) = grouper.flush(each);
     let source_label = if is_overture {
@@ -668,15 +652,9 @@ fn find_all(headers: &[String], names: &[&str]) -> Vec<usize> {
 fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     // Check pipe separator (Australian G-NAF PSV) in addition to tab / semicolon / comma
     let pipes = header_line.bytes().filter(|&b| b == b'|').count();
-    let sep = if pipes >= 3 && !header_line.contains('\t') {
-        b'|'
-    } else {
-        detect_sep(header_line)
-    };
-    let headers: Vec<String> = split_csv_line(header_line, sep)
-        .into_iter()
-        .map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase())
-        .collect();
+    let sep = if pipes >= 3 && !header_line.contains('\t') { b'|' } else { detect_sep(header_line) };
+    let headers: Vec<String> =
+        split_csv_line(header_line, sep).into_iter().map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase()).collect();
     let has = |name: &str| headers.iter().any(|h| h == name);
 
     // Detect specific national schemas for accurate attribution, CRS, and field assembly
@@ -773,11 +751,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "number",
         ],
     );
-    let number_orient = if has("číslo domovní") {
-        find_any(&headers, &["číslo orientační"])
-    } else {
-        None
-    };
+    let number_orient = if has("číslo domovní") { find_any(&headers, &["číslo orientační"]) } else { None };
     let number_suffix = find_any(
         &headers,
         &[
@@ -796,19 +770,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     let number_extra = find_any(&headers, &["huisnummertoevoeging"]);
     let postcode = find_any(
         &headers,
-        &[
-            "code_postal",
-            "postcode",
-            "postal_code",
-            "post_code",
-            "postnr",
-            "postnummer",
-            "plz",
-            "psč",
-            "psc",
-            "kod",
-            "zip",
-        ],
+        &["code_postal", "postcode", "postal_code", "post_code", "postnr", "postnummer", "plz", "psč", "psc", "kod", "zip"],
     );
     let zip_label = find_any(&headers, &["zip_label"]);
     let city = find_any(
@@ -842,10 +804,8 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         &headers,
         &["municipality_name_nl", "municipality_name_fr", "municipality_name_de", "postname_nl", "postname_fr", "commune"],
     );
-    let district = find_any(
-        &headers,
-        &["suburb_locality", "kommunenavn", "ortsteil", "název momc", "commune", "district", "suburb", "quartier"],
-    );
+    let district =
+        find_any(&headers, &["suburb_locality", "kommunenavn", "ortsteil", "název momc", "commune", "district", "suburb", "quartier"]);
     let district_fallback = find_any(&headers, &["název části obce"]);
     let lon = find_any(
         &headers,
@@ -1045,11 +1005,7 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
                 continue;
             }
             if !orient.is_empty() {
-                let orient_full = if suf.is_empty() {
-                    orient.to_string()
-                } else {
-                    format!("{orient}{suf}")
-                };
+                let orient_full = if suf.is_empty() { orient.to_string() } else { format!("{orient}{suf}") };
                 if !base_hn.is_empty() {
                     let combined = format!("{base_hn}/{orient_full}");
                     grouper.push(AddrRow {

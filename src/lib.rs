@@ -15,7 +15,7 @@ pub mod memo;
 pub mod osm;
 pub mod register;
 pub mod register_at;
-pub mod scan;
+pub(crate) mod scan;
 pub mod search;
 pub mod serve;
 pub mod stage;

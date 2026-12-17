@@ -117,7 +117,7 @@ impl Memo {
     /// Bytes held and entries, over all parts.
     pub fn usage(&self) -> (usize, usize) {
         self.parts.iter().fold((0, 0), |a, p| {
-            let p = p.lock().unwrap();
+            let p = p.lock().unwrap_or_else(|e| e.into_inner());
             (a.0 + p.bytes, a.1 + p.map.len())
         })
     }
@@ -213,7 +213,10 @@ impl Answers {
         while got.is_none() {
             got = flight.1.wait(got).unwrap_or_else(|e| e.into_inner());
         }
-        Lookup::Hit(got.clone().unwrap())
+        match got.clone() {
+            Some(v) => Lookup::Hit(v),
+            None => Lookup::Miss(None),
+        }
     }
     /// The answer computed for a ticket (or None when it failed: the waiting compute their own).
     pub fn fill(&self, k: &str, ticket: &Arc<(Mutex<Option<Answer>>, std::sync::Condvar)>, a: Option<Answer>) {

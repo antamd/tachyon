@@ -46,10 +46,7 @@ pub fn lang_code_in(lang: &str, langs: &[String]) -> Option<u8> {
     if lang.eq_ignore_ascii_case("it") {
         return Some(3);
     }
-    langs
-        .iter()
-        .position(|x| x.eq_ignore_ascii_case(lang))
-        .map(|i| if i < 11 { (4 + i) as u8 } else { PROMOTED_LANG_CODE })
+    langs.iter().position(|x| x.eq_ignore_ascii_case(lang)).map(|i| if i < 11 { (4 + i) as u8 } else { PROMOTED_LANG_CODE })
 }
 
 /// One extra name entry loaded from `--extra-names`.
@@ -147,10 +144,7 @@ pub fn parse_extra_names(raw: &str) -> Result<(ExtraNamesMap, usize), String> {
             "r" | "relation" => b'R',
             _ => return Err(format!("line {}: unknown osm_type {:?} (expected node/way/relation or N/W/R)", idx + 1, c0)),
         };
-        let oid: u64 = cols[1]
-            .trim()
-            .parse()
-            .map_err(|_| format!("line {}: invalid osm_id {:?}", idx + 1, cols[1].trim()))?;
+        let oid: u64 = cols[1].trim().parse().map_err(|_| format!("line {}: invalid osm_id {:?}", idx + 1, cols[1].trim()))?;
         if oid == 0 {
             return Err(format!("line {}: osm_id must be positive", idx + 1));
         }
@@ -651,7 +645,11 @@ fn place(mut p: RawPlace) -> Option<Place> {
     // (translations that differ from the local name)
     let local = p.name.0.iter().find(|x| x.0 == NAME).map(|x| x.1.trim());
     let translated = p.name.1 as usize
-        + p.name.0.iter().filter(|x| (NAME_EN..=PROMOTED_LANG_CODE + 2).contains(&x.0) && !x.1.trim().is_empty() && Some(x.1.trim()) != local).count();
+        + p.name
+            .0
+            .iter()
+            .filter(|x| (NAME_EN..=PROMOTED_LANG_CODE + 2).contains(&x.0) && !x.1.trim().is_empty() && Some(x.1.trim()) != local)
+            .count();
     for (slot, v) in p.name.0 {
         if slot == NAME_EN {
             name_en = v.clone();
@@ -700,7 +698,11 @@ fn place(mut p: RawPlace) -> Option<Place> {
     // a Japanese block address: the export's "street" is the block's number and the house number the house in
     // it; the area (quarter, neighbourhood: "元町1丁目") is what people name, so it becomes the street and the
     // number "block-house" ("1368-19")
-    if p.country_code.as_deref() == Some("jp") && !housenumber.is_empty() && !street.is_empty() && street.bytes().all(|b| b.is_ascii_digit()) {
+    if p.country_code.as_deref() == Some("jp")
+        && !housenumber.is_empty()
+        && !street.is_empty()
+        && street.bytes().all(|b| b.is_ascii_digit())
+    {
         let mut area = p.address.get(NEIGHBOURHOOD);
         if area.is_empty() {
             area = p.address.get(QUARTER);
@@ -767,7 +769,8 @@ fn place(mut p: RawPlace) -> Option<Place> {
                 g.0.into_iter()
                     .take(16)
                     .map(|pts| {
-                        let u: Vec<(i32, i32)> = pts.into_iter().map(|[x, y]| ((x * 1e5).round() as i32, (y * 1e5).round() as i32)).collect();
+                        let u: Vec<(i32, i32)> =
+                            pts.into_iter().map(|[x, y]| ((x * 1e5).round() as i32, (y * 1e5).round() as i32)).collect();
                         simplify(&u, 225.0, 64)
                     })
                     .filter(|l| l.len() >= 2)
@@ -793,7 +796,11 @@ fn place(mut p: RawPlace) -> Option<Place> {
         cc: p.country_code.unwrap_or_default(),
         locality: {
             let l = p.address.take(NEIGHBOURHOOD);
-            if l.is_empty() { p.address.take(QUARTER) } else { l }
+            if l.is_empty() {
+                p.address.take(QUARTER)
+            } else {
+                l
+            }
         },
         lon,
         lat,
@@ -897,7 +904,11 @@ pub fn read_frames<T: Send>(
                 let rest = &data[off..];
                 let len = zstd::zstd_safe::find_frame_compressed_size(rest)
                     .map_err(|_| std::io::Error::other(format!("not a zstd frame at byte {off}")))?;
-                let magic = u32::from_le_bytes(rest[..4].try_into().unwrap());
+                let magic = u32::from_le_bytes(
+                    rest.get(..4)
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| std::io::Error::other(format!("truncated zstd frame at byte {off}")))?,
+                );
                 // (skippable frames, such as pzstd's frame sizes, carry no text)
                 if magic & 0xFFFF_FFF0 != 0x184D_2A50 && !feed.send(Job::Frame(rest[..len].to_vec())) {
                     return Ok(());
@@ -913,12 +924,12 @@ pub fn read_frames<T: Send>(
 
 /// Whether a file is zstd made of many frames, so `read_frames` can read it: pzstd starts with a skippable frame.
 pub fn is_multi_frame(data: &[u8]) -> bool {
-    data.len() >= 4 && u32::from_le_bytes(data[..4].try_into().unwrap()) & 0xFFFF_FFF0 == 0x184D_2A50
+    data.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_some_and(|b| u32::from_le_bytes(b) & 0xFFFF_FFF0 == 0x184D_2A50)
 }
 
 /// Whether a file starts like zstd.
 pub fn is_zstd(head: &[u8]) -> bool {
-    head.len() >= 4 && u32::from_le_bytes(head[..4].try_into().unwrap()) == 0xFD2F_B528
+    head.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_some_and(|b| u32::from_le_bytes(b) == 0xFD2F_B528)
 }
 
 /// The most text a frame may hold once decompressed, and the longest line: a dump's frames hold a few megabytes
@@ -946,9 +957,9 @@ impl Feed {
         use std::sync::atomic::Ordering;
         {
             let (mu, cv) = &*self.window;
-            let mut emitted = mu.lock().unwrap();
+            let mut emitted = mu.lock().unwrap_or_else(|e| e.into_inner());
             while self.seq.saturating_sub(*emitted) >= self.max_in_flight && !self.stop.load(Ordering::Relaxed) {
-                emitted = cv.wait(emitted).unwrap();
+                emitted = cv.wait(emitted).unwrap_or_else(|e| e.into_inner());
             }
         }
         if self.stop.load(Ordering::Relaxed) || self.tx.send((self.seq, job)).is_err() {
@@ -1057,7 +1068,7 @@ fn run<T: Send>(
             sc.spawn(move || {
                 let _stop = stop;
                 loop {
-                    let next = rx.lock().unwrap().recv();
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((seq, job)) = next else { return };
                     let mut out = Vec::new();
                     let done = match job {
@@ -1146,7 +1157,7 @@ fn run<T: Send>(
             }
             if advanced {
                 let (mu, cv) = &*window;
-                *mu.lock().unwrap() = next;
+                *mu.lock().unwrap_or_else(|e| e.into_inner()) = next;
                 cv.notify_all();
             }
         }
@@ -1184,22 +1195,13 @@ mod tests {
                 ExtraName { promoted: None, value: "Girona Old".to_string() },
             ]
         );
-        assert_eq!(
-            map.get(&(b'W', 42)).unwrap(),
-            &vec![ExtraName { promoted: None, value: "Alte Gasse".to_string() }]
-        );
-        assert_eq!(
-            map.get(&(b'N', 7)).unwrap(),
-            &vec![ExtraName { promoted: None, value: "Custom Node".to_string() }]
-        );
+        assert_eq!(map.get(&(b'W', 42)).unwrap(), &vec![ExtraName { promoted: None, value: "Alte Gasse".to_string() }]);
+        assert_eq!(map.get(&(b'N', 7)).unwrap(), &vec![ExtraName { promoted: None, value: "Custom Node".to_string() }]);
 
         let csv = "osm_type,osm_id,value\nrelation,99,\"Name, With Comma\"\n";
         let (map2, rows2) = parse_extra_names(csv).unwrap();
         assert_eq!(rows2, 1);
-        assert_eq!(
-            map2.get(&(b'R', 99)).unwrap(),
-            &vec![ExtraName { promoted: None, value: "Name, With Comma".to_string() }]
-        );
+        assert_eq!(map2.get(&(b'R', 99)).unwrap(), &vec![ExtraName { promoted: None, value: "Name, With Comma".to_string() }]);
 
         assert!(parse_extra_names("bogus\t1\tName\n").is_err());
         assert!(parse_extra_names("relation\t0\tName\n").is_err());

@@ -7,7 +7,7 @@
 #
 # Needs: the binaries in $W/bin (ortolan-final2 and its P7 variants), the shards in $D (built by part 1), Photon's
 # databases, and for the other engines what bench/engines/ sets up (their parts are skipped when they are not up).
-set -u
+set -eu
 G=${LOAD_ROOT:-./bench-data}
 R=$(cd "$(dirname "$0")/.." && pwd)
 D=$G/idx-dev2
@@ -28,13 +28,13 @@ cd $R
 step() { echo "== $(date -Is) $*" >> $L/steps.log; }
 done_() { [ -s "$1" ]; }
 wait_up() { for i in $(seq 1 600); do curl -s -m 2 "http://127.0.0.1:$1/api?q=wien&limit=1" > /dev/null && return 0; sleep 0.5; done; echo "port $1 did not come up" >> $L/steps.log; return 1; }
-pid_on() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2; }
-stop_on() { p=$(pid_on $1); [ -n "$p" ] || return 0; kill $p; for i in $(seq 1 120); do [ -d /proc/$p ] || return 0; sleep 0.5; done; kill -9 $p; sleep 1; }
+pid_on() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2 || true; }
+stop_on() { p=$(pid_on "$1"); [ -n "$p" ] || return 0; kill "$p" 2>/dev/null || true; for i in $(seq 1 120); do [ -d "/proc/$p" ] || return 0; sleep 0.5; done; kill -9 "$p" 2>/dev/null || true; sleep 1; }
 
 # ---- 1. shards built with the final code: each benchmark country from its own export, and the planet
 build_cc() {
   cc=$1; dump=$2; shift 2
-  done_ $D/final/$cc.idx && return
+  if done_ "$D/final/$cc.idx"; then return 0; fi
   mkdir -p $D/final
   zstd -dc $dump | $NEW build --dump - --out $D/final --threads 8 --stamp 2026-12-08 "$@" >> $L/build.log 2>&1
 }
@@ -51,12 +51,12 @@ if ! done_ $D/world4/world.idx; then
 fi
 mkdir -p $D/neigh4
 for c in at de ch li it si hu sk cz world; do ln -sf $D/world4/$c.idx $D/neigh4/$c.idx; done
-[ "${ONLY:-}" = shards ] && exit 0
+if [ "${ONLY:-}" = shards ]; then exit 0; fi
 
 # ---- 2. sealed sets of 2026-12-08 (counts only, never opened): Ortolan alone and on the planet, the last
 # measurement's Ortolan and Photon as recorded then, Photon with its synonym file asked again
 for cc in at gr jp de; do
-  done_ $F/sealed-$cc.json && continue
+  if done_ "$F/sealed-$cc.json"; then continue; fi
   step "quality $cc"
   case $cc in gr) PD=$G/photon/gr;; *) PD=$G/photon/$cc-own;; esac
   $NEW serve --data $D/final/$cc.idx --listen 127.0.0.1:8901 --no-warm --answer-cache-mb 0 2>> $L/serve.log &
@@ -76,9 +76,13 @@ for cc in at gr jp de; do
   if wait_up 2401; then
     python3 -I bench/run.py --set bench/queries/$cc-view-8.json --engine ortolan=http://127.0.0.1:8901 --engine photon=http://127.0.0.1:2401 \
       --pid ortolan=$(pid_on 8901) --pid photon=$(pid_on 2401) --passes 1 --keys --keys-share 0.25 --json $F/dev8-$cc.json > $L/dev8-$cc.txt 2>&1
-    [ -f bench/queries/$cc-reverse-8.json ] && python3 -I bench/run.py --reverse --set bench/queries/$cc-reverse-8.json \
-      --engine ortolan=http://127.0.0.1:8901 --engine photon=http://127.0.0.1:2401 --passes 0 --json $F/reverse-$cc.json > $L/reverse-$cc.txt 2>&1
-    [ $cc = at ] && python3 -I bench/conformance.py --photon http://127.0.0.1:2401 --ortolan http://127.0.0.1:8901 --json $F/conformance.json > $L/conformance.txt 2>&1
+    if [ -f "bench/queries/$cc-reverse-8.json" ]; then
+      python3 -I bench/run.py --reverse --set "bench/queries/$cc-reverse-8.json" \
+        --engine ortolan=http://127.0.0.1:8901 --engine photon=http://127.0.0.1:2401 --passes 0 --json "$F/reverse-$cc.json" > "$L/reverse-$cc.txt" 2>&1
+    fi
+    if [ "$cc" = at ]; then
+      python3 -I bench/conformance.py --photon http://127.0.0.1:2401 --ortolan http://127.0.0.1:8901 --json "$F/conformance.json" > "$L/conformance.txt" 2>&1
+    fi
   fi
   for p in 2401 8901 8902; do stop_on $p; done
 done
@@ -99,7 +103,7 @@ RATES=500,1000,1500,2000,2500,3000,3500,4000
 LB="python3 -I bench/load.py --cap 8G"
 NC="--serve-args=--answer-cache-mb=0"
 export LOAD_GENERATOR=$NEW
-pkill -f 'photon-1.3.0.jar' 2>/dev/null; sleep 5
+pkill -f 'photon-1.3.0.jar' 2>/dev/null || true; sleep 5
 export ORTOLAN_DATA=$D/world4
 step "load ortolan"
 done_ $LO/ortolan-8G-steps-final2.json || $LB --engine ortolan --ortolan $NEW --session $NC --phase warm,steps --rates $RATES --tag final2 > $L/load-steps.txt 2>&1

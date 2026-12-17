@@ -12,7 +12,7 @@
 # Elasticsearch's disk watermarks are set as free space (42, 41 and 40 GB): the data disk is over 90 % full, which
 # its default percentages would refuse, and 40 GB free is this machine's floor.
 # PEL: the engine's folder (default ${LOAD_ROOT:-./bench-data}/engines/pelias); OSM: the folder of the PBF.
-set -u
+set -eu
 HERE=$(dirname "$(readlink -f "$0")")
 E=${ENGINES:-${LOAD_ROOT:-./bench-data}/engines}
 PEL=${PEL:-$E/pelias}
@@ -38,7 +38,7 @@ run() { # name image [podman options --] command...   (the command runs under ta
     name=$1; image=$2; shift 2
     opts=""
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do opts="$opts $1"; shift; done
-    [ $# -gt 0 ] && shift
+    if [ $# -gt 0 ]; then shift; fi
     # shellcheck disable=SC2086
     "$HERE/pod" run --rm --init --name "pelias-$name-$TAG" --userns=keep-id --user "$(id -u):$(id -g)" --network=host --cgroups=disabled \
         -v "$PEL/data:/data" -v "$OSM:/data/openstreetmap:ro" -v "$HERE/pelias/pelias.json:/code/pelias.json:ro" $opts \
@@ -60,13 +60,13 @@ es() {
 }
 
 stop_all() {
-    for c in $("$HERE/pod" ps --format '{{.Names}}' | grep -- "-$TAG\$"); do "$HERE/pod" stop -t 20 "$c" >/dev/null 2>&1 & done
+    for c in $("$HERE/pod" ps --format '{{.Names}}' | grep -- "-$TAG\$" || true); do "$HERE/pod" stop -t 20 "$c" >/dev/null 2>&1 & done
     wait
 }
 
 case "${1:-}" in
 stop)
-    for c in $("$HERE/pod" ps --format '{{.Names}}' | grep '^pelias-'); do "$HERE/pod" stop -t 20 "$c" >/dev/null; "$HERE/pod" rm -f "$c" >/dev/null 2>&1; echo "stopped $c"; done
+    for c in $("$HERE/pod" ps --format '{{.Names}}' | grep '^pelias-' || true); do "$HERE/pod" stop -t 20 "$c" >/dev/null || true; "$HERE/pod" rm -f "$c" >/dev/null 2>&1 || true; echo "stopped $c"; done
     ;;
 prepare)
     date -u +"prepare start %FT%TZ"

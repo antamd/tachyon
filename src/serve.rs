@@ -9,9 +9,9 @@
 use crate::search::Query;
 use crate::stage::{self, Stage};
 use crate::world::{Filter, World};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -212,21 +212,81 @@ fn cache_key(path: &str, ps: &[(String, String)]) -> String {
     k.push_str(ep);
     let single: &[&str] = if ep == "/search" {
         &[
-            "q", "street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country",
-            "countrycode", "countrycodes", "lat", "lon", "limit", "zoom", "lang", "accept-language", "bbox", "viewbox",
-            "bounded", "format", "addressdetails", "interpolate",
+            "q",
+            "street",
+            "housenumber",
+            "postcode",
+            "postalcode",
+            "city",
+            "district",
+            "county",
+            "state",
+            "country",
+            "countrycode",
+            "countrycodes",
+            "lat",
+            "lon",
+            "limit",
+            "zoom",
+            "lang",
+            "accept-language",
+            "bbox",
+            "viewbox",
+            "bounded",
+            "format",
+            "addressdetails",
+            "interpolate",
         ]
     } else if ep == "/structured" {
         &[
-            "street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country",
-            "countrycode", "countrycodes", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale",
-            "dedupe", "debug", "interpolate", "match",
+            "street",
+            "housenumber",
+            "postcode",
+            "postalcode",
+            "city",
+            "district",
+            "county",
+            "state",
+            "country",
+            "countrycode",
+            "countrycodes",
+            "lat",
+            "lon",
+            "limit",
+            "zoom",
+            "lang",
+            "bbox",
+            "location_bias_scale",
+            "dedupe",
+            "debug",
+            "interpolate",
+            "match",
         ]
     } else {
         &[
-            "q", "street", "housenumber", "postcode", "postalcode", "city", "district", "county", "state", "country",
-            "countrycode", "countrycodes", "lat", "lon", "limit", "zoom", "lang", "bbox", "location_bias_scale",
-            "dedupe", "debug", "interpolate", "match",
+            "q",
+            "street",
+            "housenumber",
+            "postcode",
+            "postalcode",
+            "city",
+            "district",
+            "county",
+            "state",
+            "country",
+            "countrycode",
+            "countrycodes",
+            "lat",
+            "lon",
+            "limit",
+            "zoom",
+            "lang",
+            "bbox",
+            "location_bias_scale",
+            "dedupe",
+            "debug",
+            "interpolate",
+            "match",
         ]
     };
     for &name in single {
@@ -470,11 +530,13 @@ fn worker(sh: &Shared, extra: bool) {
             loop {
                 // past their deadline: answered at once, not searched
                 while q.front().is_some_and(|j| j.came.elapsed().as_millis() >= sh.queue_ms as u128) {
-                    let j = q.pop_front().unwrap();
-                    let _ = j.reply.send(shed(SHED_DEADLINE, &sh.stats));
+                    if let Some(j) = q.pop_front() {
+                        let _ = j.reply.send(shed(SHED_DEADLINE, &sh.stats));
+                    }
                 }
                 // oldest first while the oldest has waited briefly; under a queue, newest first
-                let j = if q.front().is_some_and(|j| j.came.elapsed().as_millis() >= OLDEST_FIRST_MS) { q.pop_back() } else { q.pop_front() };
+                let j =
+                    if q.front().is_some_and(|j| j.came.elapsed().as_millis() >= OLDEST_FIRST_MS) { q.pop_back() } else { q.pop_front() };
                 if let Some(j) = j {
                     break 'take Some(j);
                 }
@@ -540,8 +602,9 @@ fn dispatch_job(sh: &Shared, target: &str, body: Option<Vec<u8>>) -> Answer {
         if let Some(sid) = session {
             // a newer keystroke of the same person: the waiting one is answered 429 and never searched
             if let Some(k) = q.iter().position(|j| j.session == Some(sid)) {
-                let old = q.remove(k).unwrap();
-                let _ = old.reply.send(shed(SHED_REPLACED, &sh.stats));
+                if let Some(old) = q.remove(k) {
+                    let _ = old.reply.send(shed(SHED_REPLACED, &sh.stats));
+                }
             }
         }
         // bound queue depth only under genuine overload (head already waiting >= 50 ms) so brief jitter never
@@ -650,7 +713,8 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
             let is_nominatim = path.starts_with("/search");
-            let structured = path.starts_with("/structured") || (get("q").is_none_or(|v| v.trim().is_empty()) && has_structured_param(&get));
+            let structured =
+                path.starts_with("/structured") || (get("q").is_none_or(|v| v.trim().is_empty()) && has_structured_param(&get));
             let q: String = if structured {
                 match build_structured_query(&get, &mut filter) {
                     Ok(s) => s,
@@ -711,11 +775,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             }
             if q.trim().is_empty() {
                 st.bad.fetch_add(1, Relaxed);
-                let msg = if structured || is_nominatim {
-                    r#"{"message":"missing query"}"#
-                } else {
-                    r#"{"message":"missing q"}"#
-                };
+                let msg = if structured || is_nominatim { r#"{"message":"missing query"}"# } else { r#"{"message":"missing q"}"# };
                 return answer(400, "application/json", msg.into());
             }
             if !is_nominatim {
@@ -890,11 +950,8 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 let hits = w.reverse_filtered(lon, lat, limit, radius, (!filter.is_empty()).then_some(&filter));
                 stage::add(Stage::Search, t_search);
                 let t_json = Instant::now();
-                let body = if rev_format == "jsonv2" {
-                    w.nominatim_json(&hits, &lang, addressdetails, true)
-                } else {
-                    w.photon_json(&hits, &lang)
-                };
+                let body =
+                    if rev_format == "jsonv2" { w.nominatim_json(&hits, &lang, addressdetails, true) } else { w.photon_json(&hits, &lang) };
                 stage::add(Stage::Json, t_json);
                 (hits.len(), body)
             }));
@@ -984,10 +1041,34 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             m.push_str("# HELP tachyon_shed_total Requests answered without a search.\n# TYPE tachyon_shed_total counter\n");
             m.push_str(&format!("tachyon_shed_total{{reason=\"deadline\"}} {}\n", st.shed[SHED_DEADLINE].load(Relaxed)));
             m.push_str(&format!("tachyon_shed_total{{reason=\"replaced\"}} {}\n", st.shed[SHED_REPLACED].load(Relaxed)));
-            c(&mut m, "tachyon_answer_cache_hits_total", "Searches answered from the answer cache.", "counter", st.cached.load(Relaxed).to_string());
-            c(&mut m, "tachyon_ready", "1 when every shard's most used sections are read ahead.", "gauge", (sh.warm_done.load(Relaxed) as u8).to_string());
-            c(&mut m, "tachyon_io_mode", "1 while the data is not all in memory and the extra workers search too.", "gauge", (sh.io_mode.load(Relaxed) as u8).to_string());
-            c(&mut m, "tachyon_warmed_bytes_total", "Bytes read ahead at start and before swaps.", "counter", st.warmed.load(Relaxed).to_string());
+            c(
+                &mut m,
+                "tachyon_answer_cache_hits_total",
+                "Searches answered from the answer cache.",
+                "counter",
+                st.cached.load(Relaxed).to_string(),
+            );
+            c(
+                &mut m,
+                "tachyon_ready",
+                "1 when every shard's most used sections are read ahead.",
+                "gauge",
+                (sh.warm_done.load(Relaxed) as u8).to_string(),
+            );
+            c(
+                &mut m,
+                "tachyon_io_mode",
+                "1 while the data is not all in memory and the extra workers search too.",
+                "gauge",
+                (sh.io_mode.load(Relaxed) as u8).to_string(),
+            );
+            c(
+                &mut m,
+                "tachyon_warmed_bytes_total",
+                "Bytes read ahead at start and before swaps.",
+                "counter",
+                st.warmed.load(Relaxed).to_string(),
+            );
             m.push_str("# HELP tachyon_shard_asked_total Searches each shard was asked.\n# TYPE tachyon_shard_asked_total counter\n");
             for (i, s) in w.shards.iter().enumerate() {
                 let n = w.asked[i].load(Relaxed);
@@ -1092,6 +1173,25 @@ fn write_http_response(resp: &mut Vec<u8>, out: &mut impl Write, a: &Answer, o: 
     out.write_all(resp)
 }
 
+/// Reads exactly `body.len()` bytes from `rd` before `deadline`, enforcing a cumulative timeout across
+/// trickle reads so slow-body clients cannot pin worker connections past the deadline.
+fn read_body_with_deadline(rd: &mut BufReader<TcpStream>, body: &mut [u8], deadline: Instant) -> bool {
+    let mut read = 0usize;
+    while read < body.len() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let _ = rd.get_ref().set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        match rd.read(&mut body[read..]) {
+            Ok(0) => return false,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn connection(sh: &Shared, stream: TcpStream) {
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1151,7 +1251,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
             match read_line_limited(&mut rd, &mut head, rem) {
                 Ok(Some(0)) | Err(_) => return,
                 Ok(None) => {
-                    let _ = out.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ =
+                        out.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;
                 }
                 Ok(Some(n)) => size += n,
@@ -1226,8 +1327,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 }
                 Some(cl) => {
                     let mut body = vec![0u8; cl];
-                    let _ = rd.get_ref().set_read_timeout(Some(HEADER_TIMEOUT));
-                    if rd.read_exact(&mut body).is_err() {
+                    let body_deadline = Instant::now() + HEADER_TIMEOUT;
+                    if !read_body_with_deadline(&mut rd, &mut body, body_deadline) {
                         return;
                     }
                     dispatch_batch(sh, body)
@@ -1246,12 +1347,8 @@ fn connection(sh: &Shared, stream: TcpStream) {
         };
         let close = close || force_close;
         let t_write = Instant::now();
-        let written = write_http_response(
-            &mut resp,
-            &mut out,
-            &a,
-            RespOpts { method, accepts_gzip, vary_origin, cors_hdr: &cors_hdr, close },
-        );
+        let written =
+            write_http_response(&mut resp, &mut out, &a, RespOpts { method, accepts_gzip, vary_origin, cors_hdr: &cors_hdr, close });
         if target.starts_with("/api")
             || target.starts_with("/reverse")
             || target.starts_with("/structured")
@@ -1329,9 +1426,8 @@ fn memory_budget(subtract_current: bool) -> usize {
         .ok()
         .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1).and_then(num)))
         .map_or(u64::MAX, |kb| kb * 1024);
-    let cg = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string)));
+    let cg =
+        std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string)));
     let cap = cg
         .as_deref()
         .and_then(|g| std::fs::read_to_string(format!("/sys/fs/cgroup{g}/memory.max")).ok())
@@ -1374,6 +1470,7 @@ extern "C" fn handle_stop(_sig: i32) {
     unsafe extern "C" {
         fn _exit(status: i32) -> !;
     }
+    // SAFETY: `_exit` is async-signal-safe and immediately terminates the process with status 0.
     unsafe { _exit(0) };
 }
 
@@ -1384,6 +1481,7 @@ fn install_signal_handlers() {
     unsafe extern "C" {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
+    // SAFETY: `handle_stop` is an async-signal-safe `extern "C"` handler that only calls `_exit(0)`.
     unsafe {
         signal(SIGTERM, handle_stop);
         signal(SIGINT, handle_stop);
@@ -1483,7 +1581,11 @@ pub fn run(data: &str, listen: &str, o: &Options) {
             let order = w.warm_order(&first);
             warm(&sh, &w, &order, 0, &mut budget);
             sh.warm_done.store(true, Relaxed);
-            eprintln!("tachyon: ready, {:.1} MB read ahead in {:.1} s", sh.stats.warmed.load(Relaxed) as f64 / 1e6, t.elapsed().as_secs_f64());
+            eprintln!(
+                "tachyon: ready, {:.1} MB read ahead in {:.1} s",
+                sh.stats.warmed.load(Relaxed) as f64 / 1e6,
+                t.elapsed().as_secs_f64()
+            );
             // then the rest, the shards asked so far first
             let order = w.warm_order(&first);
             warm(&sh, &w, &order, 1, &mut budget);
@@ -1574,7 +1676,8 @@ mod tests {
     #[test]
     fn refuses_what_photon_refuses() {
         let check = |q: &str| {
-            let ps: Vec<(String, String)> = q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let ps: Vec<(String, String)> =
+                q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
             let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
             bad_params(&get).is_some()
         };
@@ -1629,5 +1732,60 @@ mod tests {
         let small = "GET /api?q=wien HTTP/1.1\r\n";
         let mut rd = BufReader::new(small.as_bytes());
         assert_eq!(read_line_limited(&mut rd, &mut buf, MAX_HEAD).unwrap(), Some(small.len()));
+    }
+
+    #[test]
+    fn read_body_with_deadline_reads_full_body_and_enforces_cumulative_limit() {
+        use std::net::TcpStream;
+
+        // 1. Complete body delivered in multiple chunks within the deadline succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"hello ").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            s.write_all(b"world").unwrap();
+        });
+        let (srv, _) = listener.accept().unwrap();
+        let mut rd = BufReader::new(srv);
+        let mut body = vec![0u8; 11];
+        assert!(read_body_with_deadline(&mut rd, &mut body, Instant::now() + Duration::from_secs(2)));
+        assert_eq!(&body, b"hello world");
+        client.join().unwrap();
+
+        // 2. Slow trickle client (1 byte every 25ms for 40 bytes = 1s) is cut off by a 150ms cumulative deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            for _ in 0..40 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let (srv, _) = listener.accept().unwrap();
+        let mut rd = BufReader::new(srv);
+        let mut body = vec![0u8; 40];
+        let started = Instant::now();
+        assert!(!read_body_with_deadline(&mut rd, &mut body, started + Duration::from_millis(150)));
+        assert!(started.elapsed() < Duration::from_millis(700), "trickle read exceeded cumulative deadline");
+        drop(rd);
+        client.join().unwrap();
+
+        // 3. Truncated body (early EOF) returns false.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"short").unwrap();
+        });
+        let (srv, _) = listener.accept().unwrap();
+        let mut rd = BufReader::new(srv);
+        let mut body = vec![0u8; 10];
+        assert!(!read_body_with_deadline(&mut rd, &mut body, Instant::now() + Duration::from_secs(2)));
+        client.join().unwrap();
     }
 }
