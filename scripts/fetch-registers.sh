@@ -182,6 +182,7 @@ fetch_fr() {
   curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
     "https://adresse.data.gouv.fr/data/ban/adresses/latest/csv/adresses-france.csv.gz" \
     -o "$OUT/fr.csv.gz.tmp"
+  gzip -t "$OUT/fr.csv.gz.tmp"
   mv "$OUT/fr.csv.gz.tmp" "$OUT/fr.csv.gz"
   echo "Saved $OUT/fr.csv.gz"
 }

@@ -390,14 +390,93 @@ fn parse_wkt_point(wkt: &str) -> Option<(f64, f64)> {
 /// Maximum line length for register CSV/NDJSON files (1 MB).
 const MAX_REG_LINE: usize = 1 << 20;
 
-fn read_reg_line(mut rd: &mut dyn BufRead, out: &mut String) -> io::Result<usize> {
-    use std::io::Read;
+#[inline]
+fn cp1252_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        0x81 | 0x8D | 0x8F | 0x90 | 0x9D => '\u{FFFD}',
+        _ => b as char,
+    }
+}
+
+/// Decodes a register line as UTF-8 on the fast path, falling back to Windows-1252 / Latin-1 for any
+/// stray non-UTF-8 bytes so a single bad upstream byte never aborts a multi-hour shard build.
+pub(crate) fn decode_utf8_or_cp1252(raw: &[u8], out: &mut String) {
     out.clear();
-    let n = (&mut rd).take((MAX_REG_LINE + 1) as u64).read_line(out)?;
-    if n > MAX_REG_LINE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "register line exceeds 1 MB"));
+    if let Ok(s) = std::str::from_utf8(raw) {
+        out.push_str(s);
+        return;
+    }
+    let mut rest = raw;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                break;
+            }
+            Err(err) => {
+                let (valid, after) = rest.split_at(err.valid_up_to());
+                if let Ok(s) = std::str::from_utf8(valid) {
+                    out.push_str(s);
+                }
+                let bad_len = err.error_len().unwrap_or(after.len()).max(1);
+                for &b in &after[..bad_len] {
+                    out.push(cp1252_char(b));
+                }
+                rest = &after[bad_len..];
+            }
+        }
+    }
+}
+
+pub(crate) fn read_line_resilient(
+    mut rd: &mut dyn BufRead,
+    raw: &mut Vec<u8>,
+    out: &mut String,
+    max_len: usize,
+    label: &str,
+) -> io::Result<usize> {
+    use std::io::Read;
+    raw.clear();
+    out.clear();
+    let n = (&mut rd).take((max_len + 1) as u64).read_until(b'\n', raw)?;
+    if n > max_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{label} line exceeds 1 MB")));
+    }
+    if n > 0 {
+        decode_utf8_or_cp1252(raw, out);
     }
     Ok(n)
+}
+
+fn read_reg_line(rd: &mut dyn BufRead, raw: &mut Vec<u8>, out: &mut String) -> io::Result<usize> {
+    read_line_resilient(rd, raw, out, MAX_REG_LINE, "register")
 }
 
 /// Opens a plain, `.gz`, or `.zst` file as a buffered reader.
@@ -813,9 +892,10 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
     let mut rd = open_reader(path)?;
     let mut is_overture = false;
     let mut datasets: Vec<String> = Vec::new();
+    let mut raw = Vec::new();
     let mut line = String::new();
     loop {
-        if read_reg_line(&mut *rd, &mut line)? == 0 {
+        if read_reg_line(&mut *rd, &mut raw, &mut line)? == 0 {
             break;
         }
         let t = line.trim().trim_start_matches('\u{1e}'); // RFC 7464 GeoJSONSeq RS prefix
@@ -1174,15 +1254,16 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
 
 fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io::Result<String> {
     let mut rd = open_reader(path)?;
+    let mut raw = Vec::new();
     let mut header = String::new();
-    if read_reg_line(&mut *rd, &mut header)? == 0 {
+    if read_reg_line(&mut *rd, &mut raw, &mut header)? == 0 {
         return Ok(String::new());
     }
     let header_clean = header.trim_end_matches(['\r', '\n']);
     let sc = detect_csv_schema(header_clean, cc);
     let mut line = String::new();
     loop {
-        if read_reg_line(&mut *rd, &mut line)? == 0 {
+        if read_reg_line(&mut *rd, &mut raw, &mut line)? == 0 {
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -1552,6 +1633,20 @@ mod tests {
             let j = w.photon_json(&hits, "");
             assert!(j.contains(&format!("\"housenumber\":\"{want_hnr}\"")), "{want_hnr} -> {j}");
         }
+
+        // 7. Non-UTF-8 (Latin-1 / Windows-1252) bytes in an otherwise UTF-8 register CSV decode cleanly
+        let fr_bad = dir.join("fr_latin1.csv");
+        let mut fr_bytes = b"numero;rep;nom_voie;code_postal;nom_commune;lon;lat\n".to_vec();
+        fr_bytes.extend_from_slice(b"12;;Rue de l\x92\xe9glise;75001;Paris;2.3522;48.8566\n");
+        fr_bytes.extend_from_slice("14;;Allée des Chênes;75001;Paris;2.3525;48.8568\n".as_bytes());
+        std::fs::write(&fr_bad, &fr_bytes).unwrap();
+        let mut fr_streets = Vec::new();
+        let fr_info = read(&fr_bad, "fr", |s| fr_streets.push(s)).unwrap();
+        assert_eq!(fr_info.streets, 2);
+        assert_eq!(fr_info.numbers, 2);
+        let fr_names: Vec<&str> = fr_streets.iter().map(|s| s.names[0].as_str()).collect();
+        assert!(fr_names.contains(&"Rue de l\u{2019}église"), "{fr_names:?}");
+        assert!(fr_names.contains(&"Allée des Chênes"), "{fr_names:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

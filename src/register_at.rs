@@ -5,7 +5,7 @@
 //! the register writes differently.
 use crate::build::RegisterStreet;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 // the districts of Vienna by postcode (1010 Innere Stadt ... 1230 Liesing): the register names only "Wien"
@@ -119,21 +119,17 @@ fn csv_fields(line: &str) -> Vec<String> {
     out
 }
 fn csv_rows(path: &Path, mut each: impl FnMut(&HashMap<String, usize>, &[String])) -> std::io::Result<usize> {
-    use std::io::Read;
     const MAX_AT_LINE: usize = 1 << 20;
     let mut f = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     let mut head: HashMap<String, usize> = HashMap::new();
     let mut n = 0;
     let mut i = 0usize;
+    let mut raw = Vec::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        let got = f.by_ref().take((MAX_AT_LINE + 1) as u64).read_line(&mut line)?;
+        let got = crate::register::read_line_resilient(&mut f, &mut raw, &mut line, MAX_AT_LINE, "BEV CSV")?;
         if got == 0 {
             break;
-        }
-        if got > MAX_AT_LINE {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "BEV CSV line exceeds 1 MB"));
         }
         let fields = csv_fields(&line);
         if i == 0 {
