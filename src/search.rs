@@ -572,6 +572,18 @@ fn eq_norm_num(raw: &str, norm: &str) -> bool {
     raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).eq(norm.chars())
 }
 
+/// A typed number that is itself a Czech evidence number ("ev148" from "ev.148"): a house number, although
+/// it has no leading digits like the postcode shapes (`text::parse_for`).
+fn is_evidence_query(q: &str) -> bool {
+    q.strip_prefix("ev").is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// A Czech evidence number ("ev.148", číslo evidenční) for the typed number `norm`.
+fn eq_evidence_num(raw: &str, norm: &str) -> bool {
+    let mut chars = raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase());
+    chars.next() == Some('e') && chars.next() == Some('v') && chars.eq(norm.chars())
+}
+
 fn in_range(rest: &str, a: u32, n: u32) -> bool {
     let Some(b) = rest.strip_prefix('-') else { return false };
     let b = b.trim_start();
@@ -2278,7 +2290,7 @@ fn run(
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             let typing = !last_text && k == nums.len() - 1;
-            if digits == 0 {
+            if digits == 0 && !is_evidence_query(q) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits):
                 // UK (`EC3R 7LP`, 3-char inward), NL (`3521 CB`, 2-char letter tail), CA (`K1A 0B1`, 3-char LDU),
                 // IE Eircode (`D02 X285`, 4-char unique ID after 3-char routing key), PL/CZ/SK/SE (`31019`, 3-char
@@ -2382,6 +2394,19 @@ fn run(
                     }
                     true
                 });
+                // Czech evidence numbers are text, sorted behind every numeric house number, where the walk
+                // above does not reach. A house with the typed number ("9", "9/2") still wins over "ev.9".
+                // Not for a bare number when a word of the query is left unexplained: "ev.127" among the
+                // street-less addresses of a town part must not beat "127/6" on the street that was asked for.
+                if s.meta.cc == "cz" && digits > 0 && unmatched_non_kind == 0 && partial.is_none() && found.is_none_or(|f| f.1 < 0.8) {
+                    s.nums(&e, |i, h| {
+                        if h.n == u32::MAX && eq_evidence_num(h.rest, q) {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
+                        }
+                        true
+                    });
+                }
                 if let Some((i, bonus, x, y)) = found {
                     num = i;
                     (hx, hy) = (x, y);
@@ -2826,7 +2851,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && k + 1 == nums.len();
-        if digits == 0 {
+        if digits == 0 && !is_evidence_query(q) {
             if !postcode.is_empty() {
                 let tail = if q.len() == 6 && q.as_bytes()[..4].iter().all(u8::is_ascii_digit) { 2 } else { 3 };
                 if postcode == q.as_str() {

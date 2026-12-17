@@ -1413,7 +1413,23 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 skip_next = true;
                 continue;
             }
-            // Attached house-number prefix ("N°681", "Nº681", "Nr.12", "No.12")
+            // A Czech evidence number written out ("ev.148", "ev. 148") stays one number with its letters,
+            // as the shard stores it: the digits alone may be another house on the same street.
+            if mode == PostcodeMode::Spaced5 {
+                let starts_digit = |s: &&str| s.starts_with(|c: char| c.is_ascii_digit());
+                if raw.eq_ignore_ascii_case("ev.") {
+                    if let Some(n) = next.filter(starts_digit) {
+                        out.nums.push((format!("ev{}", crate::build::norm_num(n)), 0));
+                        skip_next = true;
+                        continue;
+                    }
+                }
+                let attached = t.get(..3).filter(|p| p.eq_ignore_ascii_case("ev.")).and_then(|_| t.get(3..));
+                if let Some(n) = attached.filter(starts_digit) {
+                    out.nums.push((format!("ev{}", crate::build::norm_num(n)), 0));
+                    continue;
+                }
+            }
             let num_tok = strip_num_prefix(raw).or_else(|| t.starts_with(|c: char| c.is_ascii_digit()).then_some(t));
             if let Some(ntok) = num_tok {
                 let lead = ntok.bytes().take_while(u8::is_ascii_digit).count();
