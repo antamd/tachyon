@@ -572,6 +572,17 @@ fn eq_norm_num(raw: &str, norm: &str) -> bool {
     raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).eq(norm.chars())
 }
 
+/// Countries that write a house as "1081/10": the number unique in the town (súpisné / popisné číslo), then the
+/// position on the street (orientačné / orientační číslo). Elsewhere the part after the slash is a flat or a stair.
+fn has_orientation_numbers(cc: &str) -> bool {
+    matches!(cc, "sk" | "cz")
+}
+
+/// Whether `norm` ("10") is the orientation number of the house number `raw` ("1081/10").
+fn eq_orientation_num(raw: &str, norm: &str) -> bool {
+    raw.split_once('/').is_some_and(|(_, o)| eq_norm_num(o, norm))
+}
+
 fn in_range(rest: &str, a: u32, n: u32) -> bool {
     let Some(b) = rest.strip_prefix('-') else { return false };
     let b = b.trim_start();
@@ -2382,6 +2393,17 @@ fn run(
                     }
                     true
                 });
+                // "Hálova 10" is how "Hálova 1081/10" is addressed. The walk above goes by the leading number and
+                // stops before it. A house that is just "10" still wins, one that only begins with it ("10/3") not.
+                if found.is_none_or(|f| f.1 < 1.2) && has_orientation_numbers(&s.meta.cc) {
+                    s.nums(&e, |i, h| {
+                        if h.n != u32::MAX && eq_orientation_num(h.rest, q) {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
+                        }
+                        true
+                    });
+                }
                 if let Some((i, bonus, x, y)) = found {
                     num = i;
                     (hx, hy) = (x, y);
@@ -2407,9 +2429,12 @@ fn run(
                     }
                 }
             }
-            if e.hnr != NONE && eq_norm_num(s.strs().get(e.hnr, &mut buf), q) {
-                score += 0.8;
-                continue;
+            if e.hnr != NONE {
+                let hnr = s.strs().get(e.hnr, &mut buf);
+                if eq_norm_num(hnr, q) || (has_orientation_numbers(&s.meta.cc) && eq_orientation_num(hnr, q)) {
+                    score += 0.8;
+                    continue;
+                }
             }
             // A number of four digits or more that did not match a house number is a numeric postcode.
             if digits >= 4 && digits == q.len() {

@@ -1036,3 +1036,51 @@ fn issue63_country_postcode_prefix_admin_qual_district_and_cross_border_routing(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn slovak_orientation_numbers_find_the_house() {
+    let open = |cc: &str, langs: u64| {
+        let dir = temp_dir(&format!("{cc}-orient"));
+        let mut b = Builder::new(cc, langs);
+        add_street_and_house(&mut b, cc, 9001, vec!["Hálova"], "1081/10", "851 01", "Bratislava", 17.11, 48.12, 0.2);
+        for (i, hn) in ["1081/8", "3/7", "7", "12/5", "900/12", "44/9A"].into_iter().enumerate() {
+            b.add(&Place {
+                osm_type: b'N',
+                osm_id: 9100 + i as u64,
+                kind: Kind::House,
+                street: "Hálova".into(),
+                housenumber: hn.into(),
+                city: "Bratislava".into(),
+                postcode: "851 01".into(),
+                lon: 17.11 + i as f64 * 0.0001,
+                lat: 48.1201,
+                key: "place".into(),
+                value: "house".into(),
+                cc: cc.into(),
+                ..Default::default()
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+        World::open(&dir).unwrap()
+    };
+    let (sk, at) = (open("sk", text::SK), open("at", text::DE));
+    let number = |w: &World, q: &str| -> Option<String> {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        v["features"][0]["properties"]["housenumber"].as_str().map(str::to_string)
+    };
+
+    // the orientation number alone, as people write the address
+    assert_eq!(number(&sk, "Hálova 10, Bratislava").as_deref(), Some("1081/10"));
+    assert_eq!(number(&sk, "Hálova 10, 851 01 Bratislava").as_deref(), Some("1081/10"));
+    assert_eq!(number(&sk, "Hálova 9a, Bratislava").as_deref(), Some("44/9A"));
+    // both numbers, and the conscription number alone
+    assert_eq!(number(&sk, "Hálova 1081/10, Bratislava").as_deref(), Some("1081/10"));
+    assert_eq!(number(&sk, "Hálova 900, Bratislava").as_deref(), Some("900/12"));
+    // a house that is just "7" wins over "3/7"; the orientation number wins over the conscription number
+    assert_eq!(number(&sk, "Hálova 7, Bratislava").as_deref(), Some("7"));
+    assert_eq!(number(&sk, "Hálova 12, Bratislava").as_deref(), Some("900/12"));
+    // elsewhere the part after the slash is a flat or a stair, not the house
+    assert_eq!(number(&at, "Hálova 10, Bratislava"), None);
+    assert_eq!(number(&at, "Hálova 12, Bratislava").as_deref(), Some("12/5"));
+}
