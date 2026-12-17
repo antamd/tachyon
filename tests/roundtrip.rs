@@ -5851,3 +5851,175 @@ fn french_afnor_abbreviations_and_street_number_matching_house_number() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn register_without_postcode_inherits_and_splits_osm_postcodes() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-reg-no-pc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let build_once = |out_name: &str| {
+        let mut b = Builder::new("de", tachyon::text::DE);
+        // 1. Register street without postcode + OSM houses carrying 69117 (Hauptstraße, Heidelberg)
+        b.add_register_street(tachyon::build::RegisterStreet {
+            names: vec!["Hauptstraße".into()],
+            postcode: String::new(),
+            city: "Heidelberg".into(),
+            district: String::new(),
+            cc: "de".into(),
+            numbers: vec![("1".into(), 8.6941, 49.4106), ("2".into(), 8.6943, 49.4107)],
+        });
+        // 2. Long register street without postcode spanning 69120 (majority) and 69121 (minority)
+        b.add_register_street(tachyon::build::RegisterStreet {
+            names: vec!["Berliner Straße".into()],
+            postcode: String::new(),
+            city: "Heidelberg".into(),
+            district: String::new(),
+            cc: "de".into(),
+            numbers: vec![("10".into(), 8.6860, 49.4150), ("12".into(), 8.6861, 49.4155), ("90".into(), 8.6870, 49.4230)],
+        });
+        // 3. Register street without postcode matched only by an OSM street way (0 OSM houses)
+        b.add_register_street(tachyon::build::RegisterStreet {
+            names: vec!["Königstraße".into()],
+            postcode: String::new(),
+            city: "Stuttgart".into(),
+            district: String::new(),
+            cc: "de".into(),
+            numbers: vec![("10".into(), 9.1770, 48.7775)],
+        });
+        // 4. Pure register street without postcode, 0 OSM street way and 0 OSM houses, near a 50667 POI in Köln
+        b.add_register_street(tachyon::build::RegisterStreet {
+            names: vec!["Schildergasse".into()],
+            postcode: String::new(),
+            city: "Köln".into(),
+            district: String::new(),
+            cc: "de".into(),
+            numbers: vec![("10".into(), 6.9530, 50.9365)],
+        });
+        // 5. Control: register street WITH its own postcode ("10117") must keep it untouched
+        b.add_register_street(tachyon::build::RegisterStreet {
+            names: vec!["Friedrichstraße".into()],
+            postcode: "10117".into(),
+            city: "Berlin".into(),
+            district: String::new(),
+            cc: "de".into(),
+            numbers: vec![("5".into(), 13.3888, 52.5170)],
+        });
+        b.finish_registers();
+
+        // OSM houses for Hauptstraße (69117)
+        for (id, hn, lon, lat) in [(101, "1", 8.6941, 49.4106), (102, "3", 8.6945, 49.4108)] {
+            b.add(&Place {
+                osm_type: b'N',
+                osm_id: id,
+                kind: Kind::House,
+                street: "Hauptstraße".into(),
+                housenumber: hn.into(),
+                city: "Heidelberg".into(),
+                postcode: "69117".into(),
+                lon,
+                lat,
+                key: "place".into(),
+                value: "house".into(),
+                cc: "de".into(),
+                ..Default::default()
+            });
+        }
+        // OSM houses for Berliner Straße: two in 69120, one in 69121
+        for (id, hn, pc, lon, lat) in
+            [(201, "10", "69120", 8.6860, 49.4150), (202, "12", "69120", 8.6861, 49.4155), (203, "90", "69121", 8.6870, 49.4230)]
+        {
+            b.add(&Place {
+                osm_type: b'N',
+                osm_id: id,
+                kind: Kind::House,
+                street: "Berliner Straße".into(),
+                housenumber: hn.into(),
+                city: "Heidelberg".into(),
+                postcode: pc.into(),
+                lon,
+                lat,
+                key: "place".into(),
+                value: "house".into(),
+                cc: "de".into(),
+                ..Default::default()
+            });
+        }
+        // OSM street way for Königstraße (70173), no OSM houses
+        b.add(&Place {
+            osm_type: b'W',
+            osm_id: 301,
+            kind: Kind::Street,
+            names: vec!["Königstraße".into()],
+            city: "Stuttgart".into(),
+            postcode: "70173".into(),
+            lon: 9.1770,
+            lat: 48.7775,
+            importance: 0.3,
+            key: "highway".into(),
+            value: "pedestrian".into(),
+            cc: "de".into(),
+            ..Default::default()
+        });
+        // Nearby OSM POI in Köln carrying 50667 (no OSM street or house for Schildergasse)
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 401,
+            kind: Kind::Poi,
+            names: vec!["Kaufhaus Köln".into()],
+            city: "Köln".into(),
+            postcode: "50667".into(),
+            lon: 6.9532,
+            lat: 50.9366,
+            importance: 0.2,
+            key: "shop".into(),
+            value: "department_store".into(),
+            cc: "de".into(),
+            ..Default::default()
+        });
+        // Control: OSM house with a conflicting postcode on a register street that already has "10117"
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 501,
+            kind: Kind::House,
+            street: "Friedrichstraße".into(),
+            housenumber: "5".into(),
+            city: "Berlin".into(),
+            postcode: "10115".into(),
+            lon: 13.3888,
+            lat: 52.5170,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "de".into(),
+            ..Default::default()
+        });
+        let p = dir.join(out_name);
+        b.finish(&p, "test").unwrap();
+        p
+    };
+
+    let p1 = build_once("de1.idx");
+    let p2 = build_once("de2.idx");
+    assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap(), "build must remain byte-reproducible");
+
+    let w = World::open(&p1).unwrap();
+    let check_pc = |q: &str, want_pc: &str, want_hn: &str| {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+        let props = &v["features"][0]["properties"];
+        assert_eq!(props["postcode"].as_str(), Some(want_pc), "{q}: {v}");
+        assert_eq!(props["housenumber"].as_str(), Some(want_hn), "{q}: {v}");
+    };
+
+    check_pc("Hauptstraße 1 Heidelberg", "69117", "1");
+    check_pc("Hauptstraße 2 Heidelberg", "69117", "2");
+    check_pc("Berliner Straße 10 Heidelberg", "69120", "10");
+    check_pc("Berliner Straße 90 Heidelberg", "69121", "90");
+    check_pc("Königstraße 10 Stuttgart", "70173", "10");
+    check_pc("Schildergasse 10 Köln", "50667", "10");
+    // Register with explicit postcode stays untouched
+    check_pc("Friedrichstraße 5 Berlin", "10117", "5");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

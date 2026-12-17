@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.9 (2026-12-17)
+
+Fixes postcode inheritance and multi-postcode splitting in `tachyon build` for official address registers that omit a postcode column (such as German state ALKIS registers for BW and NW). Register sources that supply their own postcodes (AT BEV, CH GWR, FR BAN, BE BeST, LU, CZ, etc.) remain unchanged. Shards previously built with postcode-less registers should be rebuilt to populate postcodes.
+
+### Fixed
+- **Postcode inheritance & multi-postcode splitting for postcode-less registers (`src/build.rs`):**
+  - Tracked register streets created without a postcode (`Draft.reg_no_pc`) so they inherit postcodes from merged OSM street ways in `Merge::apply`, adopt the majority postcode from OSM houses in `attach_houses` (`pc_tally`), and split cleanly across multiple postcodes along long streets (`diff_pc` with deduplication via `taken`).
+  - Added a deterministic spatial fallback (500 m grid, same city within 2 km or immediate neighbour within 500 m) for pure register streets that match neither an OSM street way nor any OSM house, working identically for both Photon-dump and raw `.osm.pbf` builds.
+
+### Verification
+- **Tests & Clippy:** `161/161` tests passing (`76` lib + `1` main + `11` multicountry + `69` roundtrip + `4` value_filters, including `register_without_postcode_inherits_and_splits_osm_postcodes` with byte-reproducibility verification), `cargo clippy --all-targets --all-features --offline --locked -- -D warnings` and `cargo fmt --all -- --check` clean.
+
 ## 0.2.8 (2026-12-17)
 
 Fixes the `v0.2.6` full-address and postcode-town ranking regression (`#69`, thanks @PHPGangsta) where a bare city could outrank an exact or neighbouring-postcode street on `v0.2.4+` shards when the country name followed the town, and fixes houseless/unmapped-number street ranking when an address adds a metropolitan prefix to a suburb (`<street>, <postcode> <metro>-<suburb>`). 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.

@@ -243,6 +243,8 @@ struct Draft {
     from_houses: bool,
     /// a street of an address register
     register: bool,
+    /// register street arrived without a postcode (e.g. state registers without a postcode column)
+    reg_no_pc: bool,
     class: u32,
     names: Vec<u32>,
     name_en: u32,
@@ -655,6 +657,8 @@ struct Merge {
     by_name: FxMap<u32, Vec<u32>>,
     /// the town of each place tuple
     adm_city: Vec<u32>,
+    /// interned ID of the empty string `""`
+    empty: u32,
     stats: Stats,
 }
 
@@ -735,6 +739,9 @@ impl Merge {
                 let class = if e.highway { e.class } else { u32::MAX };
                 let span = e.span;
                 let d = &mut self.drafts[i as usize];
+                if d.reg_no_pc && postcode != self.empty && (d.postcode == self.empty || span > d.span) {
+                    d.postcode = postcode;
+                }
                 if d.osm_id == 0 || span > d.span {
                     d.osm_type = e.osm_type;
                     d.osm_id = e.osm_id;
@@ -795,6 +802,7 @@ impl Merge {
             osm_type: e.osm_type,
             from_houses: false,
             register: false,
+            reg_no_pc: false,
             class: e.class,
             names: e.names,
             name_en: e.name_en,
@@ -1184,6 +1192,8 @@ impl Remap {
 
 impl Builder {
     pub fn new(cc: &str, langs: u64) -> Builder {
+        let mut n = Numbers::new(langs);
+        let empty = n.strs.id("");
         Builder {
             cc: cc.to_string(),
             langs,
@@ -1196,10 +1206,10 @@ impl Builder {
             synonyms: Vec::new(),
             name_langs: Vec::new(),
             stats: Stats::default(),
-            n: Numbers::new(langs),
+            n,
             adm_seen: Vec::new(),
             adm_lang_votes: FxMap::default(),
-            m: Merge::default(),
+            m: Merge { empty, ..Merge::default() },
             merging: None,
             queued: 0,
             reg_norm: Interner::default(),
@@ -1232,7 +1242,8 @@ impl Builder {
         }
         if self.merging.is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(4);
-            let mut m = std::mem::take(&mut self.m);
+            let empty = self.m.empty;
+            let mut m = std::mem::replace(&mut self.m, Merge { empty, ..Merge::default() });
             let h = std::thread::Builder::new()
                 .name(format!("merge {}", self.cc))
                 .spawn(move || {
@@ -1305,6 +1316,7 @@ impl Builder {
                     osm_type: 0,
                     from_houses: false,
                     register: true,
+                    reg_no_pc: pc.is_empty(),
                     class,
                     names,
                     name_en: 0,
@@ -1353,6 +1365,11 @@ impl Builder {
                 let nid = self.n.strs.id(alt);
                 self.m.drafts[id as usize].names.push(nid);
             }
+        }
+        // Fill postcode if a later register file supplies one for a previously postcode-less street
+        if !pc.is_empty() && self.m.drafts[id as usize].reg_no_pc {
+            self.m.drafts[id as usize].postcode = self.n.strs.id(pc);
+            self.m.drafts[id as usize].reg_no_pc = false;
         }
         // Fill district if a later row supplies one
         if !di.is_empty() {
@@ -1571,8 +1588,8 @@ impl Builder {
         let mut tally: HashMap<(u32, u32), u32> = HashMap::new();
         // (and the county, state and locality a register does not name, from its houses on the map)
         let mut above: HashMap<u32, (u32, u32, u32)> = HashMap::new();
-        // majority postcode of houses on each non-register street (fixes merged multi-postcode streets
-        // where an early way segment carried a minority/PO-box postcode)
+        // majority postcode of houses on each non-register street (and on register streets that arrived without
+        // a postcode column, such as state address registers omitting postcodes)
         let mut pc_tally: HashMap<(u32, u32), u32> = HashMap::new();
         for h in &houses {
             let part = self.n.adms[h.adm as usize][1];
@@ -1595,7 +1612,8 @@ impl Builder {
                 if part != empty && self.n.adms[d.adm as usize][1] == empty {
                     *tally.entry((t, part)).or_default() += 1;
                 }
-            } else if h.postcode != empty {
+            }
+            if (!d.register || d.reg_no_pc) && h.postcode != empty {
                 *pc_tally.entry((t, h.postcode)).or_default() += 1;
             }
         }
@@ -1656,7 +1674,7 @@ impl Builder {
                 let d = &self.m.drafts[t as usize];
                 let d_part = self.n.adms[d.adm as usize][1];
                 let diff_part = part != empty && d_part != part;
-                let diff_pc = !d.register && h.postcode != empty && d.postcode != h.postcode;
+                let diff_pc = (!d.register || d.reg_no_pc) && h.postcode != empty && d.postcode != h.postcode;
                 if diff_part || diff_pc {
                     let (p_osm_type, p_osm_id, p_class, p_imp) = (d.osm_type, d.osm_id, d.class, d.imp);
                     let piece_part = if part != empty { part } else { d_part };
@@ -1671,6 +1689,7 @@ impl Builder {
                             osm_type: p_osm_type,
                             from_houses: true,
                             register: false,
+                            reg_no_pc: false,
                             class: p_class,
                             names: vec![h.street],
                             name_en: 0,
@@ -1704,6 +1723,7 @@ impl Builder {
                     osm_type: 0,
                     from_houses: true,
                     register: false,
+                    reg_no_pc: false,
                     class,
                     names: vec![h.street],
                     name_en: 0,
@@ -1752,6 +1772,66 @@ impl Builder {
                 }
             }
             d.imp = d.imp.max(0.05 + 0.01 * (d.nums.len() as f32).ln_1p().min(5.0));
+        }
+        // Spatial fallback for pure register streets that still lack a postcode (neither an OSM street way nor
+        // any OSM house matched them): inherit from the nearest postcode-bearing entry in the same city (<= 2 km)
+        // or immediate neighbour (<= 500 m). Works identically for both Photon-dump and raw PBF builds.
+        let need_pc: Vec<usize> = self
+            .m
+            .drafts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (d.reg_no_pc && d.postcode == empty && (d.x != 0 || d.y != 0)).then_some(i))
+            .collect();
+        if !need_pc.is_empty() {
+            const CELL: i32 = 50_000; // 0.005 deg (~500 m)
+            type PcDonor = (i32, i32, u32, u32);
+            let mut grid: FxMap<(i32, i32), Vec<PcDonor>> = FxMap::default();
+            for d in &self.m.drafts {
+                if d.postcode != empty && (d.x != 0 || d.y != 0) {
+                    let city = self.n.adms[d.adm as usize][0];
+                    grid.entry((d.x.div_euclid(CELL), d.y.div_euclid(CELL))).or_default().push((d.x, d.y, city, d.postcode));
+                }
+            }
+            if !grid.is_empty() {
+                let strs = &self.n.strs;
+                for idx in need_pc {
+                    let d = &self.m.drafts[idx];
+                    let (dx, dy) = (d.x, d.y);
+                    let d_city = self.n.adms[d.adm as usize][0];
+                    let (cx, cy) = (dx.div_euclid(CELL), dy.div_euclid(CELL));
+                    let mut best_same: Option<(f64, u32)> = None;
+                    let mut best_any: Option<(f64, u32)> = None;
+                    for gx in (cx - 4)..=(cx + 4) {
+                        for gy in (cy - 4)..=(cy + 4) {
+                            let Some(pts) = grid.get(&(gx, gy)) else { continue };
+                            for &(px, py, p_city, pc) in pts {
+                                let dist = km(dx, dy, px, py);
+                                if d_city != empty && p_city == d_city && dist <= 2.0 {
+                                    let better = match best_same {
+                                        None => true,
+                                        Some((bd, bpc)) => dist < bd || (dist == bd && strs.get(pc) < strs.get(bpc)),
+                                    };
+                                    if better {
+                                        best_same = Some((dist, pc));
+                                    }
+                                } else if dist <= 0.5 {
+                                    let better = match best_any {
+                                        None => true,
+                                        Some((bd, bpc)) => dist < bd || (dist == bd && strs.get(pc) < strs.get(bpc)),
+                                    };
+                                    if better {
+                                        best_any = Some((dist, pc));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, pc)) = best_same.or(best_any) {
+                        self.m.drafts[idx].postcode = pc;
+                    }
+                }
+            }
         }
     }
 
