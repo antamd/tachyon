@@ -288,9 +288,11 @@ impl World {
         Vec::new()
     }
 
-    /// The shards a query without a map position goes to, and how many of them were chosen for knowing every
-    /// word as typed. `extra` carries country shards already identified by searching `world.idx`.
-    fn route(&self, p: &Query, extra: &[usize]) -> (Vec<usize>, usize) {
+    /// The shards a query without a map position goes to, and how many trailing shards were chosen by
+    /// `guess()` for knowing every word as typed. `extra` carries country shards already identified by
+    /// searching `world.idx`, and `world_has_settlement` records whether those hits include a real
+    /// settlement (`kind == 0`, `imp >= 0.25`) rather than only a tiny hamlet or POI.
+    fn route(&self, p: &Query, extra: &[usize], world_has_settlement: bool) -> (Vec<usize>, usize) {
         if self.shards.len() == 1 {
             return (vec![0], 0);
         }
@@ -302,11 +304,13 @@ impl World {
             }
         };
         let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
+        let mut pc_routed = false;
         // Unambiguous country postcode shapes (NL, GB, CA, PL, PT) route straight to their country shard.
         if let Some(cc) = postcode_country(&p.q) {
             if let Some(i) = self.shards.iter().position(|s| s.meta.cc == cc) {
                 if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
                     pick(i, &mut picked);
+                    pc_routed = true;
                 }
             }
         }
@@ -316,15 +320,31 @@ impl World {
             }
         }
         // the countries of the places and landmarks the query names (restricted to bbox when given)
-        for i in self.named(p) {
+        let (named_shards, named_has_settlement) = self.named(p);
+        for i in named_shards {
             if bbox_shards.as_ref().is_none_or(|a| a.contains(&i)) {
                 pick(i, &mut picked);
             }
         }
-        // no centre and no place named: the largest shards that know every word as typed
+        let has_settlement = pc_routed || world_has_settlement || named_has_settlement;
+        let has_digit = p.q.chars().any(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
+        // no centre and no place named: the largest shards that know every word as typed.
+        // Also augment with `guess()` when a query carries a number (e.g. "Marktplatz 1", "Dorfstraße 1",
+        // "Bahnhofstraße 1", "Station Road 1") and `world.idx` only matched a tiny hamlet/neighbourhood or
+        // POI rather than a real city/town/village, so one incidental hamlet never starves the real countries.
         if picked.is_empty() {
             self.guess(p).into_iter().for_each(|i| pick(i, &mut picked));
             guessed = picked.len();
+        } else if has_digit && !has_settlement {
+            picked.truncate(2);
+            let before = picked.len();
+            for i in self.guess(p) {
+                if picked.len() >= 6 {
+                    break;
+                }
+                pick(i, &mut picked);
+            }
+            guessed = picked.len() - before;
         }
         // regional deployments without a world shard (or regional bbox searches): when exact word routing finds
         // no shard, fall back to typo-tolerant search across the bounded candidate shards
@@ -342,16 +362,26 @@ impl World {
     }
 
     /// The countries of the places a query's words name, by the world shard: at most five, ranked by how many
-    /// query words match a place there and its importance.
-    fn named(&self, p: &Query) -> Vec<usize> {
+    /// query words match a place there and its importance, plus whether any non-street-kind word matched a
+    /// real settlement (`kind == 0`, `imp >= 0.25`, i.e. village/town/city rather than a tiny hamlet).
+    fn named(&self, p: &Query) -> (Vec<usize>, bool) {
         let mut out = Vec::new();
-        let Some(w) = self.world else { return out };
+        let Some(w) = self.world else { return (out, false) };
         let g = &self.shards[w];
         let dict = g.dict();
         let qwords = search::words_of(&p.q, 0);
-        let has_non_kind = qwords.iter().any(|w| !crate::text::is_street_kind(w, crate::text::ALL_LANGS));
+        // Never route via numeric tokens (house numbers, postcodes, ordinals like "1", "2", "12a") or
+        // single-letter ASCII tokens (house suffixes like "1 a", country prefixes like "A-1010", initials):
+        // world.idx contains numbered districts/villages ("Praha 1", "1-я Моква") and abbreviations ("a", "b")
+        // that would otherwise hijack cityless "<street> <housenumber>" queries to unrelated countries.
+        let skip_word = |w: &str| w.as_bytes()[0].is_ascii_digit() || (w.len() == 1 && w.is_ascii());
+        let has_non_kind = qwords.iter().any(|w| !skip_word(w) && !crate::text::is_street_kind(w, crate::text::ALL_LANGS));
+        let mut has_settlement = false;
         let mut by_cc: Vec<(u32, u32, u32)> = Vec::new(); // (cc_str_id, word_mask, best_rank)
         for (wi, word) in qwords.iter().enumerate().take(32) {
+            if skip_word(word) {
+                continue;
+            }
             let is_kind = has_non_kind && crate::text::is_street_kind(word, crate::text::ALL_LANGS);
             if let Some(t) = dict.find(word) {
                 // Skip generic street kinds unless the word itself names an exact town/city in `world.idx`
@@ -362,6 +392,9 @@ impl World {
                 for e in g.postings(t).take(24) {
                     let ent = g.ent(e);
                     if (ent.kind == 0 || ent.kind == 2) && ent.adm != NONE {
+                        if !is_kind && ent.kind == 0 && ent.imp >= 64 {
+                            has_settlement = true;
+                        }
                         let cc = g.adm(ent.adm).cc;
                         if let Some(slot) = by_cc.iter_mut().find(|x| x.0 == cc) {
                             slot.1 |= 1 << wi;
@@ -385,7 +418,7 @@ impl World {
                 }
             }
         }
-        out
+        (out, has_settlement)
     }
 
     /// The answers, and the shards that were asked for them.
@@ -445,6 +478,7 @@ impl World {
         // always included in the country shards asked.
         let mut world_hits: Option<Vec<Hit>> = None;
         let mut world_ccs: Vec<usize> = Vec::new();
+        let mut world_has_settlement = false;
         if let Some(w) = self.world.filter(|_| self.shards.len() > 1) {
             self.asked[w].fetch_add(1, Relaxed);
             let wh = search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo)).0;
@@ -453,6 +487,9 @@ impl World {
                 let e = g.ent(h.ent);
                 if e.adm == NONE {
                     continue;
+                }
+                if e.kind == 0 && e.imp >= 64 {
+                    world_has_settlement = true;
                 }
                 let Some(cc) = g.str(g.adm(e.adm).cc) else { continue };
                 if let Some(i) = self.shards.iter().position(|s| s.meta.cc == cc) {
@@ -466,7 +503,7 @@ impl World {
             }
             world_hits = Some(wh);
         }
-        let (shards, guessed) = self.route(p, &world_ccs);
+        let (shards, guessed) = self.route(p, &world_ccs, world_has_settlement);
         let mut guessed_any = guessed > 0;
         let (mut hits, mut asked, mut any_full) = self.ask(p, &shards, guessed, world_hits);
         let top_pc_mismatch = |hits: &[Hit], full: bool| -> bool {
@@ -653,7 +690,7 @@ impl World {
         // ("Dorfstraße, Ludesch": the world shard has no answer with both words, its words still name a town)
         let from_named = towns.is_empty() && !typed && search::words_of(&p.q, 0).len() >= 2;
         if from_named {
-            towns = self.named(p);
+            towns = self.named(p).0;
         }
         for (k, i) in towns.into_iter().enumerate() {
             if from_named && k >= 3 && full {
@@ -667,7 +704,7 @@ impl World {
             }
         }
         if !full && !from_named {
-            for i in self.named(p) {
+            for i in self.named(p).0 {
                 ask(i, p, &mut asked, &mut hits, &mut full);
             }
         }
@@ -1027,11 +1064,12 @@ impl World {
         let mut any_full = false;
         // (shards chosen for knowing the words as typed are asked for the words as typed)
         let plain = Query { typos: false, ..p.clone() };
-        for &i in shards {
+        let exact_from = shards.len().saturating_sub(guessed);
+        for (pos, &i) in shards.iter().enumerate() {
             if Some(i) == self.world && world_done {
                 continue;
             }
-            let exact = guessed > 0 && Some(i) != self.world;
+            let exact = pos >= exact_from && Some(i) != self.world;
             self.asked[i].fetch_add(1, Relaxed);
             let (h, f) = search::search_memo(&self.shards[i], i as u16, if exact { &plain } else { p }, Some(&self.memo));
             any_full |= f && !h.is_empty();

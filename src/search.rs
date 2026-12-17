@@ -1599,11 +1599,28 @@ fn run(
                 } else if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
                     around(s, lon, lat, set, near);
                 } else {
-                    let mut n = 0;
+                    let mut n = 0usize;
+                    let mut numbered = 0usize;
+                    let want_num = !nums.is_empty();
                     walk_names(post_off, post_data, &exp[u], |e| {
-                        cands.push(e);
                         n += 1;
-                        n < 1500
+                        if n <= 1500 {
+                            cands.push(e);
+                            if want_num {
+                                let ent = s.ent(e);
+                                if ent.kind == 1 && ent.nnum > 0 {
+                                    numbered += 1;
+                                }
+                            }
+                            n < 1500 || (want_num && numbered < 64)
+                        } else {
+                            let ent = s.ent(e);
+                            if ent.kind == 1 && ent.nnum > 0 {
+                                cands.push(e);
+                                numbered += 1;
+                            }
+                            numbered < 64 && n < 15_000 && cands.len() < MAX_CANDIDATES
+                        }
                     });
                 }
             }
@@ -1612,11 +1629,61 @@ fn run(
         // one common word: its most important entries, and its entries inside the bounding box or around the map centre
         // When a Photon filter (osm_tag/layer) is active, scan deeper per word so lower-importance matching
         // POIs (e.g. `q=Wien&osm_tag=amenity:cafe`) are not crowded out by the top 40 unfiltered entries.
+        // Likewise, for ultra-common street names (e.g. "Bahnhofstraße 1", "Kirchstraße 1") whose top 40
+        // postings are all high-importance stations/churches/POIs sitting on that street, scan deeper to
+        // collect actual streets (with house numbers when numbers were queried).
         let i = 0;
         let per_word = if has_filter { 2000 } else { 40 };
         let cands_cap = if has_filter { MAX_CANDIDATES } else { 4000 };
-        for &(id, _) in exp[i].ids.iter().take(3000) {
-            cands.extend(s.postings(id).take(per_word));
+        let want_num = !has_filter && !nums.is_empty();
+        for &(id, dist) in exp[i].ids.iter().take(3000) {
+            if has_filter || dist > 0.0 {
+                cands.extend(s.postings(id).take(per_word));
+            } else {
+                let mut seen = 0usize;
+                let mut places = 0usize;
+                let mut streets = 0usize;
+                let mut numbered = 0usize;
+                for e in s.postings(id) {
+                    if seen < per_word {
+                        cands.push(e);
+                        seen += 1;
+                        let ent = s.ent(e);
+                        if ent.kind == 0 {
+                            places += 1;
+                        } else if ent.kind == 1 {
+                            streets += 1;
+                            if ent.nnum > 0 {
+                                numbered += 1;
+                            }
+                        }
+                        if seen == per_word
+                            && (cands.len() >= cands_cap || (want_num && numbered >= 32) || (!want_num && (places > 0 || streets >= 16)))
+                        {
+                            break;
+                        }
+                    } else if want_num {
+                        seen += 1;
+                        let ent = s.ent(e);
+                        if ent.kind == 1 && ent.nnum > 0 {
+                            cands.push(e);
+                            numbered += 1;
+                        }
+                        if numbered >= 64 || seen >= 4000 || cands.len() >= cands_cap {
+                            break;
+                        }
+                    } else {
+                        seen += 1;
+                        if s.ent(e).kind == 1 {
+                            cands.push(e);
+                            streets += 1;
+                        }
+                        if streets >= 32 || seen >= 2000 || cands.len() >= cands_cap {
+                            break;
+                        }
+                    }
+                }
+            }
             if cands.len() >= cands_cap {
                 break;
             }

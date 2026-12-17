@@ -1758,3 +1758,342 @@ fn issue69_full_address_with_country_and_neighbour_postcode_beats_bare_city() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn named_ignores_house_numbers_and_single_letters() {
+    let dir = temp_dir("named_ignores_nums_and_single_letters");
+
+    // world.idx has places containing "1", "2", and single-letter alt "b" in unrelated countries (CZ, SK).
+    let mut bw = Builder::new("world", 0);
+    bw.add(&Place {
+        osm_type: b'R',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Praha 1".into()],
+        city: "Praha".into(),
+        cc: "cz".into(),
+        lon: 14.421,
+        lat: 50.087,
+        importance: 0.60,
+        key: "place".into(),
+        value: "borough".into(),
+        ..Default::default()
+    });
+    bw.add(&Place {
+        osm_type: b'R',
+        osm_id: 2,
+        kind: Kind::Place,
+        names: vec!["Banská Bystrica".into(), "b".into()],
+        cc: "sk".into(),
+        lon: 19.146,
+        lat: 48.736,
+        importance: 0.62,
+        key: "place".into(),
+        value: "town".into(),
+        ..Default::default()
+    });
+    bw.finish(&dir.join("world.idx"), "test").unwrap();
+
+    // cz.idx has a street whose historical alt_name matches "Wienerstraße" with house number 1.
+    let mut b_cz = Builder::new("cz", text::CS);
+    b_cz.add(&Place {
+        osm_type: b'W',
+        osm_id: 10,
+        kind: Kind::Street,
+        names: vec!["Pražská".into(), "Wienerstraße".into()],
+        postcode: "46601".into(),
+        city: "Jablonec nad Nisou".into(),
+        cc: "cz".into(),
+        lon: 15.168,
+        lat: 50.721,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "secondary".into(),
+        ..Default::default()
+    });
+    b_cz.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::House,
+        street: "Pražská".into(),
+        housenumber: "1".into(),
+        postcode: "46601".into(),
+        city: "Jablonec nad Nisou".into(),
+        cc: "cz".into(),
+        lon: 15.1681,
+        lat: 50.7211,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_cz.finish(&dir.join("cz.idx"), "test").unwrap();
+
+    // sk.idx has a street with historical alt_name "Wienerstraße" and house number 1b.
+    let mut b_sk = Builder::new("sk", text::SK);
+    b_sk.add(&Place {
+        osm_type: b'W',
+        osm_id: 20,
+        kind: Kind::Street,
+        names: vec!["Hlavná".into(), "Wienerstraße".into()],
+        postcode: "97401".into(),
+        city: "Banská Bystrica".into(),
+        cc: "sk".into(),
+        lon: 19.146,
+        lat: 48.736,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b_sk.add(&Place {
+        osm_type: b'N',
+        osm_id: 21,
+        kind: Kind::House,
+        street: "Hlavná".into(),
+        housenumber: "1b".into(),
+        postcode: "97401".into(),
+        city: "Banská Bystrica".into(),
+        cc: "sk".into(),
+        lon: 19.1461,
+        lat: 48.7361,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_sk.finish(&dir.join("sk.idx"), "test").unwrap();
+
+    // at.idx has the real primary-named Wienerstraße 1 and 1b.
+    let mut b_at = Builder::new("at", text::DE);
+    b_at.add(&Place {
+        osm_type: b'W',
+        osm_id: 30,
+        kind: Kind::Street,
+        names: vec!["Wienerstraße".into()],
+        postcode: "2352".into(),
+        city: "Gumpoldskirchen".into(),
+        cc: "at".into(),
+        lon: 16.277,
+        lat: 48.044,
+        importance: 0.10,
+        key: "highway".into(),
+        value: "tertiary".into(),
+        ..Default::default()
+    });
+    b_at.add(&Place {
+        osm_type: b'N',
+        osm_id: 31,
+        kind: Kind::House,
+        street: "Wienerstraße".into(),
+        housenumber: "1".into(),
+        postcode: "2352".into(),
+        city: "Gumpoldskirchen".into(),
+        cc: "at".into(),
+        lon: 16.2771,
+        lat: 48.0441,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_at.add(&Place {
+        osm_type: b'N',
+        osm_id: 32,
+        kind: Kind::House,
+        street: "Wienerstraße".into(),
+        housenumber: "1b".into(),
+        postcode: "2352".into(),
+        city: "Gumpoldskirchen".into(),
+        cc: "at".into(),
+        lon: 16.2772,
+        lat: 48.0442,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_at.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "")).unwrap()
+    };
+
+    // Must not be hijacked to CZ via "1" matching "Praha 1" in world.idx
+    let v1 = ask("wienerstraße 1");
+    assert_eq!(v1["features"][0]["properties"]["countrycode"].as_str(), Some("AT"), "{v1}");
+    assert_eq!(v1["features"][0]["properties"]["street"].as_str(), Some("Wienerstraße"), "{v1}");
+
+    // Must not be hijacked to SK via "b" matching "Banská Bystrica" alt "b" in world.idx
+    let v2 = ask("wienerstraße 1 b");
+    assert_eq!(v2["features"][0]["properties"]["countrycode"].as_str(), Some("AT"), "{v2}");
+    assert_eq!(v2["features"][0]["properties"]["street"].as_str(), Some("Wienerstraße"), "{v2}");
+
+    // Explicit city still routes to CZ cleanly
+    let v3 = ask("Pražská 1, Praha 1");
+    let (_, asked) = w.search_traced(&Query { q: "Pražská 1, Praha 1".into(), limit: 3, typos: true, ..Default::default() });
+    let cz_idx = w.shards.iter().position(|s| s.meta.cc == "cz").unwrap();
+    assert!(asked.contains(&cz_idx), "expected cz shard to be routed via Praha: {v3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cityless_street_with_number_not_starved_by_hamlet_or_top40_pois() {
+    let dir = temp_dir("cityless_street_hamlet_and_top40_pois");
+
+    // 1. world.idx has a tiny low-importance neighbourhood "Marktplatz" in CH (imp 0.08) so `named()`
+    // only picks CH. DE has a much stronger "Marktplatz 1" that must still be reached via `guess()`.
+    let mut bw = Builder::new("world", 0);
+    bw.add(&Place {
+        osm_type: b'N',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Marktplatz".into()],
+        city: "Fürstenau".into(),
+        cc: "ch".into(),
+        lon: 9.446,
+        lat: 46.721,
+        importance: 0.08,
+        key: "place".into(),
+        value: "neighbourhood".into(),
+        ..Default::default()
+    });
+    bw.finish(&dir.join("world.idx"), "test").unwrap();
+
+    let mut b_ch = Builder::new("ch", text::DE);
+    b_ch.add(&Place {
+        osm_type: b'W',
+        osm_id: 10,
+        kind: Kind::Street,
+        names: vec!["Marktplatz".into()],
+        postcode: "3945".into(),
+        city: "Gampel".into(),
+        cc: "ch".into(),
+        lon: 7.742,
+        lat: 46.311,
+        importance: 0.07,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::House,
+        street: "Marktplatz".into(),
+        housenumber: "1".into(),
+        postcode: "3945".into(),
+        city: "Gampel".into(),
+        cc: "ch".into(),
+        lon: 7.7421,
+        lat: 46.3111,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_ch.finish(&dir.join("ch.idx"), "test").unwrap();
+
+    // 2. DE shard has both Marktplatz 1 (high importance) AND 50 high-importance station POIs on
+    // "Bahnhofstraße" crowding out the actual numbered "Bahnhofstraße" street past posting #40.
+    let mut b_de = Builder::new("de", text::DE);
+    b_de.add(&Place {
+        osm_type: b'W',
+        osm_id: 20,
+        kind: Kind::Street,
+        names: vec!["Marktplatz".into()],
+        postcode: "40213".into(),
+        city: "Düsseldorf".into(),
+        cc: "de".into(),
+        lon: 6.773,
+        lat: 51.225,
+        importance: 0.28,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 21,
+        kind: Kind::House,
+        street: "Marktplatz".into(),
+        housenumber: "1".into(),
+        postcode: "40213".into(),
+        city: "Düsseldorf".into(),
+        cc: "de".into(),
+        lon: 6.7731,
+        lat: 51.2251,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    for k in 0..55u64 {
+        b_de.add(&Place {
+            osm_type: b'N',
+            osm_id: 100 + k,
+            kind: Kind::Poi,
+            names: vec![format!("Station {k}")],
+            street: "Bahnhofstraße".into(),
+            postcode: "10115".into(),
+            city: format!("Ort {k}"),
+            cc: "de".into(),
+            lon: 10.0 + (k as f64) * 0.01,
+            lat: 51.0,
+            importance: 0.50,
+            key: "railway".into(),
+            value: "station".into(),
+            ..Default::default()
+        });
+    }
+    b_de.add(&Place {
+        osm_type: b'W',
+        osm_id: 200,
+        kind: Kind::Street,
+        names: vec!["Bahnhofstraße".into()],
+        postcode: "30159".into(),
+        city: "Hannover".into(),
+        cc: "de".into(),
+        lon: 9.740,
+        lat: 52.375,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 201,
+        kind: Kind::House,
+        street: "Bahnhofstraße".into(),
+        housenumber: "10".into(),
+        postcode: "30159".into(),
+        city: "Hannover".into(),
+        cc: "de".into(),
+        lon: 9.7401,
+        lat: 52.3751,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_de.finish(&dir.join("de.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "")).unwrap()
+    };
+
+    // Tiny CH neighbourhood in world.idx must not prevent DE Marktplatz 1 from being queried and winning
+    let m = ask("marktplatz 1");
+    assert_eq!(m["features"][0]["properties"]["countrycode"].as_str(), Some("DE"), "{m}");
+    assert_eq!(m["features"][0]["properties"]["city"].as_str(), Some("Düsseldorf"), "{m}");
+
+    // Top-55 railway stations on Bahnhofstraße must not crowd out the actual numbered street
+    let b10 = ask("bahnhofstraße 10");
+    assert_eq!(b10["features"][0]["properties"]["street"].as_str(), Some("Bahnhofstraße"), "{b10}");
+    assert_eq!(b10["features"][0]["properties"]["housenumber"].as_str(), Some("10"), "{b10}");
+
+    // Bare "bahnhofstraße" also finds the actual street, not only POIs sitting on it
+    let bare = ask("bahnhofstraße");
+    assert_eq!(bare["features"][0]["properties"]["name"].as_str(), Some("Bahnhofstraße"), "{bare}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
