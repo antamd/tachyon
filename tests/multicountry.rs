@@ -1510,3 +1510,251 @@ fn issue66_slovak_orientation_numbers_and_audit_ranking_invariants() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue69_full_address_with_country_and_neighbour_postcode_beats_bare_city() {
+    let dir = temp_dir("issue69_pc_town_guard");
+
+    let mut b = Builder::new("de", text::DE);
+    b.countries.insert("de".into(), [("default".into(), "Deutschland".into())].into_iter().collect());
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Dresden".into()],
+        state: "Sachsen".into(),
+        cc: "de".into(),
+        lon: 13.7373,
+        lat: 51.0504,
+        importance: 0.85,
+        key: "place".into(),
+        value: "city".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["Theaterplatz".into()],
+        postcode: "01067".into(),
+        city: "Dresden".into(),
+        district: "Innere Altstadt".into(),
+        state: "Sachsen".into(),
+        cc: "de".into(),
+        lon: 13.7362,
+        lat: 51.0540,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 3,
+        kind: Kind::Place,
+        names: vec!["Hannover".into()],
+        state: "Niedersachsen".into(),
+        cc: "de".into(),
+        lon: 9.7386,
+        lat: 52.3745,
+        importance: 0.85,
+        key: "place".into(),
+        value: "city".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 4,
+        kind: Kind::Poi,
+        names: vec!["30521".into()],
+        city: "Hannover".into(),
+        state: "Niedersachsen".into(),
+        cc: "de".into(),
+        lon: 9.8050,
+        lat: 52.3230,
+        importance: 0.35,
+        key: "place".into(),
+        value: "postcode".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 5,
+        kind: Kind::Street,
+        names: vec!["Hermesallee".into()],
+        postcode: "30519".into(),
+        city: "Hannover".into(),
+        state: "Niedersachsen".into(),
+        cc: "de".into(),
+        lon: 9.8010,
+        lat: 52.3250,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "secondary".into(),
+        ..Default::default()
+    });
+    // 55411 Bingen am Rhein: a stray station in Weiler bei Bingen carries postcode 55411; querying
+    // "55411 Bingen am Rhein, Deutschland" must not rank Weiler bei Bingen #1 via `town_matches_pc`.
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 6,
+        kind: Kind::Place,
+        names: vec!["Weiler bei Bingen".into()],
+        state: "Rheinland-Pfalz".into(),
+        cc: "de".into(),
+        lon: 7.8680,
+        lat: 49.9580,
+        importance: 0.55,
+        key: "place".into(),
+        value: "village".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 7,
+        kind: Kind::Poi,
+        names: vec!["Bingen Vorbahnhof".into()],
+        postcode: "55411".into(),
+        city: "Weiler bei Bingen".into(),
+        state: "Rheinland-Pfalz".into(),
+        cc: "de".into(),
+        lon: 7.8800,
+        lat: 49.9650,
+        importance: 0.20,
+        key: "railway".into(),
+        value: "service_station".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 8,
+        kind: Kind::Place,
+        names: vec!["Bingen am Rhein".into()],
+        state: "Rheinland-Pfalz".into(),
+        cc: "de".into(),
+        lon: 7.8950,
+        lat: 49.9660,
+        importance: 0.50,
+        key: "place".into(),
+        value: "town".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 9,
+        kind: Kind::Street,
+        names: vec!["Rheinkai".into()],
+        postcode: "55411".into(),
+        city: "Bingen am Rhein".into(),
+        state: "Rheinland-Pfalz".into(),
+        cc: "de".into(),
+        lon: 7.8960,
+        lat: 49.9680,
+        importance: 0.20,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    // Also verify #62 `<postcode> <town-prefix>` still works on v0.2.4+ shards
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 10,
+        kind: Kind::Place,
+        names: vec!["Cham".into()],
+        state: "Bayern".into(),
+        cc: "de".into(),
+        lon: 12.6630,
+        lat: 49.2180,
+        importance: 0.55,
+        key: "place".into(),
+        value: "town".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::Poi,
+        names: vec!["Cham Bahnhof".into()],
+        postcode: "93413".into(),
+        city: "Cham".into(),
+        state: "Bayern".into(),
+        cc: "de".into(),
+        lon: 12.6650,
+        lat: 49.2190,
+        importance: 0.35,
+        key: "railway".into(),
+        value: "station".into(),
+        ..Default::default()
+    });
+    b.finish(&dir.join("de.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "")).unwrap()
+    };
+
+    // 1. Full address ending in country must return the exact street, not the bare city
+    let v1 = ask("Theaterplatz, 01067 Dresden, Deutschland");
+    assert_eq!(v1["features"][0]["properties"]["name"].as_str(), Some("Theaterplatz"), "{v1}");
+
+    // 2. Neighbouring postcode in same city must still return the street, not the bare city
+    let v2 = ask("Hermesallee, 30521 Hannover, Deutschland");
+    assert_eq!(v2["features"][0]["properties"]["name"].as_str(), Some("Hermesallee"), "{v2}");
+
+    // 3. `<postcode> <town>, <country>` must return Bingen am Rhein, never Weiler bei Bingen
+    let v3 = ask("55411 Bingen am Rhein, Deutschland");
+    assert_eq!(v3["features"][0]["properties"]["name"].as_str(), Some("Bingen am Rhein"), "{v3}");
+
+    // 4. #62 `<postcode> <town-prefix>` guard: Cham still outranks Cham Bahnhof
+    let v4 = ask("93413 Ch");
+    assert_eq!(v4["features"][0]["properties"]["name"].as_str(), Some("Cham"), "{v4}");
+
+    // 5. Exact full street + exact postcode + matching town beats a higher-importance station that missed
+    // the street name when a metro prefix ("München-Garching") is not in the suburb's admin hierarchy.
+    let dir2 = temp_dir("exact_pc_street_metro_suburb");
+    let mut b2 = Builder::new("de", text::DE);
+    b2.add(&Place {
+        osm_type: b'W',
+        osm_id: 201,
+        kind: Kind::Street,
+        names: vec!["Lindenweg".into()],
+        postcode: "85748".into(),
+        city: "Garching".into(),
+        state: "Bayern".into(),
+        cc: "de".into(),
+        lon: 11.6510,
+        lat: 48.2490,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b2.add(&Place {
+        osm_type: b'N',
+        osm_id: 202,
+        kind: Kind::Poi,
+        names: vec!["Garching (bei München)".into()],
+        postcode: "85748".into(),
+        city: "Garching".into(),
+        state: "Bayern".into(),
+        cc: "de".into(),
+        lon: 11.6520,
+        lat: 48.2500,
+        importance: 0.40,
+        key: "railway".into(),
+        value: "station".into(),
+        ..Default::default()
+    });
+    b2.finish(&dir2.join("de.idx"), "test").unwrap();
+    let w2 = World::open(&dir2).unwrap();
+    let hits2 = w2.search(&Query { q: "Lindenweg, 85748 München-Garching".into(), limit: 3, typos: true, ..Default::default() });
+    let v5: serde_json::Value = serde_json::from_str(&w2.photon_json(&hits2, "")).unwrap();
+    assert_eq!(v5["features"][0]["properties"]["name"].as_str(), Some("Lindenweg"), "{v5}");
+    let hits3 = w2.search(&Query { q: "Lindenweg 99, 85748 München-Garching".into(), limit: 3, typos: true, ..Default::default() });
+    let v6: serde_json::Value = serde_json::from_str(&w2.photon_json(&hits3, "")).unwrap();
+    assert_eq!(v6["features"][0]["properties"]["name"].as_str(), Some("Lindenweg"), "{v6}");
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

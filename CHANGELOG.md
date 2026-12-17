@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.8 (2026-12-17)
+
+Fixes the `v0.2.6` full-address and postcode-town ranking regression (`#69`, thanks @PHPGangsta) where a bare city could outrank an exact or neighbouring-postcode street on `v0.2.4+` shards when the country name followed the town, and fixes houseless/unmapped-number street ranking when an address adds a metropolitan prefix to a suburb (`<street>, <postcode> <metro>-<suburb>`). 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.
+
+### Fixed
+- **Full-address and postcode-town ranking regression (`#69`, `src/search.rs`):** Restricted `town_matches_pc` (and matching `explain_hit` logic) to queries where every word matched cleanly (`unmatched == 0`, `partial.is_none()`, `nums.len() == 1`, clean name match) and skipped `pc_towns` collection whenever `nums.len() >= 2` or inside `without_words`. Restores exact streets (`Theaterplatz, 01067 Dresden, Deutschland`, `Masurenallee 16-20, 14057 Berlin, Deutschland`), neighbouring-postcode streets (`Hermesallee, 30521 Hannover, Deutschland`, `Barfüsserplatz, 4000 Basel, Schweiz`), and `<postcode> <town>, <country>` (`55411 Bingen am Rhein, Deutschland`) while keeping `#61` (`place=postcode`) and `#62` (`6330 Ch` / `7000 Chu`) intact.
+- **Exact street + postcode + town ranking with extra metro prefix (`src/search.rs`):** Kept exact full street matches (`cov >= 0.99`, exact postcode, matching town, `unmatched == 1`) ahead of higher-importance stations/POIs that missed the street name itself when no exact house number matched, and gated the multi-word exact-name bonus (`+0.7`) on `partial.is_none()` so `without_words` cannot inflate a POI after dropping the queried street name.
+
+### Verification
+- **Tests & Clippy:** `160/160` tests passing (`76` lib + `1` main + `11` multicountry + `68` roundtrip + `4` value_filters), `cargo clippy --all-targets --all-features --offline --locked -- -D warnings` and `cargo fmt --all -- --check` clean.
+- **Sealed accuracy (20,292 queries):** Zero regressions (`AT 4,886/5,216` MRR `0.9493`, `DE 4,846/5,210` MRR `0.9410`, `GR 4,303/4,575` MRR `0.9565`, `JP 4,901/5,291` MRR `0.9406`).
+
 ## 0.2.7 (2026-12-17)
 
 Adds Czech evidence number (`ev.148` / `148`) matching (`#65`, thanks @bator), Slovak and Czech orientation number (`1081/10` -> `10`) matching (`#66` / `#67`, thanks @nodrock), relaxed multi-shard routing and Lithuanian ordinal street fixes (`#64`, thanks @bator), streaming register ingestion with zero-DOM GeoJSON/NDJSON parsing (`src/register.rs`, `src/build.rs`), and a comprehensive security, correctness, and hardening sweep across search, format decoding, FFI, HTTP server, batch/CLI, builder, scripts, and CI. 100% compatible with existing `v3` and `v4` shards; all search, routing, and server improvements take effect immediately without rebuilding.

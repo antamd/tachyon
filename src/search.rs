@@ -1743,7 +1743,12 @@ fn run(
             let mut inspected = 0usize;
             for eid in s.postings(nw_id).take(512) {
                 cands.push(eid);
-                if inspected < 8 && (nums[k].1 == 0 || nums[k].1 >= 4) && n_pc_towns < pc_towns.len() {
+                if nums.len() == 1
+                    && partial.is_none()
+                    && inspected < 8
+                    && (nums[k].1 == 0 || nums[k].1 >= 4)
+                    && n_pc_towns < pc_towns.len()
+                {
                     inspected += 1;
                     let ent = match &hot {
                         Some(h) => h.ent_hot(eid, None).0,
@@ -1763,23 +1768,25 @@ fn run(
             }
         }
     }
-    for &(k, pc_id) in &pc_word[..n_pc_word] {
-        if n_pc_towns >= pc_towns.len() {
-            break;
-        }
-        let mut seen_adm = [NONE; 16];
-        let mut n_seen = 0usize;
-        for eid in s.postings(pc_id).take(64) {
-            let ent = match &hot {
-                Some(h) => h.ent_hot(eid, None).0,
-                None => s.ent(eid),
-            };
-            if ent.adm != NONE && !seen_adm[..n_seen].contains(&ent.adm) {
-                seen_adm[n_seen] = ent.adm;
-                n_seen += 1;
-                push_pc_adm(k, ent.adm, &mut pc_towns, &mut n_pc_towns, near);
-                if n_seen >= seen_adm.len() || n_pc_towns >= pc_towns.len() {
-                    break;
+    if nums.len() == 1 && partial.is_none() {
+        for &(k, pc_id) in &pc_word[..n_pc_word] {
+            if n_pc_towns >= pc_towns.len() {
+                break;
+            }
+            let mut seen_adm = [NONE; 16];
+            let mut n_seen = 0usize;
+            for eid in s.postings(pc_id).take(64) {
+                let ent = match &hot {
+                    Some(h) => h.ent_hot(eid, None).0,
+                    None => s.ent(eid),
+                };
+                if ent.adm != NONE && !seen_adm[..n_seen].contains(&ent.adm) {
+                    seen_adm[n_seen] = ent.adm;
+                    n_seen += 1;
+                    push_pc_adm(k, ent.adm, &mut pc_towns, &mut n_pc_towns, near);
+                    if n_seen >= seen_adm.len() || n_pc_towns >= pc_towns.len() {
+                        break;
+                    }
                 }
             }
         }
@@ -2287,7 +2294,7 @@ fn run(
             // An exact multi-word full-name match where every query word is an exact name word (e.g.
             // "Central Park", "Temple Bar", "Hyde Park") outranks `kind_town` entries that only match one
             // word via their admin area ("Yamashita Park" in Naka/Central Ward, "Park C" in Central Huron) (#38).
-            if nt >= 2 && (exact_name_mask & query_mask) == query_mask {
+            if partial.is_none() && nt >= 2 && (exact_name_mask & query_mask) == query_mask {
                 score += 0.7;
             }
         }
@@ -2343,9 +2350,18 @@ fn run(
             ""
         };
         let ent_state = if e.kind == 0 && postcode.is_empty() && n_pc_towns > 0 && e.adm != NONE { s.adm(e.adm).state } else { NONE };
+        // Only grant a bare town the `exact_pc` postcode bonus when the query actually asks for that town
+        // itself (every query word matched cleanly, no house number alongside the postcode, and at least one
+        // clean name word matched) so a bare city never outranks a street in `<street>, <pc> <city>, <country>`
+        // or a neighbouring-postcode street (#62, #69).
         let town_matches_pc = |num_k: usize| -> bool {
             e.kind == 0
                 && postcode.is_empty()
+                && unmatched == 0
+                && partial.is_none()
+                && nums.len() == 1
+                && name_mask != 0
+                && (name_mask & !clean_name_mask) == 0
                 && n_pc_towns > 0
                 && pc_towns[..n_pc_towns].iter().any(|&(pk, t_sid, t_st)| {
                     pk as usize == num_k
@@ -2605,6 +2621,23 @@ fn run(
         }
         if exact_pc_house_street && unmatched > 0 && unmatched <= 4 {
             score += missing_cost + 0.35;
+        }
+        // Exact full street name + exact postcode + matching town (`place_hits > 0`) with one extra unmatched
+        // metro/alias word (e.g. `<metro>-<suburb>` where the suburb sits in a neighbouring state/district) when
+        // no exact house number matched: keep the exact street ahead of a higher-importance POI/station that
+        // missed the street name itself, while staying strictly below any full (`unmatched == 0`) match.
+        if e.kind == 1
+            && exact_pc
+            && num == NONE
+            && !street_typo
+            && !swapped_street
+            && cov >= 0.99
+            && (exact_name_mask & !kind_mask) != 0
+            && partial.is_none()
+            && unmatched == 1
+            && place_hits > 0
+        {
+            score += missing_cost;
         }
         // A street crossing a sub-postcode boundary inside the same town/postal region (e.g. 4800 Verviers /
         // 4802 Heusy or 10255 / 10232 Vilnius): only when the numeric same-region mismatch penalty (-0.8) fired
@@ -3040,8 +3073,15 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
                 continue;
             }
         }
-        if e.kind == 0 && postcode.is_empty() && digits >= 4 && digits == q.len() {
-            // Check whether this town matched via its postcode entity (#62).
+        if e.kind == 0
+            && postcode.is_empty()
+            && nums.len() == 1
+            && digits >= 4
+            && digits == q.len()
+            && !word_dbg.iter().any(|w| w.match_type == "none")
+            && word_dbg.iter().any(|w| w.field == "name" && matches!(w.match_type, "exact" | "prefix"))
+        {
+            // Check whether this town matched via its postcode entity (#62, #69).
             if let Some(pid) = dict.find(q) {
                 if s.postings(pid).take(4).any(|pe| {
                     let pe_ent = s.ent(pe);
