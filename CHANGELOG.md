@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5 — 2026-12-17
+
+- Add slice bounds assertions to `scan::typo` and `scan::prefix` before entering SIMD `unsafe` paths.
+- Enforce cumulative request body-read deadline in `POST /batch` and remove `shell=True` in benchmark runner.
+- Harden CI workflows (`timeout-minutes`, `rustfmt --check`, least-privilege permissions) and add Dockerfile `HEALTHCHECK`.
+
 ## 0.2.4 (2026-12-16)
 
 Fixes `<postcode> <town>` and abbreviated town postcode ranking (`#61`, thanks @PHPGangsta), adds a backwards-compatible postcode posting index with shared-postcode rural commune rescue (`#60`, thanks @Danferno), adds Nominatim-compatible `/search` and `/reverse?format=jsonv2`, structured `/api` parameters, multi-country `countrycodes` filtering, opt-in `?match=1` metadata, and a self-hoster Overture Maps helper in `scripts/fetch-registers.sh`. 100% compatible with existing `v3` and `v4` shards; search improvements and `#61` ranking take effect immediately without rebuilding, and the postcode index activates automatically on freshly built shards.
