@@ -1698,7 +1698,7 @@ impl Builder {
         let mut entry_pc_idx: Vec<u32> = vec![NONE; n];
         for (i, d) in drafts.iter().enumerate() {
             if d.postcode != 0 {
-                let norm = norm_num(strs.get(d.postcode));
+                let norm = text::norm_postcode(strs.get(d.postcode));
                 if norm.len() >= 3 && norm.len() <= 16 {
                     let idx = if let Some(&existing) = pc_map.get(&norm) {
                         existing

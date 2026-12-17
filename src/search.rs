@@ -1263,9 +1263,15 @@ fn run(
     let langs = s.effective_langs();
     let nt = words.len();
     let mut kind_mask = 0u32;
+    let mut admin_qual_mask = 0u32;
     for (i, &w) in words.iter().enumerate().take(32) {
         if text::is_street_kind(w, langs) || s.is_custom_synonym_target(w) {
             kind_mask |= 1 << i;
+        }
+        // Trailing administrative settlement qualifiers appended after a town name (`Rakvere linn`,
+        // `Schöppenstedt, Stadt`, `Gelvonų mstl.`) in multi-word addresses (#63).
+        if nt >= 3 && i >= 2 && (i == nt - 1 || (after_comma_mask & (1 << i)) != 0) && text::is_admin_qualifier(w, langs) {
+            admin_qual_mask |= 1 << i;
         }
     }
     let lens = s.lens();
@@ -1306,9 +1312,9 @@ fn run(
     let has_num_word = num_word.iter().any(|&w| w != NONE);
     // Synthetic postcode postings (`\x1f<norm_pc>`): O(1) Bloom check + zero-alloc dict lookup.
     // On older shards without postcode postings this skips immediately via the Bloom filter.
-    let mut pc_word: [u32; 4] = [NONE; 4];
+    let mut pc_word: [(u8, u32); 4] = [(0, NONE); 4];
     let mut n_pc_word = 0usize;
-    for (q, digits) in nums {
+    for (k, (q, digits)) in nums.iter().enumerate() {
         if n_pc_word >= pc_word.len() {
             break;
         }
@@ -1319,7 +1325,7 @@ fn run(
             if let Ok(ks) = std::str::from_utf8(&key[..1 + q.len()]) {
                 if s.may_have_word(ks) {
                     if let Some(id) = dict.find(ks) {
-                        pc_word[n_pc_word] = id;
+                        pc_word[n_pc_word] = (k as u8, id);
                         n_pc_word += 1;
                     }
                 }
@@ -1362,8 +1368,9 @@ fn run(
         1
     };
     // Never let a generic street-kind word (e.g. "ulice" in Czech or "ulica" in Polish when OSM omits it from
-    // street names) starve the distinctive street word when it sorts first by posting cost (#45).
-    if nt >= 2 && order[0] < 32 && kind_mask & (1 << order[0]) != 0 {
+    // street names) or trailing admin qualifier (e.g. "mstl", "linn", "Stadt") starve the distinctive street/town
+    // pivot when it sorts first by posting cost (#45, #63).
+    if nt >= 2 && order[0] < 32 && (kind_mask | admin_qual_mask) & (1 << order[0]) != 0 {
         pivots = pivots.max(2);
     }
     if cost(order[0]) <= CAP_BYTES {
@@ -1567,7 +1574,7 @@ fn run(
             let is_kind = (i < 32 && kind_mask & (1 << i) != 0) as u8;
             (is_kind, exp[i].bytes)
         });
-        for &pc_id in &pc_word[..n_pc_word] {
+        for &(_, pc_id) in &pc_word[..n_pc_word] {
             if s.post_bytes(pc_id, pc_id + 1) > CAP_BYTES {
                 continue;
             }
@@ -1601,9 +1608,86 @@ fn run(
     // Issue #28 & lettered postcodes (e.g. "9490 Vaduz", "1012 AB"): a 3+ digit number that appears in the
     // dictionary (such as a `place=postcode` feature whose name is the postcode) is gathered alongside text words
     // so locality-qualified or mixed postcode queries find the postcode feature itself.
+    let hot = s.hot_view();
+    let strs = s.strs();
+    let (mut kbuf, mut vbuf) = (String::new(), String::new());
+    // Issue #62: towns (`place=city`/`town`/`village`/`suburb`) often carry no `postcode` field of their own in OSM,
+    // so on `<postcode> <town-prefix>` queries (e.g. "6330 Ch", "7000 Chu") they previously got `missing += 1` (-0.8)
+    // while same-named stations and POIs inside that postcode got `exact_pc` (+1.5). Collect the `(num_idx, town_sid, state_sid)`
+    // pairs owned by each queried postcode from `place=postcode` entries (all shards) and `\x1f<pc>` postings (v0.2.4+ shards),
+    // and ensure matching towns are present in `near` even when the typed prefix is common.
+    let mut pc_towns: [(u8, u32, u32); 16] = [(0, NONE, NONE); 16];
+    let mut n_pc_towns = 0usize;
+    let push_pc_adm = |num_k: u8, adm_id: u32, pc_towns: &mut [(u8, u32, u32); 16], n_pc_towns: &mut usize, near_out: &mut Vec<u32>| {
+        if adm_id == NONE || *n_pc_towns >= pc_towns.len() {
+            return;
+        }
+        let a = s.adm(adm_id);
+        let mut added_any = false;
+        for sid in [a.city, a.district] {
+            if sid == NONE || *n_pc_towns >= pc_towns.len() {
+                continue;
+            }
+            if !pc_towns[..*n_pc_towns].iter().any(|&(pk, ts, tst)| pk == num_k && ts == sid && tst == a.state) {
+                pc_towns[*n_pc_towns] = (num_k, sid, a.state);
+                *n_pc_towns += 1;
+                added_any = true;
+            }
+        }
+        if added_any {
+            let mut pushed_words = 0usize;
+            a.near(|t| {
+                if pushed_words < 4 && (m.get(t).is_some() || begins(t) > 0.0) {
+                    near_out.extend(s.postings(t).take(16));
+                    pushed_words += 1;
+                }
+            });
+        }
+    };
     for (k, &nw_id) in num_word.iter().enumerate() {
         if nw_id != NONE && nums[k].1 >= 3 && s.post_bytes(nw_id, nw_id + 1) <= CAP_BYTES {
-            cands.extend(s.postings(nw_id).take(512));
+            let mut inspected = 0usize;
+            for eid in s.postings(nw_id).take(512) {
+                cands.push(eid);
+                if inspected < 8 && (nums[k].1 == 0 || nums[k].1 >= 4) && n_pc_towns < pc_towns.len() {
+                    inspected += 1;
+                    let ent = match &hot {
+                        Some(h) => h.ent_hot(eid, None).0,
+                        None => s.ent(eid),
+                    };
+                    if ent.kind == 2 && ent.adm != NONE && ent.class != NONE {
+                        let cl = s.class(ent.class);
+                        if cl.key != NONE
+                            && cl.value != NONE
+                            && strs.get(cl.key, &mut kbuf) == "place"
+                            && strs.get(cl.value, &mut vbuf) == "postcode"
+                        {
+                            push_pc_adm(k as u8, ent.adm, &mut pc_towns, &mut n_pc_towns, near);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &(k, pc_id) in &pc_word[..n_pc_word] {
+        if n_pc_towns >= pc_towns.len() {
+            break;
+        }
+        let mut seen_adm = [NONE; 16];
+        let mut n_seen = 0usize;
+        for eid in s.postings(pc_id).take(64) {
+            let ent = match &hot {
+                Some(h) => h.ent_hot(eid, None).0,
+                None => s.ent(eid),
+            };
+            if ent.adm != NONE && !seen_adm[..n_seen].contains(&ent.adm) {
+                seen_adm[n_seen] = ent.adm;
+                n_seen += 1;
+                push_pc_adm(k, ent.adm, &mut pc_towns, &mut n_pc_towns, near);
+                if n_seen >= seen_adm.len() || n_pc_towns >= pc_towns.len() {
+                    break;
+                }
+            }
         }
     }
     // (entry numbers are ranks: the first are the most important)
@@ -1629,8 +1713,6 @@ fn run(
     let mut kind_full = false;
     let mut toks = [0u32; 96];
     let mut buf = String::new();
-    let (mut kbuf, mut vbuf) = (String::new(), String::new());
-    let strs = s.strs();
     let block = s.meta.cc == "jp";
     let mut dup_mask = 0u32;
     for i in 0..nt.min(32) {
@@ -1651,7 +1733,6 @@ fn run(
                     && text::split_suffix(w, s.meta.langs).is_some_and(|(_, suf)| text::is_street_kind(suf, s.meta.langs))
             }));
     let mut cursor = (usize::MAX, 0usize, 0usize);
-    let hot = s.hot_view();
     let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
     let pos_geo = p.lon.zip(p.lat).map(|(lon, lat)| {
         let kx = 111_320.0 * lat.to_radians().cos();
@@ -1859,6 +1940,7 @@ fn run(
         }
         let mut adm_near_exact = 0u32;
         let mut adm_all_exact = 0u32;
+        let mut adm_any_mask = 0u32;
         if e.adm != NONE && (nt >= 2 || best[..nt].iter().any(|&b| b <= 0.0)) {
             let slot_idx = (e.adm.wrapping_mul(0x9E37_79B1) >> 23) as usize & (ADM_CACHE - 1);
             let meta = &mut adm_cache.meta[slot_idx];
@@ -1919,6 +2001,7 @@ fn run(
             }
             adm_near_exact = meta.near_exact as u32;
             adm_all_exact = meta.all_exact as u32;
+            adm_any_mask = (meta.nb_mask | meta.fb_mask) as u32;
             let (mut nb_m, mut fb_m) = (meta.nb_mask, meta.fb_mask);
             if (nb_m | fb_m) != 0 {
                 let sc = &adm_cache.scores[slot_idx];
@@ -1957,6 +2040,20 @@ fn run(
                 if *b <= 0.0 && (kind_mask & (1 << i) != 0) {
                     *b = 0.30;
                     kind_swaps += 1;
+                }
+            }
+        }
+        // Soft trailing admin-qualifier equivalence (#63): when a candidate already matched a distinctive
+        // town/region word in its admin area (e.g. "Rakvere", "Narva", "Schöppenstedt", "Gelvonai"), treat an
+        // unmatched trailing settlement qualifier ("linn", "Stadt", "mstl") as a soft qualifier mismatch instead
+        // of a full missing-word penalty (-2.0), so unrelated towns whose admin string happens to contain "linn"
+        // or "Stadt" cannot outrank the actual queried town.
+        let mut qual_swaps = 0u32;
+        if admin_qual_mask != 0 && (adm_any_mask & !kind_mask & !admin_qual_mask) != 0 {
+            for (i, b) in best.iter_mut().enumerate().take(nt.min(32)) {
+                if *b <= 0.0 && (admin_qual_mask & (1 << i) != 0) {
+                    *b = 0.50;
+                    qual_swaps += 1;
                 }
             }
         }
@@ -2084,7 +2181,8 @@ fn run(
         let missing_cost: f32 =
             if unmatched == 0 { 0.0 } else { (0..nt).filter(|&i| best[i] <= 0.0).map(|i| if is_pair[i] { 0.5 } else { 2.0 }).sum() };
         let name_typo = name_mask != 0 && (name_mask & !clean_name_mask) != 0;
-        let mut score = 3.0 * text_avg + 1.2 * cov + 2.5 * (e.imp as f32 / 255.0) - missing_cost - 0.50 * kind_swaps as f32;
+        let mut score =
+            3.0 * text_avg + 1.2 * cov + 2.5 * (e.imp as f32 / 255.0) - missing_cost - 0.50 * kind_swaps as f32 - 0.10 * qual_swaps as f32;
         if name_typo {
             score -= 0.50;
         }
@@ -2104,7 +2202,7 @@ fn run(
         // exact city/district/locality match that is not already an exact display-name word (or appears repeatedly /
         // after a comma): "Hagener Straße, Hagen" beats "Hagener Straße" in Drolshagen, and "Hüttentalstraße,
         // Siegen" beats Kreuztal in Kreis Siegen-Wittgenstein
-        let place_hits = (adm_near_exact & (!exact_name_mask | dup_mask | after_comma_mask)).count_ones();
+        let place_hits = (adm_near_exact & !admin_qual_mask & (!exact_name_mask | dup_mask | after_comma_mask)).count_ones();
         if place_hits > 0 {
             score += (place_hits as f32 * 0.35).min(0.70);
         }
@@ -2142,14 +2240,25 @@ fn run(
         let (mut exact_pc, mut same_sector_pc) = (false, false);
         // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
         // candidates that have none of those fields according to their hot row)
-        if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr()) {
+        if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr() || (e.kind == 0 && n_pc_towns > 0)) {
             s.ent_cold(&mut e);
         }
         // (a postcode is normalised once a query, however many candidates share it)
         let postcode: &str = if e.postcode != NONE && !nums.is_empty() {
-            postcodes.entry(e.postcode).or_insert_with(|| norm_num(s.strs().get(e.postcode, &mut buf)))
+            postcodes.entry(e.postcode).or_insert_with(|| text::norm_postcode(s.strs().get(e.postcode, &mut buf)))
         } else {
             ""
+        };
+        let ent_state = if e.kind == 0 && postcode.is_empty() && n_pc_towns > 0 && e.adm != NONE { s.adm(e.adm).state } else { NONE };
+        let town_matches_pc = |num_k: usize| -> bool {
+            e.kind == 0
+                && postcode.is_empty()
+                && n_pc_towns > 0
+                && pc_towns[..n_pc_towns].iter().any(|&(pk, t_sid, t_st)| {
+                    pk as usize == num_k
+                        && (e.name == t_sid || (e.name_en != NONE && e.name_en == t_sid))
+                        && (t_st == NONE || ent_state == NONE || t_st == ent_state)
+                })
         };
         // Do not hand out house numbers from a street that did not match the queried street (#35):
         // when a distinctive (non-kind) query word is missing or words were dropped in `without_words`,
@@ -2185,6 +2294,11 @@ fn run(
                 };
                 area_named = true;
                 if postcode.is_empty() {
+                    if town_matches_pc(k) {
+                        score += 1.5;
+                        exact_pc = true;
+                        in_area = true;
+                    }
                 } else if postcode == q.as_str() {
                     score += 1.5;
                     exact_pc = true;
@@ -2200,7 +2314,7 @@ fn run(
                 }
                 continue;
             }
-            if !postcode.is_empty() && postcode == q.as_str() {
+            if (!postcode.is_empty() && postcode == q.as_str()) || town_matches_pc(k) {
                 score += 1.5;
                 exact_pc = true;
                 (area_named, in_area) = (true, true);
@@ -2363,7 +2477,7 @@ fn run(
             if pc_abbrev_match {
                 score += missing_cost;
             }
-            score += 2.8;
+            score += 4.0;
         }
         if exact_pc_house_street && unmatched > 0 && unmatched <= 4 {
             score += missing_cost + 0.35;

@@ -1027,6 +1027,185 @@ fn spaced5_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
     None
 }
 
+/// Strips a European postal country prefix from a postcode token (`LT-19201`, `LV-3120`, `L-8224`,
+/// `D-10115`, `A-1010`, `CH-8001`, `PL-00-001`, `PT-1000-001`) and returns `(iso2_cc, digits_tail)`.
+/// Requires a known European postal country prefix followed by `-` and a country-appropriate 4-5 digit
+/// (or PL/PT hyphenated) postal code so road/route numbers (`A-1`, `B-12`, `D-100`, `I-95`) never match.
+pub fn strip_postal_country_prefix(t: &str) -> Option<(&'static str, &str)> {
+    if !t.is_ascii() {
+        return None;
+    }
+    let (prefix, tail) = t.split_once('-')?;
+    let tb = tail.as_bytes();
+    let is_pl_tail = tb.len() == 6 && tb[2] == b'-' && tb[..2].iter().all(u8::is_ascii_digit) && tb[3..].iter().all(u8::is_ascii_digit);
+    let is_pt_tail = tb.len() == 8 && tb[4] == b'-' && tb[..4].iter().all(u8::is_ascii_digit) && tb[5..].iter().all(u8::is_ascii_digit);
+    let all_digits = tb.iter().all(u8::is_ascii_digit);
+    let len = tb.len();
+    let mut pb = [0u8; 2];
+    if prefix.is_empty() || prefix.len() > 2 || !prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    for (i, &b) in prefix.as_bytes().iter().enumerate() {
+        pb[i] = b.to_ascii_lowercase();
+    }
+    let p = std::str::from_utf8(&pb[..prefix.len()]).ok()?;
+    let cc = match p {
+        // 1-letter classic European postal prefixes gated to their real digit lengths
+        "a" if all_digits && len == 4 => "at",
+        "b" if all_digits && len == 4 => "be",
+        "d" if all_digits && len == 5 => "de",
+        "e" if all_digits && len == 5 => "es",
+        "f" if all_digits && len == 5 => "fr",
+        "i" if all_digits && len == 5 => "it",
+        "l" if all_digits && len == 4 => "lu",
+        "n" if all_digits && len == 4 => "no",
+        "p" if (all_digits && len == 4) || is_pt_tail => "pt",
+        "s" if all_digits && len == 5 => "se",
+        // 2-letter ISO-2 European postal prefixes
+        "al" if all_digits && len == 4 => "al",
+        "at" if all_digits && len == 4 => "at",
+        "ax" if all_digits && len == 5 => "ax",
+        "az" if all_digits && len == 4 => "az",
+        "ba" if all_digits && len == 5 => "ba",
+        "be" if all_digits && len == 4 => "be",
+        "bg" if all_digits && len == 4 => "bg",
+        "by" if all_digits && len == 6 => "by",
+        "ch" if all_digits && len == 4 => "ch",
+        "cy" if all_digits && len == 4 => "cy",
+        "cz" if all_digits && len == 5 => "cz",
+        "de" if all_digits && len == 5 => "de",
+        "dk" if all_digits && len == 4 => "dk",
+        "ee" if all_digits && len == 5 => "ee",
+        "es" if all_digits && len == 5 => "es",
+        "fi" if all_digits && len == 5 => "fi",
+        "fr" if all_digits && len == 5 => "fr",
+        "gr" if all_digits && len == 5 => "gr",
+        "hr" if all_digits && len == 5 => "hr",
+        "hu" if all_digits && len == 4 => "hu",
+        "it" if all_digits && len == 5 => "it",
+        "li" if all_digits && len == 4 => "li",
+        "lt" if all_digits && len == 5 => "lt",
+        "lu" if all_digits && len == 4 => "lu",
+        "lv" if all_digits && len == 4 => "lv",
+        "mc" if all_digits && len == 5 => "mc",
+        "md" if all_digits && len == 4 => "md",
+        "me" if all_digits && len == 5 => "me",
+        "mk" if all_digits && len == 4 => "mk",
+        "no" if all_digits && len == 4 => "no",
+        "pl" if (all_digits && len == 5) || is_pl_tail => "pl",
+        "pt" if (all_digits && len == 4) || is_pt_tail => "pt",
+        "ro" if all_digits && len == 6 => "ro",
+        "rs" if all_digits && len == 5 => "rs",
+        "se" if all_digits && len == 5 => "se",
+        "si" if all_digits && len == 4 => "si",
+        "sk" if all_digits && len == 5 => "sk",
+        "sm" if all_digits && len == 5 => "sm",
+        "ua" if all_digits && len == 5 => "ua",
+        "va" if all_digits && len == 5 => "va",
+        _ => return None,
+    };
+    Some((cc, tail))
+}
+
+/// Normalises a stored or queried postcode, stripping European ISO/UPU country prefixes (`LV-3120` -> `3120`,
+/// `LT-19201` -> `19201`, `L-8224` -> `8224`) so both prefixed and bare forms match identically.
+pub fn norm_postcode(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, tail)) = strip_postal_country_prefix(trimmed) {
+        crate::build::norm_num(tail)
+    } else {
+        crate::build::norm_num(trimmed)
+    }
+}
+
+/// Parses Roman numerals `I..=XXIII` (1..=23, used for city district numbering in Budapest, Vienna, etc.).
+fn roman_district(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 5 || !s.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 5];
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        buf[i] = b.to_ascii_uppercase();
+    }
+    match std::str::from_utf8(&buf[..s.len()]).ok()? {
+        "I" => Some(1),
+        "II" => Some(2),
+        "III" => Some(3),
+        "IV" => Some(4),
+        "V" => Some(5),
+        "VI" => Some(6),
+        "VII" => Some(7),
+        "VIII" => Some(8),
+        "IX" => Some(9),
+        "X" => Some(10),
+        "XI" => Some(11),
+        "XII" => Some(12),
+        "XIII" => Some(13),
+        "XIV" => Some(14),
+        "XV" => Some(15),
+        "XVI" => Some(16),
+        "XVII" => Some(17),
+        "XVIII" => Some(18),
+        "XIX" => Some(19),
+        "XX" => Some(20),
+        "XXI" => Some(21),
+        "XXII" => Some(22),
+        "XXIII" => Some(23),
+        _ => None,
+    }
+}
+
+/// Strips a leading district-number prefix before a street address when the rest of the query already carries
+/// street text and its own house number (e.g. `XIII, 13 Klapka utca 4, 1134 Budapest` or
+/// `III, 03 Monostori út 29, 1031 Budapest`, or a leading zero-padded district `03 Monostori út 29`).
+fn strip_leading_district_prefix(q: &str) -> &str {
+    let rest_has_street_and_house = |tail: &str| -> bool {
+        let mut has_alpha = false;
+        let mut has_house = false;
+        for raw in tail.split_whitespace() {
+            let t = raw.trim_matches(|c: char| !c.is_alphanumeric());
+            if t.is_empty() {
+                continue;
+            }
+            if t.chars().any(char::is_alphabetic) && !t.starts_with(|c: char| c.is_ascii_digit()) {
+                has_alpha = true;
+            } else if t.starts_with(|c: char| c.is_ascii_digit()) {
+                let lead = t.bytes().take_while(u8::is_ascii_digit).count();
+                if (1..=3).contains(&lead) {
+                    has_house = true;
+                }
+            }
+        }
+        has_alpha && has_house
+    };
+    let s = q.trim_start();
+    let mut parts = s.split_whitespace();
+    let Some(t0) = parts.next() else { return q };
+    let c0 = t0.trim_matches(|c: char| !c.is_alphanumeric());
+    // Case A: `<roman 1..=23>[,/.] <matching arabic 1..=23> <street + house ...>`
+    if let Some(rom) = roman_district(c0) {
+        if let Some(t1) = parts.next() {
+            let c1 = t1.trim_matches(|c: char| !c.is_alphanumeric());
+            if (1..=2).contains(&c1.len()) && c1.bytes().all(|b| b.is_ascii_digit()) && c1.parse::<u32>().ok() == Some(rom) {
+                let end = (t1.as_ptr() as usize - s.as_ptr() as usize) + t1.len();
+                let tail = s[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ';');
+                if rest_has_street_and_house(tail) {
+                    return tail;
+                }
+            }
+        }
+    }
+    // Case B: zero-padded leading district `01..=09 <street + house ...>`
+    if c0.len() == 2 && c0.as_bytes()[0] == b'0' && matches!(c0.as_bytes()[1], b'1'..=b'9') {
+        let end = t0.len();
+        let tail = s[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ';');
+        if rest_has_street_and_house(tail) {
+            return tail;
+        }
+    }
+    q
+}
+
 /// Splits a query into its text and its house numbers. A house number stands alone (`12`, `12a`, `12 a`, `4/2`,
 /// `12-14`) or closes a run of Chinese or Japanese characters (`丸の内1-9-1`); a number inside a word or a name
 /// stays text.
@@ -1129,6 +1308,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         owned = normalize_numbers(q);
         &owned
     };
+    let q = strip_leading_district_prefix(q);
     let mut out = Parsed::default();
     for raw_seg in q.split_inclusive([',', ';']) {
         let ends_comma = raw_seg.ends_with(',');
@@ -1159,6 +1339,13 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             }
             if let Some(pc) = hyphen_postcode(t, mode == PostcodeMode::Pl) {
                 out.nums.push((pc, 0));
+                attach_letter = false;
+                continue;
+            }
+            if let Some((_, tail)) = strip_postal_country_prefix(t) {
+                let norm = crate::build::norm_num(tail);
+                let lead = if tail.contains('-') { 0 } else { norm.len() };
+                out.nums.push((norm, lead));
                 attach_letter = false;
                 continue;
             }
@@ -1643,6 +1830,67 @@ pub fn is_street_kind(w: &str, mut langs: u64) -> bool {
         }
     }
     false
+}
+
+/// Administrative settlement/municipality type qualifiers that official address registers often append after a
+/// town name (`Rakvere linn`, `Narva linn`, `Schöppenstedt, Stadt`, `Gelvonų mstl.`). Language-gated so words
+/// like Estonian `linn` or Lithuanian `mstl` never affect unrelated countries.
+const ADMIN_QUAL_DE: &[&str] = &[
+    "stadt",
+    "gemeinde",
+    "markt",
+    "marktgemeinde",
+    "stadtgemeinde",
+    "ortsteil",
+    "stadtteil",
+    "samtgemeinde",
+    "verbandsgemeinde",
+    "landkreis",
+    "kreis",
+];
+const ADMIN_QUAL_ET: &[&str] = &["linn", "vald", "alev", "alevik", "kula", "asula", "linnaosa"];
+const ADMIN_QUAL_LT: &[&str] = &["mstl", "miestelis", "miestas", "kaimas", "k", "seniunija", "sen", "raj", "rajonas", "savivaldybe", "sav"];
+const ADMIN_QUAL_LV: &[&str] = &["novads", "pagasts", "pilseta", "ciems", "nov", "pag"];
+const ADMIN_QUAL_PL: &[&str] = &["gmina", "gm", "miasto", "wies", "powiat"];
+const ADMIN_QUAL_CS: &[&str] = &["obec", "mesto", "okres"];
+const ADMIN_QUAL_SK: &[&str] = &["obec", "mesto", "okres"];
+const ADMIN_QUAL_HU: &[&str] = &["varos", "kozseg", "nagykozseg", "kerulet", "ker"];
+const ADMIN_QUAL_FR: &[&str] = &["commune", "arrondissement"];
+const ADMIN_QUAL_NL: &[&str] = &["gemeente"];
+const ADMIN_QUAL_IT: &[&str] = &["comune", "frazione"];
+const ADMIN_QUAL_ES: &[&str] = &["municipio", "ayuntamiento"];
+const ADMIN_QUAL_PT: &[&str] = &["freguesia", "concelho", "municipio"];
+const ADMIN_QUAL_SV: &[&str] = &["kommun"];
+const ADMIN_QUAL_NO: &[&str] = &["kommune"];
+const ADMIN_QUAL_DA: &[&str] = &["kommune"];
+const ADMIN_QUAL_FI: &[&str] = &["kunta", "kaupunki"];
+const ADMIN_QUAL_YU: &[&str] = &["obcina", "opcina", "opstina", "grad"];
+const ADMIN_QUAL_RO: &[&str] = &["comuna", "municipiul", "oras", "sat"];
+
+/// Whether `w` (in canonical index form) is a trailing administrative settlement qualifier for `langs`.
+pub fn is_admin_qualifier(w: &str, langs: u64) -> bool {
+    if langs == 0 || w.len() > 20 {
+        return false;
+    }
+    (langs & DE != 0 && ADMIN_QUAL_DE.contains(&w))
+        || (langs & ET != 0 && ADMIN_QUAL_ET.contains(&w))
+        || (langs & LT != 0 && ADMIN_QUAL_LT.contains(&w))
+        || (langs & LV != 0 && ADMIN_QUAL_LV.contains(&w))
+        || (langs & PL != 0 && ADMIN_QUAL_PL.contains(&w))
+        || (langs & CS != 0 && ADMIN_QUAL_CS.contains(&w))
+        || (langs & SK != 0 && ADMIN_QUAL_SK.contains(&w))
+        || (langs & HU != 0 && ADMIN_QUAL_HU.contains(&w))
+        || (langs & FR != 0 && ADMIN_QUAL_FR.contains(&w))
+        || (langs & NL != 0 && ADMIN_QUAL_NL.contains(&w))
+        || (langs & IT != 0 && ADMIN_QUAL_IT.contains(&w))
+        || (langs & ES != 0 && ADMIN_QUAL_ES.contains(&w))
+        || (langs & PT != 0 && ADMIN_QUAL_PT.contains(&w))
+        || (langs & SV != 0 && ADMIN_QUAL_SV.contains(&w))
+        || (langs & NO != 0 && ADMIN_QUAL_NO.contains(&w))
+        || (langs & DA != 0 && ADMIN_QUAL_DA.contains(&w))
+        || (langs & FI != 0 && ADMIN_QUAL_FI.contains(&w))
+        || (langs & YU != 0 && ADMIN_QUAL_YU.contains(&w))
+        || (langs & RO != 0 && ADMIN_QUAL_RO.contains(&w))
 }
 
 /// Maximum custom street-type synonym pairs stored in one shard's metadata.

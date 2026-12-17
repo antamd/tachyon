@@ -488,3 +488,551 @@ fn postcode_plus_town_and_abbreviated_town_ranks_postcode_first() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn postcode_plus_town_prefix_ranks_town_ahead_of_station() {
+    // Issue #62: after rebuilding shards with `\x1f<pc>` postcode postings, `<postcode> <town-prefix>`
+    // (e.g. "6330 Ch", "6330 Cha", "7000 Ch", "7000 Chu") must still rank the matching `place=town`
+    // (which carries no `postcode` field of its own in OSM) ahead of same-named stations and POIs
+    // inside that postcode, while completed `<postcode> <town>` still ranks `place=postcode` #1 (#61)
+    // and explicit station/street queries still prefer the station/street.
+    let dir = temp_dir("issue62_pc_town_prefix");
+    let mut b_ch = Builder::new("ch", text::DE);
+    b_ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 633001,
+        kind: Kind::Place,
+        names: vec!["Cham".into()],
+        state: "Zug".into(),
+        cc: "ch".into(),
+        lon: 8.463,
+        lat: 47.182,
+        importance: 0.42,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 633002,
+        kind: Kind::Poi,
+        names: vec!["Cham".into()],
+        postcode: "6330".into(),
+        city: "Cham".into(),
+        district: "Schluecht".into(),
+        state: "Zug".into(),
+        cc: "ch".into(),
+        lon: 8.460,
+        lat: 47.177,
+        importance: 0.48,
+        key: "railway".into(),
+        value: "station".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 633003,
+        kind: Kind::Poi,
+        names: vec!["Cham (See)".into()],
+        postcode: "6330".into(),
+        city: "Cham".into(),
+        state: "Zug".into(),
+        cc: "ch".into(),
+        lon: 8.461,
+        lat: 47.175,
+        importance: 0.25,
+        key: "amenity".into(),
+        value: "ferry_terminal".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'W',
+        osm_id: 633004,
+        kind: Kind::Street,
+        names: vec!["Bahnhofstrasse".into()],
+        postcode: "6330".into(),
+        city: "Cham".into(),
+        state: "Zug".into(),
+        cc: "ch".into(),
+        lon: 8.462,
+        lat: 47.179,
+        importance: 0.20,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'R',
+        osm_id: 633005,
+        kind: Kind::Poi,
+        names: vec!["6330".into()],
+        city: "Cham".into(),
+        state: "Zug".into(),
+        cc: "ch".into(),
+        lon: 8.463,
+        lat: 47.182,
+        importance: 0.12,
+        key: "place".into(),
+        value: "postcode".into(),
+        atype: "other".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 700001,
+        kind: Kind::Place,
+        names: vec!["Chur".into()],
+        state: "Graubünden".into(),
+        cc: "ch".into(),
+        lon: 9.532,
+        lat: 46.850,
+        importance: 0.50,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'N',
+        osm_id: 700002,
+        kind: Kind::Poi,
+        names: vec!["Chur".into()],
+        postcode: "7000".into(),
+        city: "Chur".into(),
+        state: "Graubünden".into(),
+        cc: "ch".into(),
+        lon: 9.528,
+        lat: 46.853,
+        importance: 0.52,
+        key: "railway".into(),
+        value: "station".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b_ch.add(&Place {
+        osm_type: b'R',
+        osm_id: 700003,
+        kind: Kind::Poi,
+        names: vec!["7000".into()],
+        city: "Chur".into(),
+        state: "Graubünden".into(),
+        cc: "ch".into(),
+        lon: 9.532,
+        lat: 46.850,
+        importance: 0.12,
+        key: "place".into(),
+        value: "postcode".into(),
+        atype: "other".into(),
+        ..Default::default()
+    });
+    b_ch.finish(&dir.join("ch.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 10, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "de")).unwrap()
+    };
+
+    for (q, town) in [("6330 Ch", "Cham"), ("6330 Cha", "Cham"), ("7000 Ch", "Chur"), ("7000 Chu", "Chur")] {
+        let v = ask(q);
+        assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some(town), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["osm_value"].as_str(), Some("town"), "{q}: {v}");
+    }
+
+    for (q, pc, town) in [("6330 Cham", "6330", "Cham"), ("7000 Chur", "7000", "Chur")] {
+        let v = ask(q);
+        assert_eq!(v["features"][0]["properties"]["osm_value"].as_str(), Some("postcode"), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some(pc), "{q}: {v}");
+        assert_eq!(v["features"][1]["properties"]["osm_value"].as_str(), Some("town"), "{q}: {v}");
+        assert_eq!(v["features"][1]["properties"]["name"].as_str(), Some(town), "{q}: {v}");
+    }
+
+    let v_stn = ask("7000 Chur Bahnhof");
+    assert_eq!(v_stn["features"][0]["properties"]["osm_value"].as_str(), Some("station"), "{v_stn}");
+    let v_str = ask("6330 Bahnhofstrasse");
+    assert_eq!(v_str["features"][0]["properties"]["name"].as_str(), Some("Bahnhofstrasse"), "{v_str}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue63_country_postcode_prefix_admin_qual_district_and_cross_border_routing() {
+    let dir = temp_dir("issue63_extra_tokens");
+
+    // 1. LT & LV shards (country-prefixed postcodes LT-19201, LV-3120 + trailing "mstl.")
+    let mut b_lt = Builder::new("lt", text::LT);
+    b_lt.add(&Place {
+        osm_type: b'W',
+        osm_id: 192011,
+        kind: Kind::Street,
+        names: vec!["Vilniaus g.".into()],
+        postcode: "19201".into(),
+        city: "Gelvonai".into(),
+        cc: "lt".into(),
+        lon: 24.694,
+        lat: 55.064,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "secondary".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_lt.add(&Place {
+        osm_type: b'N',
+        osm_id: 192012,
+        kind: Kind::House,
+        street: "Vilniaus g.".into(),
+        housenumber: "7".into(),
+        postcode: "19201".into(),
+        city: "Gelvonai".into(),
+        cc: "lt".into(),
+        lon: 24.694,
+        lat: 55.064,
+        ..Default::default()
+    });
+    b_lt.add(&Place {
+        osm_type: b'R',
+        osm_id: 192013,
+        kind: Kind::Poi,
+        names: vec!["19201".into()],
+        city: "Gelvonai".into(),
+        cc: "lt".into(),
+        lon: 24.694,
+        lat: 55.064,
+        importance: 0.12,
+        key: "place".into(),
+        value: "postcode".into(),
+        atype: "other".into(),
+        ..Default::default()
+    });
+    b_lt.finish(&dir.join("lt.idx"), "test").unwrap();
+
+    let mut b_lv = Builder::new("lv", text::LV);
+    b_lv.add(&Place {
+        osm_type: b'W',
+        osm_id: 31201,
+        kind: Kind::Street,
+        names: vec!["Pils iela".into()],
+        postcode: "LV-3120".into(),
+        city: "Kandava".into(),
+        cc: "lv".into(),
+        lon: 22.776,
+        lat: 57.039,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_lv.add(&Place {
+        osm_type: b'N',
+        osm_id: 31202,
+        kind: Kind::House,
+        street: "Pils iela".into(),
+        housenumber: "5B".into(),
+        postcode: "LV-3120".into(),
+        city: "Kandava".into(),
+        cc: "lv".into(),
+        lon: 22.776,
+        lat: 57.039,
+        ..Default::default()
+    });
+    b_lv.finish(&dir.join("lv.idx"), "test").unwrap();
+
+    // 2. EE & DE shards (trailing "linn" and ", Stadt" qualifiers)
+    let mut b_ee = Builder::new("ee", text::ET);
+    for (id, city, dist, pc, lon, imp) in
+        [(44106, "Kunda", "Kunda linn", "44106", 26.526, 0.25), (44308, "Rakvere", "", "44308", 26.355, 0.22)]
+    {
+        b_ee.add(&Place {
+            osm_type: b'W',
+            osm_id: id * 10,
+            kind: Kind::Street,
+            names: vec!["Lembitu".into()],
+            postcode: pc.into(),
+            city: city.into(),
+            district: dist.into(),
+            cc: "ee".into(),
+            lon,
+            lat: 59.346,
+            importance: imp,
+            key: "highway".into(),
+            value: "residential".into(),
+            atype: "street".into(),
+            ..Default::default()
+        });
+        b_ee.add(&Place {
+            osm_type: b'N',
+            osm_id: id * 10 + 1,
+            kind: Kind::House,
+            street: "Lembitu".into(),
+            housenumber: "2".into(),
+            postcode: pc.into(),
+            city: city.into(),
+            district: dist.into(),
+            cc: "ee".into(),
+            lon,
+            lat: 59.346,
+            ..Default::default()
+        });
+    }
+    b_ee.finish(&dir.join("ee.idx"), "test").unwrap();
+
+    let mut b_de = Builder::new("de", text::DE);
+    for (id, city, dist, pc, lon, imp) in
+        [(38518, "Gifhorn", "Gifhorn, Stadt", "38518", 10.546, 0.30), (38170, "Schöppenstedt", "", "38170", 10.777, 0.22)]
+    {
+        b_de.add(&Place {
+            osm_type: b'W',
+            osm_id: id * 10,
+            kind: Kind::Street,
+            names: vec!["Steinweg".into()],
+            postcode: pc.into(),
+            city: city.into(),
+            district: dist.into(),
+            cc: "de".into(),
+            lon,
+            lat: 52.143,
+            importance: imp,
+            key: "highway".into(),
+            value: "residential".into(),
+            atype: "street".into(),
+            ..Default::default()
+        });
+        b_de.add(&Place {
+            osm_type: b'N',
+            osm_id: id * 10 + 1,
+            kind: Kind::House,
+            street: "Steinweg".into(),
+            housenumber: "16".into(),
+            postcode: pc.into(),
+            city: city.into(),
+            district: dist.into(),
+            cc: "de".into(),
+            lon,
+            lat: 52.143,
+            ..Default::default()
+        });
+    }
+    b_de.finish(&dir.join("de.idx"), "test").unwrap();
+
+    // 3. HU shard (district number before street: XIII, 13 Klapka utca 4 & III, 03 Monostori ut 29)
+    let mut b_hu = Builder::new("hu", text::HU);
+    b_hu.add(&Place {
+        osm_type: b'W',
+        osm_id: 11340,
+        kind: Kind::Street,
+        names: vec!["Klapka utca".into()],
+        postcode: "1134".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.067,
+        lat: 47.528,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    for (id, hn) in [(11341, "4"), (11342, "13")] {
+        b_hu.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "Klapka utca".into(),
+            housenumber: hn.into(),
+            postcode: "1134".into(),
+            city: "Budapest".into(),
+            cc: "hu".into(),
+            lon: 19.067,
+            lat: 47.528,
+            ..Default::default()
+        });
+    }
+    b_hu.add(&Place {
+        osm_type: b'W',
+        osm_id: 10310,
+        kind: Kind::Street,
+        names: vec!["Monostori út".into()],
+        postcode: "1031".into(),
+        city: "Budapest".into(),
+        cc: "hu".into(),
+        lon: 19.048,
+        lat: 47.571,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    for (id, hn) in [(10311, "3"), (10312, "29")] {
+        b_hu.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "Monostori út".into(),
+            housenumber: hn.into(),
+            postcode: "1031".into(),
+            city: "Budapest".into(),
+            cc: "hu".into(),
+            lon: 19.048,
+            lat: 47.571,
+            ..Default::default()
+        });
+    }
+    b_hu.finish(&dir.join("hu.idx"), "test").unwrap();
+
+    // 4. World + FR + LU shards (cross-border routing: "Rue de Rome 16, 8224 Mamer")
+    let mut b_world = Builder::new("world", 0);
+    b_world.add(&Place {
+        osm_type: b'N',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Rome".into()],
+        cc: "it".into(),
+        lon: 12.496,
+        lat: 41.902,
+        importance: 0.90,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_world.add(&Place {
+        osm_type: b'N',
+        osm_id: 2,
+        kind: Kind::Place,
+        names: vec!["Paris".into()],
+        cc: "fr".into(),
+        lon: 2.352,
+        lat: 48.856,
+        importance: 0.95,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_world.finish(&dir.join("world.idx"), "test").unwrap();
+
+    let mut b_fr = Builder::new("fr", text::FR);
+    b_fr.add(&Place {
+        osm_type: b'W',
+        osm_id: 722601,
+        kind: Kind::Street,
+        names: vec!["Rue de Mamers".into()],
+        postcode: "72260".into(),
+        city: "Marolles-les-Braults".into(),
+        cc: "fr".into(),
+        lon: 0.314,
+        lat: 48.252,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_fr.add(&Place {
+        osm_type: b'N',
+        osm_id: 722602,
+        kind: Kind::House,
+        street: "Rue de Mamers".into(),
+        housenumber: "16".into(),
+        postcode: "72260".into(),
+        city: "Marolles-les-Braults".into(),
+        cc: "fr".into(),
+        lon: 0.314,
+        lat: 48.252,
+        ..Default::default()
+    });
+    b_fr.add(&Place {
+        osm_type: b'W',
+        osm_id: 130011,
+        kind: Kind::Street,
+        names: vec!["Rue de Rome".into()],
+        postcode: "13001".into(),
+        city: "Marseille".into(),
+        cc: "fr".into(),
+        lon: 5.377,
+        lat: 43.293,
+        importance: 0.35,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_fr.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    let mut b_lu = Builder::new("lu", text::FR | text::DE);
+    b_lu.add(&Place {
+        osm_type: b'W',
+        osm_id: 82241,
+        kind: Kind::Street,
+        names: vec!["Rue de Rome".into()],
+        postcode: "8224".into(),
+        city: "Mamer".into(),
+        cc: "lu".into(),
+        lon: 6.023,
+        lat: 49.627,
+        importance: 0.20,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_lu.add(&Place {
+        osm_type: b'N',
+        osm_id: 82242,
+        kind: Kind::House,
+        street: "Rue de Rome".into(),
+        housenumber: "16".into(),
+        postcode: "8224".into(),
+        city: "Mamer".into(),
+        cc: "lu".into(),
+        lon: 6.023,
+        lat: 49.627,
+        ..Default::default()
+    });
+    b_lu.finish(&dir.join("lu.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "en")).unwrap()
+    };
+
+    // Case 1: LT- / LV- country prefixes on postcodes
+    let v_lt = ask("Vilniaus g. 7, LT-19201 Gelvonų mstl.");
+    assert_eq!(v_lt["features"][0]["properties"]["housenumber"].as_str(), Some("7"), "{v_lt}");
+    assert_eq!(v_lt["features"][0]["properties"]["city"].as_str(), Some("Gelvonai"), "{v_lt}");
+
+    let v_lv = ask("Pils iela 5B, LV-3120 Kandava");
+    assert_eq!(v_lv["features"][0]["properties"]["housenumber"].as_str(), Some("5B"), "{v_lv}");
+    assert_eq!(v_lv["features"][0]["properties"]["city"].as_str(), Some("Kandava"), "{v_lv}");
+
+    // Case 2: Trailing admin-type words ("linn", ", Stadt")
+    let v_ee = ask("Lembitu tänav 2, Rakvere linn");
+    assert_eq!(v_ee["features"][0]["properties"]["city"].as_str(), Some("Rakvere"), "{v_ee}");
+    assert_eq!(v_ee["features"][0]["properties"]["housenumber"].as_str(), Some("2"), "{v_ee}");
+
+    let v_de = ask("Steinweg 16, Schöppenstedt, Stadt");
+    assert_eq!(v_de["features"][0]["properties"]["city"].as_str(), Some("Schöppenstedt"), "{v_de}");
+    assert_eq!(v_de["features"][0]["properties"]["housenumber"].as_str(), Some("16"), "{v_de}");
+
+    // Case 3: District number before street (HU)
+    let v_hu1 = ask("XIII, 13 Klapka utca 4, 1134 Budapest");
+    assert_eq!(v_hu1["features"][0]["properties"]["housenumber"].as_str(), Some("4"), "{v_hu1}");
+    let v_hu2 = ask("III, 03 Monostori út 29, 1031 Budapest");
+    assert_eq!(v_hu2["features"][0]["properties"]["housenumber"].as_str(), Some("29"), "{v_hu2}");
+
+    // Case 4: Cross-border postcode + exact town routes to LU ahead of FR
+    let v_lu = ask("Rue de Rome 16, 8224 Mamer");
+    assert_eq!(v_lu["features"][0]["properties"]["countrycode"].as_str(), Some("LU"), "{v_lu}");
+    assert_eq!(v_lu["features"][0]["properties"]["city"].as_str(), Some("Mamer"), "{v_lu}");
+    assert_eq!(v_lu["features"][0]["properties"]["housenumber"].as_str(), Some("16"), "{v_lu}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -450,20 +450,43 @@ impl World {
             world_hits = Some(wh);
         }
         let (shards, guessed) = self.route(p, &world_ccs);
-        let (hits, mut asked) = self.ask(p, &shards, guessed, world_hits);
-        if hits.is_empty() && guessed == 0 && self.shards.len() > 1 {
-            // If `named()` / `world.idx` routed only to shards that returned zero hits (e.g. a street name
-            // without a town where a common word matched unrelated countries), fall back to `guess()` (#38).
-            let retry: Vec<usize> = self.guess(p).into_iter().filter(|i| !asked.contains(i)).collect();
-            if !retry.is_empty() {
-                let (more, more_asked) = self.ask(p, &retry, retry.len(), None);
-                for i in more_asked {
-                    if !asked.contains(&i) {
-                        asked.push(i);
-                    }
+        let (mut hits, mut asked, any_full) = self.ask(p, &shards, guessed, world_hits);
+        if guessed == 0 && self.shards.len() > 1 {
+            // If `named()` / `world.idx` routed only to shards that returned zero hits, no full match, or a hit
+            // whose postcode disagrees with a queried postcode (e.g. "Rue de Rome 16, 8224 Mamer" where "Rome"
+            // routed to IT/FR while LU was not in `world.idx`), fall back to postcode-aware `guess()` (#38, #63).
+            let pc_mismatch = !hits.is_empty() && {
+                let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::Default);
+                let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4);
+                has_pc && {
+                    let h = &hits[0];
+                    let s = &self.shards[h.shard as usize];
+                    let e = s.ent(h.ent);
+                    let epc = if e.postcode != NONE { s.str(e.postcode).as_deref().map(crate::text::norm_postcode) } else { None };
+                    let ename = if e.name != NONE { s.str(e.name).as_deref().map(crate::text::norm_postcode) } else { None };
+                    !parsed
+                        .nums
+                        .iter()
+                        .any(|(q, d)| (*d == 0 || *d >= 4) && (epc.as_deref() == Some(q.as_str()) || ename.as_deref() == Some(q.as_str())))
                 }
-                if !more.is_empty() {
-                    return (more, asked);
+            };
+            if hits.is_empty() || !any_full || pc_mismatch {
+                let retry: Vec<usize> = self.guess(p).into_iter().filter(|i| !asked.contains(i)).collect();
+                if !retry.is_empty() {
+                    let (more, more_asked, _) = self.ask(p, &retry, retry.len(), None);
+                    for i in more_asked {
+                        if !asked.contains(&i) {
+                            asked.push(i);
+                        }
+                    }
+                    if !more.is_empty() {
+                        if hits.is_empty() {
+                            return (more, asked);
+                        }
+                        hits.extend(more);
+                        hits = self.merge(p, hits);
+                        return (hits, asked);
+                    }
                 }
             }
         }
@@ -472,7 +495,7 @@ impl World {
             let retry: Vec<usize> =
                 fallback.into_iter().filter(|&i| !asked.contains(&i) || (guessed > 0 && Some(i) != self.world)).collect();
             if !retry.is_empty() {
-                let (more, more_asked) = self.ask(p, &retry, 0, None);
+                let (more, more_asked, _) = self.ask(p, &retry, 0, None);
                 for i in more_asked {
                     if !asked.contains(&i) {
                         asked.push(i);
@@ -596,7 +619,9 @@ impl World {
     /// countries with incidental street-name or POI matches (#37).
     fn guess(&self, p: &Query) -> Vec<usize> {
         let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
-        let mut known: Vec<(u64, u64, usize)> = Vec::new();
+        let ends_dot = p.q.trim_end().ends_with('.');
+        let default_parsed = search::parse_of(&p.q, crate::text::PostcodeMode::Default);
+        let mut known: Vec<(bool, bool, u64, u64, usize)> = Vec::new();
         for (i, s) in self.shards.iter().enumerate() {
             if Some(i) == self.world {
                 continue;
@@ -608,17 +633,20 @@ impl World {
             }
             let langs = s.effective_langs();
             let mode = crate::text::PostcodeMode::from_cc(&s.meta.cc);
-            let ends_dot = p.q.trim_end().ends_with('.');
-            let raw_words = if mode != crate::text::PostcodeMode::Default {
-                let parsed = search::parse_of(&p.q, mode);
+            let mode_parsed;
+            let parsed = if mode != crate::text::PostcodeMode::Default {
+                mode_parsed = search::parse_of(&p.q, mode);
+                &mode_parsed
+            } else {
+                &default_parsed
+            };
+            let raw_words = {
                 let w = search::words_query_of(&parsed.text, langs, !ends_dot);
                 if w.is_empty() {
                     search::words_query_of(&p.q, langs, !ends_dot)
                 } else {
                     w
                 }
-            } else {
-                search::words_query_of(&p.q, langs, !ends_dot)
             };
             let syn = &s.meta.synonyms;
             let n_raw = raw_words.len();
@@ -632,10 +660,12 @@ impl World {
             // prefixes like "949" or "800"), check the shard's dictionary so only shards that index them are asked.
             let skip_digits = words.iter().any(|w| !w.as_bytes()[0].is_ascii_digit());
             let is_kind = |w: &str| crate::text::is_street_kind(w, langs) || s.is_custom_synonym_target(w);
+            let is_qual = |k: usize, w: &str| n >= 3 && k >= 2 && crate::text::is_admin_qualifier(w, langs);
             let skip_kind = n >= 2 && words.iter().any(|w| !w.as_bytes()[0].is_ascii_digit() && !is_kind(w));
             let may_have = words.iter().enumerate().all(|(k, w)| {
                 (skip_digits && w.as_bytes()[0].is_ascii_digit())
                     || (skip_kind && is_kind(w))
+                    || is_qual(k, w)
                     || if k + 1 == n { s.may_have_prefix(w) } else { s.may_have_word(w) }
                     || (n >= 2
                         && crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| {
@@ -653,6 +683,7 @@ impl World {
             }
             let dict = s.dict();
             let mut all = true;
+            let mut exact_last = false;
             let mut max_adm_bytes = 0u64;
             let mut min_post = u64::MAX;
             let mut score_range = |lo: u32, hi: u32| {
@@ -673,6 +704,9 @@ impl World {
                 if k + 1 == n {
                     let (a, b) = dict.prefix_range(w);
                     if b > a {
+                        if n >= 2 && w.len() >= 4 && dict.find(w).is_some() {
+                            exact_last = true;
+                        }
                         score_range(a, b);
                         continue;
                     }
@@ -713,27 +747,49 @@ impl World {
                         }
                     }
                 }
-                if skip_kind && is_kind(w) {
+                if (skip_kind && is_kind(w)) || is_qual(k, w) {
                     continue;
                 }
                 all = false;
                 break;
             }
             if all {
+                // Prioritise shards that actually contain a queried postcode (via `\x1f<pc>` on v0.2.4+ shards or
+                // `place=postcode` dictionary entries on all shards) so small countries like LU/CH/AT/EE/LV/LT are
+                // never crowded out by larger neighbours with prefix-only matches (#63).
+                let mut pc_match = false;
+                for (q, digits) in &parsed.nums {
+                    if (*digits == 0 || *digits >= 4) && q.len() >= 3 && q.len() <= 16 {
+                        let mut key = [0u8; 20];
+                        key[0] = 0x1f;
+                        key[1..1 + q.len()].copy_from_slice(q.as_bytes());
+                        if let Ok(ks) = std::str::from_utf8(&key[..1 + q.len()]) {
+                            if s.may_have_word(ks) && dict.find(ks).is_some() {
+                                pc_match = true;
+                                break;
+                            }
+                        }
+                        if s.may_have_word(q) && dict.find(q).is_some() {
+                            pc_match = true;
+                            break;
+                        }
+                    }
+                }
                 if min_post == u64::MAX {
                     min_post = 0;
                 }
                 let rank = max_adm_bytes.min(100_000).saturating_add(min_post.saturating_mul(16));
-                known.push((rank, s.meta.entries, i));
+                known.push((pc_match, exact_last, rank, s.meta.entries, i));
             }
         }
         known.sort_unstable_by(|a, b| b.cmp(a));
-        known.iter().take(6).map(|&(_, _, i)| i).collect()
+        known.iter().take(6).map(|&(_, _, _, _, i)| i).collect()
     }
 
-    fn ask(&self, p: &Query, shards: &[usize], guessed: usize, world_hits: Option<Vec<Hit>>) -> (Vec<Hit>, Vec<usize>) {
+    fn ask(&self, p: &Query, shards: &[usize], guessed: usize, world_hits: Option<Vec<Hit>>) -> (Vec<Hit>, Vec<usize>, bool) {
         let world_done = world_hits.is_some();
         let mut hits: Vec<Hit> = world_hits.unwrap_or_default();
+        let mut any_full = false;
         // (shards chosen for knowing the words as typed are asked for the words as typed)
         let plain = Query { typos: false, ..p.clone() };
         for &i in shards {
@@ -742,13 +798,15 @@ impl World {
             }
             let exact = guessed > 0 && Some(i) != self.world;
             self.asked[i].fetch_add(1, Relaxed);
-            hits.extend(search::search_memo(&self.shards[i], i as u16, if exact { &plain } else { p }, Some(&self.memo)).0);
+            let (h, f) = search::search_memo(&self.shards[i], i as u16, if exact { &plain } else { p }, Some(&self.memo));
+            any_full |= f && !h.is_empty();
+            hits.extend(h);
         }
         // (a server with one shard and a map's view: far answers after near ones, as with many shards)
         if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
             push_back_far(p, lon, lat, &mut hits);
         }
-        (self.merge(p, hits), shards.to_vec())
+        (self.merge(p, hits), shards.to_vec(), any_full)
     }
 
     /// The answers of several shards in one list, best first, each place once.
@@ -1997,12 +2055,15 @@ fn postcode_country(q: &str) -> Option<&'static str> {
             }
         }
     }
-    // 2. Embedded unambiguous postcodes inside multi-token address queries (BR, PT, CA, IE, GB)
+    // 2. Embedded unambiguous postcodes inside multi-token address queries (European ISO-prefixed, BR, PT, CA, IE, GB)
     let mut prev: Option<&str> = None;
     for raw in s.split_whitespace() {
         let t = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
         let tb = t.as_bytes();
         if t.is_ascii() {
+            if let Some((cc, _)) = crate::text::strip_postal_country_prefix(t) {
+                return Some(cc);
+            }
             if tb.len() == 9 && tb[5] == b'-' && tb[..5].iter().all(u8::is_ascii_digit) && tb[6..].iter().all(u8::is_ascii_digit) {
                 return Some("br");
             }
