@@ -1036,3 +1036,59 @@ fn issue63_country_postcode_prefix_admin_qual_district_and_cross_border_routing(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn czech_evidence_numbers_match_a_bare_number() {
+    let dir = temp_dir("cz-ev");
+    let mut b = Builder::new("cz", text::CS);
+    add_street_and_house(&mut b, "cz", 8001, vec!["Na Ohradě"], "7", "251 67", "Pyšely", 14.6878, 49.8708, 0.2);
+    for (i, hn) in ["ev.7", "9/2", "ev.9", "ev.148", "200", "1480"].into_iter().enumerate() {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 8100 + i as u64,
+            kind: Kind::House,
+            street: "Na Ohradě".into(),
+            housenumber: hn.into(),
+            city: "Pyšely".into(),
+            postcode: "251 67".into(),
+            lon: 14.688 + i as f64 * 0.0001,
+            lat: 49.8709,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "cz".into(),
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("cz.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let number = |q: &str| -> Option<String> {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        v["features"][0]["properties"]["housenumber"].as_str().map(str::to_string)
+    };
+
+    // an evidence number (číslo evidenční) answers to its bare digits, written last or before the town
+    assert_eq!(number("Na Ohradě 148, 25167 Pyšely").as_deref(), Some("ev.148"));
+    assert_eq!(number("Na Ohradě 148").as_deref(), Some("ev.148"));
+    assert_eq!(number("Na Ohradě ev.148, 25167 Pyšely").as_deref(), Some("ev.148"));
+    // a house with that number wins over the evidence number
+    assert_eq!(number("Na Ohradě 7, 25167 Pyšely").as_deref(), Some("7"));
+    assert_eq!(number("Na Ohradě 9, 25167 Pyšely").as_deref(), Some("9/2"));
+    // written out, the evidence number is meant even next to a house with the same digits
+    assert_eq!(number("Na Ohradě ev.7, 25167 Pyšely").as_deref(), Some("ev.7"));
+    assert_eq!(number("Na Ohradě ev. 7, 25167 Pyšely").as_deref(), Some("ev.7"));
+}
+
+#[test]
+fn czech_evidence_number_ranks_below_a_house_on_the_queried_street() {
+    let dir = temp_dir("cz-ev-rank");
+    let mut b = Builder::new("cz", text::CS);
+    // "Olomoucká 127/6" in the town, and "ev.127" among the street-less addresses of the queried town part
+    add_street_and_house(&mut b, "cz", 8201, vec!["Olomoucká"], "127/6", "751 24", "Přerov II-Předmostí", 17.434, 49.467, 0.1);
+    add_street_and_house(&mut b, "cz", 8301, vec!["Přerov II-Předmostí"], "ev.127", "751 24", "Přerov II-Předmostí", 17.425, 49.478, 0.3);
+    b.finish(&dir.join("cz.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let hits = w.search(&Query { q: "Olomoucká 127, 75124 Přerov II-Předmostí".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("127/6"), "{v}");
+}
