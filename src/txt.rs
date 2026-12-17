@@ -58,8 +58,12 @@ pub fn read(
     let mut input = input;
     // The first line decides the delimiter. It goes back in front of the rest so that the header is
     // parsed by the same record parser as every other row.
+    const MAX_TXT_LINE: usize = 1 << 20;
     let mut first = Vec::new();
-    input.read_until(b'\n', &mut first)?;
+    let n_first = input.by_ref().take((MAX_TXT_LINE + 1) as u64).read_until(b'\n', &mut first)?;
+    if n_first > MAX_TXT_LINE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "header line exceeds 1 MB"));
+    }
     // A UTF-8 BOM belongs to the file, not to the first column name. Drop it before parsing:
     // after a quote it would make the quote an ordinary character (\uFEFF"name" stays "name").
     if first.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -144,6 +148,7 @@ fn sniff(first: &[u8]) -> u8 {
 /// inside a quoted field are one literal quote. A table that ends inside a quoted field is an error,
 /// never a silently dropped record.
 fn each_record(input: &mut impl BufRead, delim: u8, mut each: impl FnMut(&[String]) -> std::io::Result<bool>) -> std::io::Result<()> {
+    const MAX_TXT_RECORD: usize = 1 << 20;
     let mut fields: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
@@ -151,18 +156,27 @@ fn each_record(input: &mut impl BufRead, delim: u8, mut each: impl FnMut(&[Strin
     let mut field_start = true;
     let mut line = String::new();
     let mut line_no = 0u64;
+    let mut rec_bytes = 0usize;
     loop {
         line.clear();
         // read_line refuses anything that is not UTF-8. Say which line and what to do instead of
         // std's bare "stream did not contain valid UTF-8".
-        if let Err(e) = input.read_line(&mut line) {
-            if e.kind() == std::io::ErrorKind::InvalidData {
+        let rem = MAX_TXT_RECORD.saturating_sub(rec_bytes);
+        match input.by_ref().take((rem + 1) as u64).read_line(&mut line) {
+            Ok(n) if rec_bytes.saturating_add(n) > MAX_TXT_RECORD => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line {}: CSV record exceeds {} bytes", line_no + 1, MAX_TXT_RECORD),
+                ));
+            }
+            Ok(n) => rec_bytes += n,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("line {}: the table is not UTF-8 (convert it first, for example iconv -f latin1 -t utf-8)", line_no + 1),
                 ));
             }
-            return Err(e);
+            Err(e) => return Err(e),
         }
         if line.is_empty() {
             // The file ended. A record still waiting inside quotes is malformed; dropping it without
@@ -185,10 +199,16 @@ fn each_record(input: &mut impl BufRead, delim: u8, mut each: impl FnMut(&[Strin
                     chars.next();
                 }
                 // The end of a quoted field.
-                '"' if quoted => quoted = false,
+                '"' if quoted => {
+                    quoted = false;
+                    field_start = false;
+                }
                 // A quote at the start of a field opens it; anywhere else it is an ordinary character
                 // (a table with "5\" pipe" or Gasthaus "Zur Post" must not swallow its delimiters).
-                '"' if field_start => quoted = true,
+                '"' if field_start => {
+                    quoted = true;
+                    field_start = false;
+                }
                 // CRLF: the LF ends the record and the CR is dropped. A lone CR inside a quoted field
                 // is data and is kept; outside quotes it is not a line ending here (LF or CRLF are).
                 '\r' if quoted && chars.peek() == Some(&'\n') => {}
@@ -216,6 +236,7 @@ fn each_record(input: &mut impl BufRead, delim: u8, mut each: impl FnMut(&[Strin
         let go_on = blank || each(&fields)?;
         fields.clear();
         field_start = true;
+        rec_bytes = 0;
         if !go_on {
             return Ok(());
         }
@@ -346,13 +367,13 @@ fn place(header: &HashMap<String, usize>, row: &[String], cc: &str) -> Result<Pl
     }
 
     let mut names: Vec<String> = Vec::new();
-    if !name.is_empty() {
+    if !name.is_empty() && !crate::text::fold(name).is_empty() {
         names.push(name.to_string());
     }
     // several names in one field, separated by semicolons: the whole first, then each part
     for part in name.split(';') {
         let part = part.trim();
-        if !part.is_empty() && !names.iter().any(|n| n == part) && names.len() < 12 {
+        if !part.is_empty() && !crate::text::fold(part).is_empty() && !names.iter().any(|n| n == part) && names.len() < 12 {
             names.push(part.to_string());
         }
     }

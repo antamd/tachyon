@@ -409,7 +409,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
     // costs the most of all; a rarer word, even one that exists, "Stefansplatz", still gets them)
     let common = exact.is_some_and(|i| s.post_bytes(i, i + 1) > if strict { 300 } else { 4000 });
     let Some(first) = w.chars().next() else { return x };
-    if typos && nchars >= 4 && !first.is_numeric() && !common {
+    if typos && (4..64).contains(&nchars) && !first.is_numeric() && !common {
         let maxd = if nchars <= 7 { 1 } else { 2 };
         let qm = text::mask(w);
         let qm_folded = text::fold_mask(qm) as u64;
@@ -693,6 +693,9 @@ pub fn parse_of(q: &str, mode: text::PostcodeMode) -> std::rc::Rc<text::Parsed> 
         let mut c = c.borrow_mut();
         if c.q != q || c.q.is_empty() {
             c.q.clear();
+            if c.q.capacity() > 4096 && q.len() <= 1024 {
+                c.q.shrink_to(1024);
+            }
             c.q.push_str(q);
             c.slots = [const { None }; text::PostcodeMode::COUNT];
         }
@@ -722,6 +725,9 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: boo
             c.next = (idx + 1) % CAP;
             let slot = &mut c.slots[idx];
             slot.q.clear();
+            if slot.q.capacity() > 4096 && q.len() <= 1024 {
+                slot.q.shrink_to(1024);
+            }
             slot.q.push_str(q);
             slot.comma_at = comma_at;
             slot.preserve_last = preserve_last;
@@ -994,9 +1000,20 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         .map(|(i, w)| if preserve_last && i + 1 == n_text { w.as_str() } else { text::synonym_of(w.as_str(), syn) })
         .collect();
     let mut after_comma_mask: u32 = 0;
+    let stripped_words;
     if words.is_empty() {
-        // only numbers: a postcode, or a name that is a number; allow prefix autocomplete on the last token
-        words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        // only numbers (or a standalone country-prefixed postcode like "LT-19201", "LV-3120", "D-10115", "L-8224",
+        // "PL-00-001", "PT-1000-001"): answer only from that country's shard using the stripped postcode tokens so
+        // unrelated countries never pollute.
+        if let Some((cc, tail)) = text::strip_postal_country_prefix(p.q.trim()) {
+            if !s.meta.cc.is_empty() && s.meta.cc != cc {
+                return (vec![], false, false);
+            }
+            stripped_words = words_of(tail, langs);
+            words = stripped_words.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        } else {
+            words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        }
         nums.clear();
         last_text = true;
     } else if let Some(cw) = comma_word {
@@ -1013,7 +1030,17 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         // entry has all of them are typos and sounds tried.
         if words.len() >= 2 && p.typos {
             let (mut hits, full, kind_full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
-            let unfound_pc_house = nums.len() >= 2 && hits.first().is_some_and(|h| !h.is_street_house());
+            let is_unfound_pc_house = |hs: &[Hit]| {
+                nums.len() >= 2
+                    && hs.first().is_some_and(|h| {
+                        if h.is_street_house() {
+                            return false;
+                        }
+                        let e = s.ent(h.ent);
+                        e.kind != 2 || e.hnr == NONE
+                    })
+            };
+            let unfound_pc_house = is_unfound_pc_house(&hits);
             if full {
                 if nums.is_empty() && should_merge_full_split(s, &words, &hits, langs) {
                     if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact) {
@@ -1033,10 +1060,10 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
             // here are both more accurate and faster than a typo scan.
             if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact) {
                 let (shits, sfull, skind_full) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
-                if sfull {
+                if sfull && !is_unfound_pc_house(&shits) {
                     return (shits, true, true);
                 }
-                if skind_full && kind_best.is_none() {
+                if skind_full && kind_best.is_none() && !is_unfound_pc_house(&shits) {
                     kind_best = Some(shits);
                 }
             }
@@ -1124,8 +1151,20 @@ fn without_words(
         return Vec::new();
     }
     let dict = s.dict();
+    let langs = s.effective_langs();
+    let syn = &s.meta.synonyms;
     let prefix_at = |i: usize| last_text && i == n - 1;
-    let (unknown, known): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !word_in_dict(dict, words[i], prefix_at(i)));
+    let is_known = |i: usize| {
+        let w = words[i];
+        word_in_dict(dict, w, prefix_at(i))
+            || text::directional_alt(w, langs).is_some_and(|a| word_in_dict(dict, a, false))
+            || text::short_abbr_expansion(w, langs).is_some_and(|a| word_in_dict(dict, &a, false))
+            || {
+                let st = text::synonym_of(w, syn);
+                st != w && word_in_dict(dict, st, false)
+            }
+    };
+    let (unknown, known): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !is_known(i));
     let (mut runs, mut scored) = (0, 0);
     for extra in 0..=MAX_LEFT_OUT {
         let out = unknown.len() + extra;
@@ -1150,7 +1189,7 @@ fn without_words(
                 kept.push(w);
             }
             let spare = n / 2 - out;
-            let (hits, _, _) = run(s, shard, p, &kept, nums, mask, last_text && !left_out(n - 1), false, true, Some(spare), sc, memo);
+            let (hits, _, _) = run(s, shard, p, &kept, nums, mask, last_text && !left_out(n - 1), false, false, Some(spare), sc, memo);
             scored += sc.cands.len();
             if !hits.is_empty() {
                 let penalised = hits.into_iter().map(|mut h| {
@@ -1288,7 +1327,10 @@ fn run(
     let mut kind_mask = 0u32;
     let mut admin_qual_mask = 0u32;
     for (i, &w) in words.iter().enumerate().take(32) {
-        if text::is_street_kind(w, langs) || s.is_custom_synonym_target(w) {
+        if text::is_street_kind(w, langs)
+            || text::short_abbr_expansion(w, langs).is_some_and(|e| text::is_street_kind(&e, langs))
+            || s.is_custom_synonym_target(w)
+        {
             kind_mask |= 1 << i;
         }
         // Trailing administrative settlement qualifiers appended after a town name (`Rakvere linn`,
@@ -1301,6 +1343,7 @@ fn run(
     m.clear();
     let t0 = std::time::Instant::now();
     let mut exp: Vec<Ex> = Vec::with_capacity(nt);
+    let mut overflow = false;
     for (i, w) in words.iter().enumerate() {
         let prefix = last_text && i == nt - 1;
         let strict = nt >= 2;
@@ -1324,9 +1367,37 @@ fn run(
             }
             None => Arc::new(expand(s, w, prefix, typos, strict)),
         };
-        // (the best first, should there be more than the marks hold)
-        let ids = x.ids.iter().copied().filter(|&(id, sc)| m.add(id, i, sc)).collect();
+        let mut ids = Vec::with_capacity(x.ids.len());
+        for &(id, sc) in &x.ids {
+            if m.add(id, i, sc) {
+                ids.push((id, sc));
+            } else {
+                overflow = true;
+            }
+        }
         exp.push(Ex { x, ids });
+    }
+    // Rare path (>4096 distinct expanded dictionary IDs across all query words): refill `Marks` with
+    // exact/near-exact matches first so early-word typo expansions never evict later words' exact IDs.
+    if overflow {
+        m.clear();
+        for e in &mut exp {
+            e.ids.clear();
+        }
+        for (i, e) in exp.iter_mut().enumerate() {
+            for &(id, sc) in &e.x.ids {
+                if sc >= 0.99 && m.add(id, i, sc) {
+                    e.ids.push((id, sc));
+                }
+            }
+        }
+        for (i, e) in exp.iter_mut().enumerate() {
+            for &(id, sc) in &e.x.ids {
+                if sc < 0.99 && m.add(id, i, sc) {
+                    e.ids.push((id, sc));
+                }
+            }
+        }
     }
     let t1 = std::time::Instant::now();
     // a number that is part of a name ("5th Avenue", "Straße des 17. Juni")
@@ -1468,12 +1539,12 @@ fn run(
         // Exact pass-1 pre-intersection (step 36): when every query word must match (`speculative_exact` or
         // `allowed == 0`) and `cands` is large enough that walking a small second word's postings pays back
         // far more in `Score` than it costs in `Gather`, intersect before decoding entries.
-        if !typos && (speculative_exact || allowed == 0) && nt >= 2 && cands.len() > 600 {
+        if !typos && partial.is_none() && (speculative_exact || allowed == 0) && nt >= 2 && cands.len() > 600 {
             let max_walk = (cands.len() * 12).min(64_000);
             if let Some(&k) = order[1..].iter().find(|&&k| {
                 let is_last_pfx = last_text && k == nt - 1;
-                let is_kind = k < 32 && kind_mask & (1 << k) != 0;
-                !is_last_pfx && !is_kind && exp[k].bytes.saturating_add(exp[k].place_bytes) <= max_walk
+                let is_skip = k < 32 && (kind_mask | admin_qual_mask) & (1 << k) != 0;
+                !is_last_pfx && !is_skip && exp[k].bytes.saturating_add(exp[k].place_bytes) <= max_walk
             }) {
                 set.clear();
                 walk_names(post_off, post_data, &exp[k], |e| {
@@ -1594,8 +1665,8 @@ fn run(
             }
         }
         by_name_bytes[..n_by].sort_by_key(|&i| {
-            let is_kind = (i < 32 && kind_mask & (1 << i) != 0) as u8;
-            (is_kind, exp[i].bytes)
+            let is_skip = (i < 32 && (kind_mask | admin_qual_mask) & (1 << i) != 0) as u8;
+            (is_skip, exp[i].bytes)
         });
         for &(_, pc_id) in &pc_word[..n_pc_word] {
             if s.post_bytes(pc_id, pc_id + 1) > CAP_BYTES {
@@ -1668,7 +1739,7 @@ fn run(
         }
     };
     for (k, &nw_id) in num_word.iter().enumerate() {
-        if nw_id != NONE && nums[k].1 >= 3 && s.post_bytes(nw_id, nw_id + 1) <= CAP_BYTES {
+        if nw_id != NONE && (nums[k].1 == 0 || nums[k].1 >= 3) && s.post_bytes(nw_id, nw_id + 1) <= CAP_BYTES {
             let mut inspected = 0usize;
             for eid in s.postings(nw_id).take(512) {
                 cands.push(eid);
@@ -1752,12 +1823,11 @@ fn run(
         && (kind_mask & after_comma_mask) == 0
         && ((kind_mask & before_comma_mask) != 0
             || words.iter().enumerate().take(32).any(|(i, w)| {
-                (before_comma_mask & (1 << i)) != 0
-                    && text::split_suffix(w, s.meta.langs).is_some_and(|(_, suf)| text::is_street_kind(suf, s.meta.langs))
+                (before_comma_mask & (1 << i)) != 0 && text::split_suffix(w, langs).is_some_and(|(_, suf)| text::is_street_kind(suf, langs))
             }));
     let mut cursor = (usize::MAX, 0usize, 0usize);
     let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
-    let pos_geo = p.lon.zip(p.lat).map(|(lon, lat)| {
+    let pos_geo = p.lon.zip(p.lat).filter(|&(lon, lat)| lon.is_finite() && lat.is_finite()).map(|(lon, lat)| {
         let kx = 111_320.0 * lat.to_radians().cos();
         let kind_scale = (crate::world::view_km(lat, p.zoom) / 4.0).max(0.5) as f32;
         (lon, lat, kx, kind_scale)
@@ -2217,7 +2287,6 @@ fn run(
             // An exact multi-word full-name match where every query word is an exact name word (e.g.
             // "Central Park", "Temple Bar", "Hyde Park") outranks `kind_town` entries that only match one
             // word via their admin area ("Yamashita Park" in Naka/Central Ward, "Park C" in Central Huron) (#38).
-            let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
             if nt >= 2 && (exact_name_mask & query_mask) == query_mask {
                 score += 0.7;
             }
@@ -2260,7 +2329,8 @@ fn run(
         // (whether the query names a postcode, and whether this entry lies in its area: the same UK district, the
         // same first two digits)
         let (mut area_named, mut in_area) = (false, false);
-        let (mut exact_pc, mut same_sector_pc) = (false, false);
+        let mut exact_pc = false;
+        let mut same_region_mismatch = false;
         // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
         // candidates that have none of those fields according to their hot row)
         if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr() || (e.kind == 0 && n_pc_towns > 0)) {
@@ -2407,7 +2477,13 @@ fn run(
                 });
                 // "Hálova 10" is how "Hálova 1081/10" is addressed. The walk above goes by the leading number and
                 // stops before it. A house that is just "10" still wins, one that only begins with it ("10/3") not.
-                if found.is_none_or(|f| f.1 < 1.2) && has_orientation_numbers(&s.meta.cc) {
+                // Skip 5-digit postcodes (orientation numbers are 1..4 digits) and oversized streets.
+                if found.is_none_or(|f| f.1 < 1.2)
+                    && has_orientation_numbers(&s.meta.cc)
+                    && !q.contains('/')
+                    && (1..=4).contains(&digits)
+                    && e.nnum <= 2000
+                {
                     s.nums(&e, |i, h| {
                         if h.n != u32::MAX && eq_orientation_num(h.rest, q) {
                             found = Some((i, 1.2, h.x, h.y));
@@ -2479,10 +2555,8 @@ fn run(
                     }
                     if postcode.len() == q.len() {
                         let same_region = postcode.len() >= 2 && postcode.as_bytes()[..2] == q.as_bytes()[..2];
-                        if postcode.len() >= 4 && postcode.as_bytes()[..postcode.len() - 1] == q.as_bytes()[..q.len() - 1] {
-                            same_sector_pc = true;
-                        }
                         in_area |= same_region;
+                        same_region_mismatch |= same_region;
                         score -= if same_region { 0.8 } else { 1.5 };
                         continue;
                     }
@@ -2532,12 +2606,14 @@ fn run(
         if exact_pc_house_street && unmatched > 0 && unmatched <= 4 {
             score += missing_cost + 0.35;
         }
-        // A street crossing a sub-postcode line inside the same town (e.g. 4800 Verviers / 4802 Heusy): when an
-        // exact house number matched on a non-typo street and the queried town matched `adm_near`, soften the
-        // adjacent-sector postcode penalty so the exact house beats a houseless street segment in the neighbouring
-        // sub-postcode (an entry with both exact postcode and exact house still wins by a wide margin).
-        if same_sector_pc && !exact_pc && num != NONE && !street_typo && place_hits > 0 {
-            score += 0.7;
+        // A street crossing a sub-postcode boundary inside the same town/postal region (e.g. 4800 Verviers /
+        // 4802 Heusy or 10255 / 10232 Vilnius): only when the numeric same-region mismatch penalty (-0.8) fired
+        // (never on outward-prefix, live-prefix or leading-zero positive branches), soften it for an exact house
+        // on a non-typo full street in the matching admin area so the exact house beats a houseless street segment
+        // while exact postcode + exact house still wins by +1.25 (#59, #64).
+        let matched_adm = place_hits > 0 || (adm_any_mask & !kind_mask & !admin_qual_mask) != 0;
+        if same_region_mismatch && !exact_pc && num != NONE && !street_typo && !swapped_street && cov >= 0.99 && matched_adm {
+            score += 1.05;
         }
         if has_filter {
             let kept = if is_house { allow_houses && cc_ok } else { entry_ok };
@@ -2562,7 +2638,9 @@ fn run(
                 (hx as f64 / UNIT, hy as f64 / UNIT)
             } else if e.kind == 1 {
                 if let Some([w, n, ea, s]) = hot.map_or(e.ext, |h| h.street_ext(&e)) {
-                    (lon.clamp(w as f64 / UNIT, ea as f64 / UNIT), lat.clamp(s as f64 / UNIT, n as f64 / UNIT))
+                    let (lo_x, hi_x) = if w <= ea { (w as f64 / UNIT, ea as f64 / UNIT) } else { (ea as f64 / UNIT, w as f64 / UNIT) };
+                    let (lo_y, hi_y) = if s <= n { (s as f64 / UNIT, n as f64 / UNIT) } else { (n as f64 / UNIT, s as f64 / UNIT) };
+                    (lon.clamp(lo_x, hi_x), lat.clamp(lo_y, hi_y))
                 } else {
                     (e.lon(), e.lat())
                 }
@@ -2644,6 +2722,8 @@ fn run(
             out.push(h);
         }
         out.len() >= p.limit
+            && (!kept.iter().any(|k| k.5 < 0)
+                || slice.last().is_some_and(|l| out.iter().map(|o| o.score).fold(f32::MAX, f32::min) - l.0.score > REPRESENT))
     };
     if !push_dedup(&hits[..split]) && split < hits.len() {
         hits[split..].sort_unstable_by(cmp_hit);
@@ -2699,8 +2779,14 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         .map(|(i, w)| if preserve_last && i + 1 == n_text { w.as_str() } else { text::synonym_of(w.as_str(), syn) })
         .collect();
     let mut after_comma_mask: u32 = 0;
+    let stripped_words;
     if words.is_empty() {
-        words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        if let Some((_, tail)) = text::strip_postal_country_prefix(q_str.trim()) {
+            stripped_words = words_of(tail, langs);
+            words = stripped_words.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        } else {
+            words = all.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        }
         nums.clear();
         last_text = true;
     } else if let Some(cw) = comma_word {
@@ -2743,7 +2829,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         a.far(|tid| field_words.push((5, "adm_far", dict.get(tid, &mut buf).to_string())));
     }
 
-    let is_de = s.meta.langs & text::DE != 0;
+    let is_de = langs & text::DE != 0;
     struct WordCand<'a> {
         rank: u8,
         prio: u8,
@@ -2754,15 +2840,29 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     }
     let match_one = |qw: &str, allow_prefix: bool| -> WordDebug {
         let mut best: Option<WordCand<'_>> = None;
-        let qk = (is_de && qw.len() >= 4).then(|| text::koeln(qw));
+        let nchars = qw.chars().count();
+        let first_ch = qw.chars().next();
+        let maxd = if (4..64).contains(&nchars) && first_ch.is_some_and(|c| !c.is_numeric()) {
+            if nchars <= 7 {
+                1
+            } else {
+                2
+            }
+        } else {
+            0
+        };
+        let qk = (is_de && nchars >= 4 && qw.bytes().all(|b| b.is_ascii_lowercase())).then(|| text::koeln(qw));
         let qtr = text::translit(qw);
+        let dir_alt = text::directional_alt(qw, langs);
+        let short_alt = allow_prefix.then(|| text::short_abbr_expansion(qw, langs)).flatten();
+        let pfx_alts = if allow_prefix { text::prefix_alts(qw, langs) } else { Vec::new() };
         for (prio, field, tw) in &field_words {
-            let cand = if tw == qw {
+            let cand = if tw == qw || dir_alt == Some(tw.as_str()) || short_alt.as_deref() == Some(tw.as_str()) {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
-            } else if allow_prefix && tw.len() > qw.len() && tw.starts_with(qw) {
+            } else if allow_prefix && ((tw.len() > qw.len() && tw.starts_with(qw)) || pfx_alts.contains(&tw.as_str())) {
                 Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })
-            } else if let Some(d) = text::word_distance(qw, tw, 2) {
-                Some(WordCand {
+            } else if maxd > 0 && tw.chars().next() == first_ch {
+                text::word_distance(qw, tw, maxd).map(|d| WordCand {
                     rank: 1 + d as u8,
                     prio: *prio,
                     field,
@@ -2809,7 +2909,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         let allow_prefix = last_text && i + 1 == words.len();
         let d = match_one(qw, allow_prefix);
         if d.field == "none" {
-            if let Some((stem, suf)) = text::split_suffix(qw, s.meta.langs) {
+            if let Some((stem, suf)) = text::split_suffix(qw, langs) {
                 let ds = match_one(stem, false);
                 if ds.field != "none" {
                     word_dbg.push(ds);
@@ -2862,7 +2962,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         });
     }
 
-    let postcode = if e.postcode != NONE { norm_num(s.strs().get(e.postcode, &mut buf)) } else { String::new() };
+    let postcode = if e.postcode != NONE { text::norm_postcode(s.strs().get(e.postcode, &mut buf)) } else { String::new() };
     let hnr = if e.hnr != NONE { norm_num(s.strs().get(e.hnr, &mut buf)) } else { String::new() };
     let mut postcode_match: Option<&'static str> = None;
     let mut housenumber_match: Option<&'static str> = if hit.num != NONE {
@@ -2878,7 +2978,14 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         let typing = !last_text && k + 1 == nums.len();
         if digits == 0 && !is_evidence_query(q) {
             if !postcode.is_empty() {
-                let tail = if q.len() == 6 && q.as_bytes()[..4].iter().all(u8::is_ascii_digit) { 2 } else { 3 };
+                let qb = q.as_bytes();
+                let tail = if qb.len() == 6 && qb[..4].iter().all(u8::is_ascii_digit) {
+                    2
+                } else if qb.len() == 7 && qb[0].is_ascii_alphabetic() && qb[1].is_ascii_digit() {
+                    4
+                } else {
+                    3
+                };
                 if postcode == q.as_str() {
                     postcode_match = Some("exact");
                 } else if postcode.len() > tail
@@ -2896,19 +3003,28 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
             postcode_match = Some("exact");
             continue;
         }
-        if !hnr.is_empty() && hnr == q.as_str() {
-            housenumber_match = Some("exact");
-            continue;
+        if e.hnr != NONE {
+            let raw_hnr = s.strs().get(e.hnr, &mut buf);
+            if hnr == q.as_str()
+                || (has_orientation_numbers(&s.meta.cc) && eq_orientation_num(raw_hnr, q))
+                || (s.meta.cc == "cz" && eq_evidence_num(raw_hnr, q))
+            {
+                housenumber_match = Some("exact");
+                continue;
+            }
         }
         if hit.num != NONE {
             if let Some((hn_text, _, _)) = s.num(&e, hit.num) {
-                if norm_num(&hn_text) == q.as_str() {
+                let ntext = norm_num(&hn_text);
+                let orient_ok = has_orientation_numbers(&s.meta.cc) && eq_orientation_num(&hn_text, q);
+                let ev_ok = s.meta.cc == "cz" && eq_evidence_num(&hn_text, q);
+                if ntext == q.as_str() || ntext.starts_with(q.as_str()) || orient_ok || ev_ok {
                     housenumber_match = Some("exact");
                     continue;
                 }
             }
         }
-        if !postcode.is_empty() && digits >= 3 {
+        if !postcode.is_empty() && digits >= 4 && digits == q.len() {
             if typing && postcode.starts_with(q.as_str()) {
                 postcode_match = Some("prefix");
                 continue;
@@ -2922,6 +3038,21 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
                     postcode_match = Some("mismatch");
                 }
                 continue;
+            }
+        }
+        if e.kind == 0 && postcode.is_empty() && digits >= 4 && digits == q.len() {
+            // Check whether this town matched via its postcode entity (#62).
+            if let Some(pid) = dict.find(q) {
+                if s.postings(pid).take(4).any(|pe| {
+                    let pe_ent = s.ent(pe);
+                    pe_ent.adm != NONE && {
+                        let c = s.adm(pe_ent.adm).city;
+                        c != NONE && (c == e.name || (e.name_en != NONE && c == e.name_en))
+                    }
+                }) {
+                    postcode_match = Some("exact");
+                    continue;
+                }
             }
         }
         unmatched_num = true;

@@ -17,17 +17,50 @@ OUT="$1"
 shift
 mkdir -p "$OUT"
 UA="${TACHYON_UA:-tachyon-registers/1.0 (+https://github.com/marselnenaj/tachyon)}"
+CURL_TLS=(--proto '=https' --proto-redir '=https' --tlsv1.2)
+
+cleanup() {
+  rm -rf "$OUT"/*.tmp "$OUT"/*.zip "$OUT"/at.tmp "$OUT"/be.tmp
+}
+trap cleanup INT TERM HUP
 
 fetch_at() {
   echo "Downloading Austria BEV Adressregister (CC BY 4.0, MGI)..."
   local tmpzip="$OUT/at_bev.zip"
   local tmpdir="$OUT/at.tmp"
   rm -rf "$tmpzip" "$tmpdir"
-  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
     "https://data.bev.gv.at/download/Adressregister/Adresse_Relationale_Tabellen_Stichtagsdaten.zip" \
     -o "$tmpzip"
   mkdir -p "$tmpdir"
-  unzip -q -o -j "$tmpzip" -d "$tmpdir"
+  python3 - "$tmpzip" "$tmpdir" <<'PY'
+import os, stat, sys, zipfile
+
+zip_path, out_dir = sys.argv[1], sys.argv[2]
+MAX_TOTAL = 2 * 1024 * 1024 * 1024
+ALLOWED = {"ADRESSE.csv", "STRASSE.csv", "GEMEINDE.csv", "Aktualitaetsstand.txt"}
+total = 0
+with zipfile.ZipFile(zip_path) as zf:
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == stat.S_IFLNK:
+            sys.exit(f"Refusing symlink inside archive: {info.filename}")
+        base = os.path.basename(info.filename)
+        if base not in ALLOWED:
+            continue
+        dest = os.path.join(out_dir, base)
+        with zf.open(info) as src, open(dest, "wb") as dst:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_TOTAL:
+                    sys.exit("Austria BEV archive exceeds 2 GB uncompressed limit")
+                dst.write(chunk)
+PY
   rm -f "$tmpzip"
   if [ ! -f "$tmpdir/ADRESSE.csv" ] || [ ! -f "$tmpdir/STRASSE.csv" ] || [ ! -f "$tmpdir/GEMEINDE.csv" ]; then
     rm -rf "$tmpdir"
@@ -46,7 +79,7 @@ fetch_be() {
   mkdir -p "$tmpdir"
   for region in bevlg bewal bebru; do
     local tmpzip="$tmpdir/${region}.zip"
-    curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
+    curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
       "https://opendata.bosa.be/download/best/openaddress-${region}.zip" \
       -o "$tmpzip"
     unzip -p "$tmpzip" '*.csv' | gzip -1 > "$tmpdir/${region}.csv.gz"
@@ -61,7 +94,7 @@ fetch_ch() {
   echo "Downloading Switzerland swisstopo Amtliches Gebaeudeadressverzeichnis (Open Data, LV95)..."
   local tmpzip="$OUT/ch_2056.zip"
   rm -f "$tmpzip" "$OUT/ch.csv.gz.tmp"
-  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 600 \
     "https://data.geo.admin.ch/ch.swisstopo.amtliches-gebaeudeadressverzeichnis/amtliches-gebaeudeadressverzeichnis_ch/amtliches-gebaeudeadressverzeichnis_ch_2056.csv.zip" \
     -o "$tmpzip"
   unzip -p "$tmpzip" '*.csv' | gzip -1 > "$OUT/ch.csv.gz.tmp"
@@ -91,7 +124,7 @@ for back in range(1, 5):
 PY
   ); do
     local candidate="https://vdp.cuzk.cz/vymenny_format/csv/${stamp}_OB_ADR_csv.zip"
-    if curl -fsSL -I -A "$UA" --max-time 20 "$candidate" >/dev/null 2>&1; then
+    if curl -fsSL "${CURL_TLS[@]}" -I -A "$UA" --max-time 20 "$candidate" >/dev/null 2>&1; then
       url="$candidate"
       break
     fi
@@ -100,18 +133,32 @@ PY
     echo "Error: could not locate recent CUZK RUIAN monthly snapshot" >&2
     return 1
   fi
-  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 600 "$url" -o "$tmpzip"
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 600 "$url" -o "$tmpzip"
   python3 - "$tmpzip" "$OUT/cz.csv.gz.tmp" <<'PY'
-import gzip, sys, zipfile
+import gzip, stat, sys, zipfile
 
 zip_path, out_path = sys.argv[1], sys.argv[2]
+MAX_TOTAL = 2 * 1024 * 1024 * 1024
+MAX_ENTRY = 128 * 1024 * 1024
+total = 0
 wrote_header = False
 with zipfile.ZipFile(zip_path) as zf, gzip.open(out_path, "wt", encoding="utf-8", compresslevel=1) as out:
-    for name in sorted(zf.namelist()):
-        if not name.lower().endswith(".csv"):
+    for info in sorted(zf.infolist(), key=lambda x: x.filename):
+        if info.is_dir() or not info.filename.lower().endswith(".csv"):
             continue
-        with zf.open(name) as fp:
-            text = fp.read().decode("cp1250", errors="replace")
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == stat.S_IFLNK:
+            sys.exit(f"Refusing symlink inside archive: {info.filename}")
+        if info.file_size > MAX_ENTRY:
+            sys.exit(f"CZ RUIAN entry too large: {info.filename}")
+        with zf.open(info) as fp:
+            raw = fp.read(MAX_ENTRY + 1)
+        if len(raw) > MAX_ENTRY:
+            sys.exit(f"CZ RUIAN entry exceeded limit: {info.filename}")
+        total += len(raw)
+        if total > MAX_TOTAL:
+            sys.exit("CZ RUIAN archive exceeded 2 GB uncompressed limit")
+        text = raw.decode("cp1250", errors="replace")
         lines = text.splitlines()
         if not lines:
             continue
@@ -132,7 +179,7 @@ PY
 fetch_fr() {
   echo "Downloading France BAN (Base Adresse Nationale, Licence Ouverte / Etalab 2.0)..."
   rm -f "$OUT/fr.csv.gz.tmp"
-  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
     "https://adresse.data.gouv.fr/data/ban/adresses/latest/csv/adresses-france.csv.gz" \
     -o "$OUT/fr.csv.gz.tmp"
   mv "$OUT/fr.csv.gz.tmp" "$OUT/fr.csv.gz"
@@ -143,18 +190,33 @@ fetch_lu() {
   echo "Downloading Luxembourg ACT BD-Adresses (CACLR, CC0)..."
   rm -f "$OUT/lu.csv.gz.tmp"
   local meta url
-  meta=$(curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 30 \
+  meta=$(curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 30 \
     "https://data.public.lu/api/1/datasets/adresses-georeferencees-bd-adresses/")
   url=$(printf '%s' "$meta" | python3 -c '
-import json, sys
+import json, sys, urllib.parse
 data = json.load(sys.stdin)
+ALLOWED_SUFFIXES = (".public.lu", ".etat.lu", ".geoportail.lu", ".gov.lu")
 for r in data.get("resources", []):
     if (r.get("format") or "").lower() == "csv" and r.get("url"):
-        print(r["url"])
+        u = str(r["url"]).strip()
+        p = urllib.parse.urlparse(u)
+        host = (p.hostname or "").lower()
+        if p.scheme != "https" or not host or p.username or p.password:
+            sys.exit(f"Refusing non-HTTPS or credentialed URL from Luxembourg API: {u}")
+        if not (host == "data.public.lu" or any(host.endswith(s) for s in ALLOWED_SUFFIXES)):
+            sys.exit(f"Refusing unexpected host from Luxembourg API: {host}")
+        if any(ord(c) < 0x21 or ord(c) == 0x7f for c in u):
+            sys.exit("Refusing URL with whitespace or control characters")
+        print(u)
         sys.exit(0)
 sys.exit("No CSV resource found in Luxembourg BD-Adresses metadata")
 ')
-  curl -fsSL -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 300 "$url" | gzip -1 > "$OUT/lu.csv.gz.tmp"
+  local url_re='^https://[A-Za-z0-9.-]+/[^[:space:]"<>]+$'
+  if [[ "$url" == *$'\n'* ]] || ! [[ "$url" =~ $url_re ]]; then
+    echo "Error: invalid download URL from Luxembourg BD-Adresses metadata" >&2
+    return 1
+  fi
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 300 -- "$url" | gzip -1 > "$OUT/lu.csv.gz.tmp"
   mv "$OUT/lu.csv.gz.tmp" "$OUT/lu.csv.gz"
   echo "Saved $OUT/lu.csv.gz"
 }
@@ -163,7 +225,8 @@ fetch_overture() {
   local raw_ccs="$1"
   local ccs
   ccs=$(printf '%s' "$raw_ccs" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
-  if ! printf '%s' "$ccs" | grep -Eq '^[A-Z]{2}(,[A-Z]{2})*$'; then
+  local ccs_re='^[A-Z]{2}(,[A-Z]{2})*$'
+  if [[ "$ccs" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$ccs" =~ $ccs_re ]] ); then
     echo "Error: overture target expects comma-separated 2-letter ISO codes (e.g. overture:NL,DK,NO)" >&2
     return 2
   fi
@@ -173,16 +236,18 @@ fetch_overture() {
   fi
   local release="${OVERTURE_RELEASE:-}"
   if [ -z "$release" ]; then
-    release=$(curl -fsSL -A "$UA" --max-time 20 "https://stac.overturemaps.org/catalog.json" \
+    release=$(curl -fsSL "${CURL_TLS[@]}" -A "$UA" --max-time 20 "https://stac.overturemaps.org/catalog.json" \
       | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("latest", ""))')
   fi
-  if ! printf '%s' "$release" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'; then
+  local rel_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'
+  if [[ "$release" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$release" =~ $rel_re ]] ); then
     echo "Error: set OVERTURE_RELEASE (e.g. 2026-11-18.0) or check network access to stac.overturemaps.org" >&2
     return 1
   fi
-  local sql_list
+  local sql_list slug
   sql_list=$(printf '%s' "$ccs" | sed "s/,/','/g")
-  local out_file="$OUT/overture.ndjson.zst"
+  slug=$(printf '%s' "$ccs" | tr '[:upper:],' '[:lower:]_')
+  local out_file="$OUT/overture_${slug}.ndjson.zst"
   echo "Exporting Overture Maps Addresses ($release) for $ccs to $out_file..."
   duckdb -c "
     INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';

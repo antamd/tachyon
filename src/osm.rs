@@ -57,15 +57,18 @@ impl<'a> Pb<'a> {
         Pb { b, p: 0 }
     }
     fn varint(&mut self) -> u64 {
-        let (mut v, mut shift) = (0u64, 0);
-        while self.p < self.b.len() {
+        let (mut v, mut shift, mut n) = (0u64, 0u32, 0usize);
+        while self.p < self.b.len() && n < 10 {
             let x = self.b[self.p];
             self.p += 1;
-            v |= ((x & 0x7f) as u64) << shift;
+            n += 1;
+            if shift < 64 {
+                v |= ((x & 0x7f) as u64) << shift;
+            }
             if x < 0x80 {
                 break;
             }
-            shift += 7;
+            shift = shift.saturating_add(7);
         }
         v
     }
@@ -78,18 +81,18 @@ impl<'a> Pb<'a> {
         Some(match key & 7 {
             0 => (field, Val::Int(self.varint())),
             2 => {
-                let n = self.varint() as usize;
-                let end = (self.p + n).min(self.b.len());
+                let n = usize::try_from(self.varint()).unwrap_or(usize::MAX);
+                let end = self.p.saturating_add(n).min(self.b.len());
                 let s = &self.b[self.p..end];
                 self.p = end;
                 (field, Val::Bytes(s))
             }
             1 => {
-                self.p += 8;
+                self.p = self.p.saturating_add(8).min(self.b.len());
                 (field, Val::Int(0))
             }
             5 => {
-                self.p += 4;
+                self.p = self.p.saturating_add(4).min(self.b.len());
                 (field, Val::Int(0))
             }
             _ => return None,
@@ -253,9 +256,9 @@ impl<'a> Block<'a> {
                     let (mut ids, mut lats, mut lons, mut kv) = (Pb::new(ids), Pb::new(lats), Pb::new(lons), Pb::new(kv));
                     let (mut id, mut lat, mut lon) = (0i64, 0i64, 0i64);
                     while !ids.done() {
-                        id += zigzag(ids.varint());
-                        lat += zigzag(lats.varint());
-                        lon += zigzag(lons.varint());
+                        id = id.wrapping_add(zigzag(ids.varint()));
+                        lat = lat.wrapping_add(zigzag(lats.varint()));
+                        lon = lon.wrapping_add(zigzag(lons.varint()));
                         tags.clear();
                         while !kv.done() {
                             let k = kv.varint() as usize;
@@ -265,9 +268,16 @@ impl<'a> Block<'a> {
                             let v = kv.varint() as usize;
                             tags.push((self.strings.get(k).copied().unwrap_or(""), self.strings.get(v).copied().unwrap_or("")));
                         }
-                        let x = ((self.lon_off + self.gran * lon) / 100) as i32;
-                        let y = ((self.lat_off + self.gran * lat) / 100) as i32;
-                        each(id as u64, x, y, &tags);
+                        let Some(x64) = self.gran.checked_mul(lon).and_then(|v| self.lon_off.checked_add(v)).map(|v| v / 100) else {
+                            continue;
+                        };
+                        let Some(y64) = self.gran.checked_mul(lat).and_then(|v| self.lat_off.checked_add(v)).map(|v| v / 100) else {
+                            continue;
+                        };
+                        if !(-1_800_000_000..=1_800_000_000).contains(&x64) || !(-900_000_000..=900_000_000).contains(&y64) {
+                            continue;
+                        }
+                        each(id as u64, x64 as i32, y64 as i32, &tags);
                     }
                 } else if field == 1 {
                     // a node written on its own (rare)
@@ -284,13 +294,17 @@ impl<'a> Block<'a> {
                             _ => {}
                         }
                     }
+                    let Some(x64) = self.gran.checked_mul(lon).and_then(|v| self.lon_off.checked_add(v)).map(|v| v / 100) else {
+                        continue;
+                    };
+                    let Some(y64) = self.gran.checked_mul(lat).and_then(|v| self.lat_off.checked_add(v)).map(|v| v / 100) else {
+                        continue;
+                    };
+                    if !(-1_800_000_000..=1_800_000_000).contains(&x64) || !(-900_000_000..=900_000_000).contains(&y64) {
+                        continue;
+                    }
                     self.tags(keys, vals, &mut tags);
-                    each(
-                        id as u64,
-                        ((self.lon_off + self.gran * lon) / 100) as i32,
-                        ((self.lat_off + self.gran * lat) / 100) as i32,
-                        &tags,
-                    );
+                    each(id as u64, x64 as i32, y64 as i32, &tags);
                 }
             }
         }
@@ -492,8 +506,8 @@ impl Area {
         }
         // horizontal slabs: a point is tested against the segments of its slab only
         let slabs = ((n as f64).sqrt() as i32).clamp(1, 512);
-        self.slab = ((b[3] - b[1]) / slabs).max(1);
-        let slab_of = |y: i32| ((y - b[1]) / self.slab).clamp(0, slabs - 1) as usize;
+        self.slab = (((b[3] as i64 - b[1] as i64) / slabs as i64).clamp(1, i32::MAX as i64)) as i32;
+        let slab_of = |y: i32| (((y as i64 - b[1] as i64) / self.slab as i64).clamp(0, (slabs - 1) as i64)) as usize;
         let mut buckets: Vec<Vec<[i32; 4]>> = vec![Vec::new(); slabs as usize];
         for s in &self.segs {
             for bucket in &mut buckets[slab_of(s[1].min(s[3]))..=slab_of(s[1].max(s[3]))] {
@@ -513,11 +527,12 @@ impl Area {
         if x < b[0] || x > b[2] || y < b[1] || y > b[3] || self.slab_at.len() < 2 {
             return false;
         }
-        let k = (((y - b[1]) / self.slab) as usize).min(self.slab_at.len() - 2);
+        let k = (((y as i64 - b[1] as i64) / self.slab as i64).max(0) as usize).min(self.slab_at.len() - 2);
         let mut inside = false;
         for s in &self.segs[self.slab_at[k] as usize..self.slab_at[k + 1] as usize] {
             if (s[1] > y) != (s[3] > y) {
-                let xi = s[0] as f64 + (y - s[1]) as f64 * (s[2] - s[0]) as f64 / (s[3] - s[1]) as f64;
+                let xi =
+                    s[0] as f64 + (y as i64 - s[1] as i64) as f64 * (s[2] as i64 - s[0] as i64) as f64 / (s[3] as i64 - s[1] as i64) as f64;
                 if (x as f64) < xi {
                     inside = !inside;
                 }
@@ -533,6 +548,8 @@ struct Areas {
     grid: HashMap<(i32, i32), Vec<u32>>,
 }
 const GRID: i32 = 1_000_000;
+/// Cap grid cells inserted per boundary polygon to prevent crafted planet-spanning OOM bombs.
+const MAX_AREA_GRID_CELLS: i64 = 500_000;
 #[derive(Default)]
 struct Found<'a> {
     state: &'a str,
@@ -551,8 +568,16 @@ impl Areas {
         areas.retain(|a| !a.segs.is_empty());
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         for (i, a) in areas.iter().enumerate() {
-            for cx in a.bbox[0].div_euclid(GRID)..=a.bbox[2].div_euclid(GRID) {
-                for cy in a.bbox[1].div_euclid(GRID)..=a.bbox[3].div_euclid(GRID) {
+            let x0 = a.bbox[0].div_euclid(GRID);
+            let x1 = a.bbox[2].div_euclid(GRID);
+            let y0 = a.bbox[1].div_euclid(GRID);
+            let y1 = a.bbox[3].div_euclid(GRID);
+            let cells = (x1 as i64 - x0 as i64 + 1).saturating_mul(y1 as i64 - y0 as i64 + 1);
+            if cells <= 0 || cells > MAX_AREA_GRID_CELLS {
+                continue;
+            }
+            for cx in x0..=x1 {
+                for cy in y0..=y1 {
                     grid.entry((cx, cy)).or_default().push(i as u32);
                 }
             }
@@ -659,7 +684,7 @@ fn importance(key: &str, value: &str, tags: &[(&str, &str)]) -> f32 {
         ("tourism", "attraction" | "museum") | ("historic", _) => 0.12,
         _ => 0.05,
     };
-    let people: f32 = tag(tags, "population").parse().unwrap_or(0.0);
+    let people: f32 = tag(tags, "population").parse::<f32>().ok().filter(|p| p.is_finite() && *p > 0.0).unwrap_or(0.0);
     let capital = if tag(tags, "capital") == "yes" { 0.1 } else { 0.0 };
     (base + known + capital + (0.03 * (people + 1.0).log10()).min(0.2)).min(0.95)
 }
@@ -887,6 +912,9 @@ pub fn read(
         Ok(lo)
     };
     let (w0, r0) = (first(WAYS)?, first(RELATIONS)?);
+    if w0 > r0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "PBF blocks are not ordered as nodes, ways, relations"));
+    }
     log(format!("{} blocks: {} of nodes, {} of ways, {} of relations", blobs.len(), w0, r0 - w0, blobs.len() - r0));
 
     // 1. the boundaries and the ways that draw them
@@ -947,8 +975,8 @@ pub fn read(
     ids.shrink_to_fit();
     log(format!("{} nodes needed for ways and boundaries", ids.len()));
 
-    // 3. their coordinates, then the boundaries as segments
-    const UNSET: u64 = u64::MAX;
+    // 3. their coordinates, then the boundaries as segments (sentinel uses i32::MIN, outside [-180e7, 180e7])
+    const UNSET: u64 = (i32::MIN as u32 as u64) << 32;
     let coords: Vec<AtomicU64> = (0..ids.len()).map(|_| AtomicU64::new(UNSET)).collect();
     each_block(
         path,
@@ -958,12 +986,13 @@ pub fn read(
         |_, b, _| {
             let mut at = usize::MAX;
             b.nodes(|id, x, y, _| {
-                // (ids rise within a block: found once, then walked)
-                if at == usize::MAX || at >= ids.len() || ids[at] < id {
+                // (ids rise within a block: found once, then walked; fall back to binary search if unsorted)
+                if at == usize::MAX || at >= ids.len() || ids[at] != id {
                     at = ids.partition_point(|&n| n < id);
                 }
                 if at < ids.len() && ids[at] == id {
                     coords[at].store((x as u32 as u64) << 32 | y as u32 as u64, Relaxed);
+                    at += 1;
                 }
             })
         },

@@ -37,6 +37,32 @@ static FRESH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new())
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned())
 }
+fn opt_arg(args: &[String], k: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == k)?;
+    match args.get(i + 1) {
+        Some(v) => Some(v.clone()),
+        None => die(2, format!("{k} requires a value")),
+    }
+}
+fn parse_opt<T: std::str::FromStr>(args: &[String], k: &str, default: T) -> T {
+    match opt_arg(args, k) {
+        Some(v) => v.parse::<T>().unwrap_or_else(|_| die(2, format!("invalid value for {k}: {v:?}"))),
+        None => default,
+    }
+}
+fn parse_at_lon_lat(raw: &str) -> (f64, f64) {
+    let mut parts = raw.split(',');
+    let (Some(lon_s), Some(lat_s), None) = (parts.next(), parts.next(), parts.next()) else {
+        die(2, "--at expects lon,lat");
+    };
+    let (Ok(lon), Ok(lat)) = (lon_s.trim().parse::<f64>(), lat_s.trim().parse::<f64>()) else {
+        die(2, "--at expects numeric lon,lat");
+    };
+    if !lon.is_finite() || !lat.is_finite() || !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+        die(2, "--at lon must be in [-180, 180] and lat in [-90, 90]");
+    }
+    (lon, lat)
+}
 fn args_all(args: &[String], k: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -233,14 +259,14 @@ fn country_arg(args: &[String], source: &str) -> String {
     cc
 }
 
-/// Reads any configured official address registers matching `b.cc` into the builder.
+/// Reads any configured official address registers matching `b.cc` directly into the builder.
 fn add_registers(b: &mut Builder, regs: &[register::RegisterSpec]) {
     let cc = b.cc.clone();
     for spec in regs {
         if !spec.matches_cc(&cc) {
             continue;
         }
-        match register::read(&spec.path, &cc, |s| b.add_register_street(s)) {
+        match register::read_into(&spec.path, &cc, b) {
             Ok(info) => {
                 if info.numbers > 0 {
                     if !b.sources.iter().any(|s| s == &info.source_label) {
@@ -255,6 +281,7 @@ fn add_registers(b: &mut Builder, regs: &[register::RegisterSpec]) {
             }
         }
     }
+    b.finish_registers();
 }
 
 /// The column mapping of `--txt-mapping`: a JSON object of header name to header name, for example
@@ -816,28 +843,34 @@ fn main() {
         "build" => build(&args),
         "serve" => {
             let data = req_arg(&args, "--data", "--data <dir or shard>");
-            let memo = arg(&args, "--expand-cache-mb").and_then(|v| v.parse().ok()).unwrap_or(world::MEMO_MB);
-            let workers = arg(&args, "--workers")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+            let memo = parse_opt(&args, "--expand-cache-mb", world::MEMO_MB);
+            let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let workers = parse_opt(&args, "--workers", default_workers);
+            if workers > 256 {
+                die(2, "--workers must be <= 256");
+            }
             // warm start: on unless --no-warm; --warm at,de names the countries read ahead first
             let warm = (!flag(&args, "--no-warm"))
                 .then(|| arg(&args, "--warm").map(|v| v.split(',').map(|c| c.trim().to_lowercase()).collect()).unwrap_or_default());
             // (--exit-after: end cleanly after so many seconds, which a profiling build needs to write its profile)
-            if let Some(secs) = arg(&args, "--exit-after").and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(raw) = opt_arg(&args, "--exit-after") {
+                let secs: u64 = raw.parse().unwrap_or_else(|_| die(2, format!("invalid --exit-after: {raw:?}")));
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(secs));
                     std::process::exit(0);
                 });
             }
-            let queue_ms = arg(&args, "--queue-ms").and_then(|v| v.parse().ok()).unwrap_or(250);
-            let answer_cache_mb = arg(&args, "--answer-cache-mb").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let queue_ms = parse_opt(&args, "--queue-ms", 250u64);
+            let answer_cache_mb = parse_opt(&args, "--answer-cache-mb", 0usize);
             // extra workers (by default as many again) search only while the data is not all in memory: being read
             // ahead, or larger than the memory the process may use, when searches wait for the disk
-            let io_workers = arg(&args, "--io-workers").and_then(|v| v.parse().ok()).unwrap_or(workers);
-            let cors_origin = arg(&args, "--cors-origin");
+            let io_workers = parse_opt(&args, "--io-workers", workers);
+            if io_workers > 256 {
+                die(2, "--io-workers must be <= 256");
+            }
+            let cors_origin = opt_arg(&args, "--cors-origin");
             let o = serve::Options { memo_mb: memo, workers, io_workers, warm, queue_ms, answer_cache_mb, cors_origin };
-            serve::run(&data, &arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8789".into()), &o);
+            serve::run(&data, &opt_arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8789".into()), &o);
         }
         "load" if arg(&args, "--schedule").is_some() => {
             let at = req_arg(&args, "--at", "--at host:port");
@@ -859,8 +892,8 @@ fn main() {
                 }
                 schedule.push((t, path));
             }
-            let connections = arg(&args, "--connections").and_then(|v| v.parse().ok()).unwrap_or(256);
-            let give_up = arg(&args, "--give-up-ms").and_then(|v| v.parse().ok()).unwrap_or(10_000);
+            let connections = parse_opt(&args, "--connections", 256usize);
+            let give_up = parse_opt(&args, "--give-up-ms", 10_000u64);
             let out_path = req_arg(&args, "--out", "--out <file>");
             let mut out = std::fs::File::create(&out_path).unwrap_or_else(|e| die(1, format!("{out_path}: {e}")));
             load::open_loop(&at, &schedule, connections, give_up, &mut out);
@@ -875,8 +908,8 @@ fn main() {
                 .filter(|l| !l.is_empty())
                 .map(String::from)
                 .collect();
-            let clients = arg(&args, "--clients").and_then(|v| v.parse().ok()).unwrap_or(1);
-            let seconds = arg(&args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(10.0);
+            let clients = parse_opt(&args, "--clients", 1usize);
+            let seconds = parse_opt(&args, "--seconds", 10.0f64);
             load::run(&at, &paths, clients, seconds);
         }
         "info" => {
@@ -943,12 +976,21 @@ fn main() {
         }
         "query" => {
             let mut w = open();
-            if let Some(mb) = arg(&args, "--expand-cache-mb").and_then(|v| v.parse::<usize>().ok()) {
-                w.memo = tachyon::memo::Memo::new(mb << 20);
+            if let Some(raw) = opt_arg(&args, "--expand-cache-mb") {
+                let mb: usize = raw.parse().unwrap_or_else(|_| die(2, format!("invalid --expand-cache-mb: {raw:?}")));
+                w.memo = tachyon::memo::Memo::new(mb.saturating_mul(1 << 20));
             }
-            let at = arg(&args, "--at").map(|s| s.split(',').filter_map(|v| v.parse::<f64>().ok()).collect::<Vec<_>>());
-            let lang = arg(&args, "--lang").unwrap_or_default();
-            let limit = arg(&args, "--limit").and_then(|v| v.parse().ok()).unwrap_or(10);
+            let at = opt_arg(&args, "--at").map(|s| parse_at_lon_lat(&s));
+            let zoom = opt_arg(&args, "--zoom").map(|s| {
+                let z: f64 = s.parse().unwrap_or_else(|_| die(2, format!("invalid --zoom: {s:?}")));
+                if !z.is_finite() {
+                    die(2, "--zoom must be finite");
+                }
+                z.clamp(0.0, 22.0)
+            });
+            let lang = opt_arg(&args, "--lang").unwrap_or_default();
+            let limit = parse_opt(&args, "--limit", 10usize).clamp(1, 500);
+            let repeat = parse_opt(&args, "--repeat", 1usize).max(1);
             let mut q = Vec::new();
             let mut i = 2;
             while i < args.len() {
@@ -963,19 +1005,19 @@ fn main() {
             }
             let p = search::Query {
                 q: q.join(" "),
-                lon: at.as_ref().and_then(|v| v.first().copied()),
-                lat: at.as_ref().and_then(|v| v.get(1).copied()),
+                lon: at.map(|(lon, _)| lon),
+                lat: at.map(|(_, lat)| lat),
                 limit,
                 bbox: None,
                 typos: true,
-                zoom: arg(&args, "--zoom").and_then(|v| v.parse().ok()),
+                zoom,
                 filter: None,
                 interpolate: flag(&args, "--interpolate"),
             };
             let mut took = std::time::Duration::MAX;
             let mut hits = Vec::new();
             // (--repeat: the fastest of several runs, the first of which pages the data in)
-            for _ in 0..arg(&args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1) {
+            for _ in 0..repeat {
                 let t = Instant::now();
                 hits = w.search(&p);
                 took = took.min(t.elapsed());
@@ -1014,13 +1056,10 @@ fn main() {
         }
         "reverse" => {
             let w = open();
-            let at: Vec<f64> = arg(&args, "--at").unwrap_or_default().split(',').filter_map(|v| v.parse().ok()).collect();
-            if at.len() != 2 {
-                eprintln!("--at lon,lat");
-                std::process::exit(2);
-            }
+            let raw = req_arg(&args, "--at", "--at lon,lat");
+            let (lon, lat) = parse_at_lon_lat(&raw);
             let t = Instant::now();
-            let hits = w.reverse(at[0], at[1], 5, 1.0);
+            let hits = w.reverse(lon, lat, 5, 1.0);
             let took = t.elapsed();
             for h in &hits {
                 println!("{:5.0} m  {}", h.score, line(&w, h));
@@ -1074,15 +1113,15 @@ fn main() {
                 }
             };
             let opts = batch::BatchOpts {
-                col: arg(&args, "--col"),
-                lon_col: arg(&args, "--lon-col"),
-                lat_col: arg(&args, "--lat-col"),
+                col: opt_arg(&args, "--col"),
+                lon_col: opt_arg(&args, "--lon-col"),
+                lat_col: opt_arg(&args, "--lat-col"),
                 sep,
-                lang: arg(&args, "--lang").unwrap_or_default(),
-                threads: arg(&args, "--threads").and_then(|v| v.parse().ok()).unwrap_or(0),
+                lang: opt_arg(&args, "--lang").unwrap_or_default(),
+                threads: parse_opt(&args, "--threads", 0usize),
                 interpolate: flag(&args, "--interpolate"),
                 reverse: flag(&args, "--reverse"),
-                radius_km: arg(&args, "--radius-km").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                radius_km: parse_opt(&args, "--radius-km", 1.0f64),
             };
             match batch::run_files(&w, &input, &output, &opts) {
                 Ok(st) => {

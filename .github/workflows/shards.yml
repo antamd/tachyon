@@ -44,6 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.0.2
         with:
+          persist-credentials: false
           sparse-checkout: |
             scripts/fetch-registers.sh
 
@@ -72,8 +73,17 @@ jobs:
           echo "TACHYON_TAG=$TAG" >> "$GITHUB_ENV"
           ASSET="tachyon-${TAG}-x86_64-unknown-linux-musl.tar.gz"
           gh release download "$TAG" --repo "$REPO" --pattern "$ASSET" --pattern "SHA256SUMS"
-          grep "  ${ASSET}\$" SHA256SUMS | sha256sum -c -
+          EXPECTED=$(awk -v f="$ASSET" '$2 == f && $1 ~ /^[0-9a-f]{64}$/ { print $1; exit }' SHA256SUMS)
+          if [ -z "$EXPECTED" ]; then
+            echo "Checksum for ${ASSET} not found in SHA256SUMS" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$EXPECTED" "$ASSET" | sha256sum -c -
           tar -xzf "$ASSET" tachyon
+          if [ -L tachyon ] || [ ! -f tachyon ]; then
+            echo "Extracted tachyon is not a regular file" >&2
+            exit 1
+          fi
           sudo install -m 0755 tachyon /usr/local/bin/tachyon
           rm -f tachyon "$ASSET" SHA256SUMS
 
@@ -86,7 +96,8 @@ jobs:
           set -euo pipefail
           COUNTRIES=$(printf '%s' "${COUNTRIES:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
           if [ -n "$COUNTRIES" ]; then
-            if ! printf '%s' "$COUNTRIES" | grep -Eq '^[a-z]{2}(,[a-z]{2})*$'; then
+            cc_re='^[a-z]{2}(,[a-z]{2})*$'
+            if [[ "$COUNTRIES" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$COUNTRIES" =~ $cc_re ]] ); then
               echo "Invalid countries input: expected comma-separated 2-letter ISO codes" >&2
               exit 1
             fi
@@ -116,7 +127,7 @@ jobs:
             url="$1"
             out="$2"
             for attempt in 1 2 3 4 5 6 7 8; do
-              if curl -fSL -C - -A "$UA" --connect-timeout 30 --speed-limit 10000 --speed-time 60 "$url" -o "$out"; then
+              if curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - -A "$UA" --connect-timeout 30 --speed-limit 10000 --speed-time 60 "$url" -o "$out"; then
                 return 0
               fi
               echo "Download attempt $attempt for $out interrupted, resuming in 15s..." >&2
@@ -260,19 +271,31 @@ jobs:
 
           # Update catalog index (merging with previous v4 index when doing a partial build)
           mkdir -p prev-index
-          oras pull "${REGISTRY}:v4-index" -o prev-index >/dev/null 2>&1 || true
-          python3 - "$PWD/shards" "$PWD/prev-index/shards.json" "$REGISTRY" "$TACHYON_TAG" "$CREATED" <<'PY'
+          IS_PARTIAL=0
+          if [ -n "${{ inputs.countries }}" ]; then
+            IS_PARTIAL=1
+          fi
+          if ! oras pull "${REGISTRY}:v4-index" -o prev-index >/dev/null 2>&1; then
+            if [ "$IS_PARTIAL" -eq 1 ]; then
+              echo "Error: partial rebuild could not pull existing v4-index; refusing to overwrite catalog" >&2
+              exit 1
+            fi
+          fi
+          python3 - "$PWD/shards" "$PWD/prev-index/shards.json" "$REGISTRY" "$TACHYON_TAG" "$CREATED" "$IS_PARTIAL" <<'PY'
           import hashlib, json, os, re, subprocess, sys
 
-          shards_dir, prev_path, registry, tachyon_tag, created = sys.argv[1:6]
+          shards_dir, prev_path, registry, tachyon_tag, created, is_partial = sys.argv[1:7]
           catalog = {"format": "v4", "registry": registry, "tachyon_version": tachyon_tag, "updated_at": created, "shards": {}}
           if os.path.isfile(prev_path):
               try:
                   old = json.load(open(prev_path))
                   if isinstance(old.get("shards"), dict):
                       catalog["shards"].update(old["shards"])
-              except Exception:
-                  pass
+              except Exception as exc:
+                  if is_partial == "1":
+                      sys.exit(f"Failed to parse previous v4-index shards.json on partial rebuild: {exc}")
+          elif is_partial == "1":
+              sys.exit("Previous v4-index shards.json missing on partial rebuild")
 
           groups = {}
           for fn in sorted(os.listdir(shards_dir)):
@@ -343,6 +366,10 @@ jobs:
             --jq ".[] | select((.metadata.container.tags | length) == 0 and .updated_at < \"${CUTOFF}\") | .id" 2>/dev/null || true)
           deleted=0
           for id in $IDS; do
+            id_re='^[0-9]+$'
+            if ! ( LC_ALL=C; [[ "$id" =~ $id_re ]] ); then
+              continue
+            fi
             gh api -X DELETE "/users/${OWNER}/packages/container/${PKG}/versions/${id}" >/dev/null 2>&1 && deleted=$((deleted + 1)) || true
           done
           echo "Pruned $deleted untagged shard versions older than 14 days"

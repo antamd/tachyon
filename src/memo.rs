@@ -8,8 +8,9 @@
 //! 64 parts, each a map under its own lock with second-chance (clock) eviction, a budget in bytes shared out
 //! evenly. A budget of 0 turns it off.
 use crate::search::Expansion;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 
 const PARTS: usize = 64;
@@ -46,7 +47,18 @@ impl Hasher for Fx {
         self.0
     }
 }
-type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+#[derive(Clone, Copy)]
+struct SeededFx(u64);
+impl BuildHasher for SeededFx {
+    type Hasher = Fx;
+    fn build_hasher(&self) -> Fx {
+        Fx(self.0)
+    }
+}
+fn random_seed() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+type FxMap<K, V> = HashMap<K, V, SeededFx>;
 
 struct Entry {
     x: Arc<Expansion>,
@@ -54,7 +66,6 @@ struct Entry {
     bytes: usize,
 }
 
-#[derive(Default)]
 struct Part {
     map: FxMap<Key, Entry>,
     /// the clock: keys in the order they came, each given a second chance when it was used since
@@ -65,17 +76,31 @@ struct Part {
 pub struct Memo {
     parts: Vec<Mutex<Part>>,
     part_budget: usize,
+    seed: u64,
 }
 
 impl Memo {
     pub fn new(budget_bytes: usize) -> Memo {
-        Memo { parts: (0..PARTS).map(|_| Mutex::new(Part::default())).collect(), part_budget: budget_bytes / PARTS }
+        let seed = random_seed();
+        Memo {
+            parts: (0..PARTS)
+                .map(|i| {
+                    Mutex::new(Part {
+                        map: HashMap::with_hasher(SeededFx(seed.wrapping_add(i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))),
+                        order: VecDeque::new(),
+                        bytes: 0,
+                    })
+                })
+                .collect(),
+            part_budget: budget_bytes / PARTS,
+            seed,
+        }
     }
     pub fn enabled(&self) -> bool {
         self.part_budget > 0
     }
     fn part(&self, k: &Key) -> &Mutex<Part> {
-        let mut h = Fx::default();
+        let mut h = Fx(self.seed);
         std::hash::Hash::hash(k, &mut h);
         &self.parts[(h.finish() >> 58) as usize % PARTS]
     }
@@ -154,16 +179,17 @@ mod tests {
 pub struct Answers {
     parts: Vec<Mutex<AnswerPart>>,
     part_budget: usize,
+    seed: u64,
 }
 
 pub type Answer = Arc<(String, String)>;
+pub type FlightTicket = Arc<(Mutex<Option<Option<Answer>>>, std::sync::Condvar)>;
 
 enum Slot {
     Ready(Answer, bool),
-    Flight(Arc<(Mutex<Option<Answer>>, std::sync::Condvar)>),
+    Flight(FlightTicket),
 }
 
-#[derive(Default)]
 struct AnswerPart {
     map: FxMap<String, Slot>,
     order: VecDeque<String>,
@@ -173,18 +199,31 @@ struct AnswerPart {
 /// What `Answers::get` found: the answer, or the duty to compute it and `fill` it in.
 pub enum Lookup {
     Hit(Answer),
-    Miss(Option<Arc<(Mutex<Option<Answer>>, std::sync::Condvar)>>),
+    Miss(Option<FlightTicket>),
 }
 
 impl Answers {
     pub fn new(budget_bytes: usize) -> Answers {
-        Answers { parts: (0..PARTS).map(|_| Mutex::new(AnswerPart::default())).collect(), part_budget: budget_bytes / PARTS }
+        let seed = random_seed();
+        Answers {
+            parts: (0..PARTS)
+                .map(|i| {
+                    Mutex::new(AnswerPart {
+                        map: HashMap::with_hasher(SeededFx(seed.wrapping_add(i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))),
+                        order: VecDeque::new(),
+                        bytes: 0,
+                    })
+                })
+                .collect(),
+            part_budget: budget_bytes / PARTS,
+            seed,
+        }
     }
     pub fn enabled(&self) -> bool {
         self.part_budget > 0
     }
     fn part(&self, k: &str) -> &Mutex<AnswerPart> {
-        let mut h = Fx::default();
+        let mut h = Fx(self.seed);
         h.write(k.as_bytes());
         &self.parts[(h.finish() >> 58) as usize % PARTS]
     }
@@ -213,13 +252,13 @@ impl Answers {
         while got.is_none() {
             got = flight.1.wait(got).unwrap_or_else(|e| e.into_inner());
         }
-        match got.clone() {
+        match got.as_ref().and_then(|inner| inner.clone()) {
             Some(v) => Lookup::Hit(v),
             None => Lookup::Miss(None),
         }
     }
     /// The answer computed for a ticket (or None when it failed: the waiting compute their own).
-    pub fn fill(&self, k: &str, ticket: &Arc<(Mutex<Option<Answer>>, std::sync::Condvar)>, a: Option<Answer>) {
+    pub fn fill(&self, k: &str, ticket: &FlightTicket, a: Option<Answer>) {
         let mut p = self.part(k).lock().unwrap_or_else(|e| e.into_inner());
         p.map.remove(k);
         if let Some(a) = &a {
@@ -248,8 +287,7 @@ impl Answers {
         }
         drop(p);
         let (m, cv) = &**ticket;
-        // (a failure is passed on as an empty answer the waiting do not use: they compute their own)
-        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.unwrap_or_else(|| Arc::new((String::new(), "\u{0}".into()))));
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
         cv.notify_all();
     }
 }

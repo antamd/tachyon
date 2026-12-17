@@ -21,9 +21,13 @@
 //! - **Poland (GUGiK PRG)** CSV (`ulica`, `numer`, `kod`, `miejscowosc`, WGS84 / PUWG 1992 EPSG:2180)
 //! - Any other open government CSV/TSV/GeoJSON register with standard address columns.
 use crate::batch::{detect_sep, split_csv_line};
-use crate::build::RegisterStreet;
+use crate::build::{Builder, RegisterAddress, RegisterStreet};
 use crate::register_at;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -118,8 +122,10 @@ pub fn scan_dir(dir: &Path) -> io::Result<Vec<RegisterSpec>> {
             } else {
                 // Allow per-country subdirectories like `registers/de/by.csv.gz`, `registers/de/nw.csv.gz`
                 let dir_cc = infer_cc_from_path(&p);
-                let mut sub: Vec<PathBuf> =
-                    std::fs::read_dir(&p)?.filter_map(|e| e.ok().map(|x| x.path())).filter(|x| x.is_file()).collect();
+                let mut sub: Vec<PathBuf> = std::fs::read_dir(&p)?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|x| !x.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with('.') && x.is_file())
+                    .collect();
                 sub.sort();
                 for f in sub {
                     let cc = dir_cc.clone().or_else(|| infer_cc_from_path(&f));
@@ -336,7 +342,9 @@ fn resolve_coords(x: f64, y: f64, cc: &str, epsg: Option<u32>) -> Option<(f64, f
     }
     if let Some(code) = epsg {
         return match code {
-            4326 | 4258 | 4167 | 4283 => ((-180.0..=180.0).contains(&x) && (-90.0..=90.0).contains(&y)).then_some((x, y)),
+            4326 | 4258 | 4167 | 4283 => {
+                ((-180.0..=180.0).contains(&x) && (-90.0..=90.0).contains(&y) && (x != 0.0 || y != 0.0)).then_some((x, y))
+            }
             31254..=31256 => register_at::to_wgs84(x, y, code),
             2056 => lv95_to_wgs84(x, y),
             28992 => rd_new_to_wgs84(x, y),
@@ -379,6 +387,19 @@ fn parse_wkt_point(wkt: &str) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
+/// Maximum line length for register CSV/NDJSON files (1 MB).
+const MAX_REG_LINE: usize = 1 << 20;
+
+fn read_reg_line(mut rd: &mut dyn BufRead, out: &mut String) -> io::Result<usize> {
+    use std::io::Read;
+    out.clear();
+    let n = (&mut rd).take((MAX_REG_LINE + 1) as u64).read_line(out)?;
+    if n > MAX_REG_LINE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "register line exceeds 1 MB"));
+    }
+    Ok(n)
+}
+
 /// Opens a plain, `.gz`, or `.zst` file as a buffered reader.
 fn open_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
     let f = File::open(path)?;
@@ -386,7 +407,8 @@ fn open_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
     match ext.as_str() {
         "gz" => Ok(Box::new(BufReader::with_capacity(256 * 1024, flate2::read::MultiGzDecoder::new(f)))),
         "zst" => {
-            let dec = zstd::stream::read::Decoder::new(f)?;
+            let mut dec = zstd::stream::read::Decoder::new(f)?;
+            dec.window_log_max(24)?;
             Ok(Box::new(BufReader::with_capacity(256 * 1024, dec)))
         }
         _ => Ok(Box::new(BufReader::with_capacity(256 * 1024, f))),
@@ -395,6 +417,9 @@ fn open_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
 
 /// Reads any supported official address register at `path` for country `cc` and hands each grouped
 /// `RegisterStreet` to `each` in deterministic order.
+///
+/// For production shard builds, prefer [`read_into`] which streams rows directly into [`Builder`] without
+/// buffering the whole country in an intermediate hash map.
 pub fn read(path: &Path, cc: &str, mut each: impl FnMut(RegisterStreet)) -> io::Result<RegisterInfo> {
     // 1. Austrian BEV relational directory
     if is_bev_dir(path) {
@@ -412,12 +437,65 @@ pub fn read(path: &Path, cc: &str, mut each: impl FnMut(RegisterStreet)) -> io::
         return Ok(info);
     }
 
+    let mut grouper = StreetGrouper::new(cc);
+    let source_label = stream_rows(path, cc, |row| grouper.push(row))?;
+    let (streets, numbers) = grouper.flush(each);
+    Ok(RegisterInfo { source_label, streets, numbers })
+}
+
+/// Streams any supported official address register at `path` for country `cc` directly into `builder`
+/// without allocating an intermediate `StreetGrouper` hash map of heap `String`s.
+///
+/// Multiple register files for the same country merge cleanly onto existing street drafts; call
+/// `builder.finish_registers()` after all registers for the shard have been read (also called
+/// automatically before OSM records or `Builder::finish`).
+pub fn read_into(path: &Path, cc: &str, builder: &mut Builder) -> io::Result<RegisterInfo> {
+    if is_bev_dir(path) {
+        let mut info = RegisterInfo::default();
+        let date = register_at::read(path, |s| {
+            info.streets += 1;
+            info.numbers += s.numbers.len() as u64;
+            builder.add_register_street(s);
+        })?;
+        info.source_label = if date.is_empty() {
+            "Österreichisches Adressregister, BEV (CC BY 4.0)".into()
+        } else {
+            format!("Österreichisches Adressregister, BEV (CC BY 4.0), {date}")
+        };
+        return Ok(info);
+    }
+
+    let mut streets = 0usize;
+    let mut numbers = 0u64;
+    let source_label = stream_rows(path, cc, |r| {
+        let (created, added) = builder.add_register_address(RegisterAddress {
+            street: r.street,
+            alt_streets: r.alt_streets,
+            number: r.number,
+            postcode: r.postcode,
+            city: r.city,
+            district: r.district,
+            cc,
+            lon: r.lon,
+            lat: r.lat,
+        });
+        if created {
+            streets += 1;
+        }
+        if added {
+            numbers += 1;
+        }
+    })?;
+    Ok(RegisterInfo { source_label, streets, numbers })
+}
+
+fn stream_rows(path: &Path, cc: &str, sink: impl FnMut(AddrRow<'_>)) -> io::Result<String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     let inner = name.trim_end_matches(".zst").trim_end_matches(".gz");
     if inner.ends_with(".geojson") || inner.ends_with(".geojsonseq") || inner.ends_with(".ndjson") || inner.ends_with(".jsonl") {
-        read_ndjson(path, cc, each)
+        stream_ndjson(path, cc, sink)
     } else {
-        read_delimited(path, cc, each)
+        stream_delimited(path, cc, sink)
     }
 }
 
@@ -471,121 +549,337 @@ impl StreetGrouper {
         if entry.district.is_empty() && !di.is_empty() {
             entry.district = di.to_string();
         }
-        entry.numbers.push((hn.to_string(), r.lon, r.lat));
-        self.numbers += 1;
+        if hn.len() <= 64 {
+            entry.numbers.push((hn.to_string(), r.lon, r.lat));
+            self.numbers += 1;
+        }
     }
 
     fn flush(self, mut each: impl FnMut(RegisterStreet)) -> (usize, u64) {
         let n_streets = self.groups.len();
-        let n_nums = self.numbers;
+        let mut n_nums = 0u64;
         let mut all: Vec<_> = self.groups.into_iter().collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, mut s) in all {
             s.numbers.sort_by(|a, b| a.0.cmp(&b.0));
             s.numbers.dedup_by(|a, b| a.0 == b.0);
+            n_nums += s.numbers.len() as u64;
             each(s);
         }
         (n_streets, n_nums)
     }
 }
 
-/// Reads Overture Maps Addresses or OpenAddresses GeoJSON / GeoJSONSeq / NDJSON.
-fn read_ndjson(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io::Result<RegisterInfo> {
+/// Lenient borrowed string wrapper for typed GeoJSON/NDJSON deserialization: borrows unescaped strings
+/// directly from the line buffer (zero heap alloc), accepts integer house numbers/postcodes, and ignores
+/// `null` or unexpected JSON types without aborting the feature.
+#[derive(Default)]
+struct OptStr<'a>(Option<Cow<'a, str>>);
+
+impl<'a> OptStr<'a> {
+    #[inline]
+    fn as_trimmed(&self) -> Option<&str> {
+        self.0.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct OptStrVisitor;
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = OptStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("string, integer, or null")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_string()))))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_string()))))
+            }
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                OptStr::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        d.deserialize_any(OptStrVisitor)
+    }
+}
+
+/// Parses GeoJSON point `coordinates: [lon, lat, ...]` directly without allocating a `Vec<f64>`.
+#[derive(Default)]
+struct OptCoords(Option<(f64, f64)>);
+
+impl<'de> Deserialize<'de> for OptCoords {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct CoordsVisitor;
+        impl<'de> Visitor<'de> for CoordsVisitor {
+            type Value = OptCoords;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("coordinate array [lon, lat]")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let Some(lon) = seq.next_element::<f64>().ok().flatten() else {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    return Ok(OptCoords(None));
+                };
+                let Some(lat) = seq.next_element::<f64>().ok().flatten() else {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    return Ok(OptCoords(None));
+                };
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptCoords(Some((lon, lat))))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptCoords(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptCoords(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                OptCoords::deserialize(d)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptCoords(None))
+            }
+        }
+        d.deserialize_any(CoordsVisitor)
+    }
+}
+
+/// Parses one Overture Maps `address_levels` element: either `"New York"` or `{"value": "New York", ...}`.
+#[derive(Default)]
+struct AddressLevel<'a>(Option<Cow<'a, str>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for AddressLevel<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct LevelVisitor;
+        impl<'de> Visitor<'de> for LevelVisitor {
+            type Value = AddressLevel<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("address level string or object")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(AddressLevel(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(AddressLevel(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(AddressLevel(Some(Cow::Owned(v))))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut val = None;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k == "value" {
+                        val = map.next_value::<OptStr<'de>>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(AddressLevel(val))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(AddressLevel(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(AddressLevel(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                AddressLevel::deserialize(d)
+            }
+        }
+        d.deserialize_any(LevelVisitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct GeoSource<'a> {
+    #[serde(default, borrow)]
+    dataset: OptStr<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct GeoGeometry {
+    #[serde(default)]
+    coordinates: OptCoords,
+}
+
+#[derive(Deserialize, Default)]
+struct GeoProps<'a> {
+    #[serde(default, borrow)]
+    country: OptStr<'a>,
+    #[serde(default, borrow)]
+    street: OptStr<'a>,
+    #[serde(default, borrow)]
+    openbareruimtenaam: OptStr<'a>,
+    #[serde(default, borrow)]
+    nom_voie: OptStr<'a>,
+    #[serde(default, borrow)]
+    vejnavn: OptStr<'a>,
+    #[serde(default, borrow)]
+    ulica: OptStr<'a>,
+    #[serde(default, borrow)]
+    number: OptStr<'a>,
+    #[serde(default, borrow)]
+    housenumber: OptStr<'a>,
+    #[serde(default, borrow)]
+    huisnummer: OptStr<'a>,
+    #[serde(default, borrow)]
+    numero: OptStr<'a>,
+    #[serde(default, borrow)]
+    husnr: OptStr<'a>,
+    #[serde(default, borrow)]
+    postcode: OptStr<'a>,
+    #[serde(default, borrow)]
+    postal_code: OptStr<'a>,
+    #[serde(default, borrow)]
+    code_postal: OptStr<'a>,
+    #[serde(default, borrow)]
+    plz: OptStr<'a>,
+    #[serde(default, borrow)]
+    postnr: OptStr<'a>,
+    #[serde(default, borrow)]
+    city: OptStr<'a>,
+    #[serde(default, borrow)]
+    woonplaatsnaam: OptStr<'a>,
+    #[serde(default, borrow)]
+    nom_commune: OptStr<'a>,
+    #[serde(default, borrow)]
+    locality: OptStr<'a>,
+    #[serde(default, borrow)]
+    postnrnavn: OptStr<'a>,
+    #[serde(default, borrow)]
+    district: OptStr<'a>,
+    #[serde(default, borrow)]
+    suburb: OptStr<'a>,
+    #[serde(default, borrow)]
+    region: OptStr<'a>,
+    #[serde(default, borrow)]
+    address_levels: Option<Vec<AddressLevel<'a>>>,
+    #[serde(default, borrow)]
+    sources: Option<Vec<GeoSource<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct GeoFeature<'a> {
+    #[serde(default)]
+    geometry: Option<GeoGeometry>,
+    #[serde(default, borrow)]
+    properties: Option<GeoProps<'a>>,
+}
+
+#[inline]
+fn first_str<'a>(opts: &[&'a OptStr<'a>]) -> &'a str {
+    for o in opts {
+        if let Some(s) = o.as_trimmed() {
+            return s;
+        }
+    }
+    ""
+}
+
+/// Streams Overture Maps Addresses or OpenAddresses GeoJSON / GeoJSONSeq / NDJSON without building a DOM tree.
+fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io::Result<String> {
     let mut rd = open_reader(path)?;
-    let mut grouper = StreetGrouper::new(cc);
     let mut is_overture = false;
     let mut datasets: Vec<String> = Vec::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        if rd.read_line(&mut line)? == 0 {
+        if read_reg_line(&mut *rd, &mut line)? == 0 {
             break;
         }
         let t = line.trim().trim_start_matches('\u{1e}'); // RFC 7464 GeoJSONSeq RS prefix
         if t.is_empty() || !t.starts_with('{') {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
+        let Ok(feat) = serde_json::from_str::<GeoFeature<'_>>(t) else {
             continue;
         };
-        let Some(props) = v.get("properties").and_then(|p| p.as_object()) else {
+        let Some(props) = feat.properties else {
             continue;
         };
         // Country filter when the file carries a country field (e.g. Overture Maps multi-country export)
-        if let Some(rec_cc) = props.get("country").and_then(|c| c.as_str()) {
-            if !rec_cc.is_empty() && !rec_cc.eq_ignore_ascii_case(cc) {
+        if let Some(rec_cc) = props.country.as_trimmed() {
+            if !rec_cc.eq_ignore_ascii_case(cc) {
                 continue;
             }
         }
-        let coords = v.get("geometry").and_then(|g| g.get("coordinates")).and_then(|c| c.as_array());
-        let (Some(lon), Some(lat)) =
-            (coords.and_then(|c| c.first()).and_then(|x| x.as_f64()), coords.and_then(|c| c.get(1)).and_then(|y| y.as_f64()))
-        else {
+        let Some((lon, lat)) = feat.geometry.and_then(|g| g.coordinates.0) else {
             continue;
         };
         let Some((lon, lat)) = resolve_coords(lon, lat, cc, None) else {
             continue;
         };
-        let sprop = |keys: &[&str]| -> String {
-            for &k in keys {
-                if let Some(s) = props.get(k).and_then(|v| v.as_str()) {
-                    let s = s.trim();
-                    if !s.is_empty() {
-                        return s.to_string();
-                    }
-                }
-            }
-            String::new()
-        };
-        let street = sprop(&["street", "openbareruimtenaam", "nom_voie", "vejnavn", "ulica"]);
-        let number = sprop(&["number", "housenumber", "huisnummer", "numero", "husnr"]);
-        let postcode = sprop(&["postcode", "postal_code", "code_postal", "plz", "postnr"]);
-        let mut city = sprop(&["city", "woonplaatsnaam", "nom_commune", "locality", "postnrnavn"]);
-        let mut district = sprop(&["district", "suburb", "region"]);
+        let street = first_str(&[&props.street, &props.openbareruimtenaam, &props.nom_voie, &props.vejnavn, &props.ulica]);
+        let number = first_str(&[&props.number, &props.housenumber, &props.huisnummer, &props.numero, &props.husnr]);
+        let postcode = first_str(&[&props.postcode, &props.postal_code, &props.code_postal, &props.plz, &props.postnr]);
+        let mut city = first_str(&[&props.city, &props.woonplaatsnaam, &props.nom_commune, &props.locality, &props.postnrnavn]);
+        let mut district = first_str(&[&props.district, &props.suburb, &props.region]);
 
         // Overture Maps stores sub-country hierarchy in `address_levels` (either `["NY", "New York"]` or `[{"value": ...}]`)
         if city.is_empty() {
-            if let Some(levels) = props.get("address_levels").and_then(|a| a.as_array()) {
+            if let Some(ref levels) = props.address_levels {
                 is_overture = true;
-                let vals: Vec<&str> = levels
-                    .iter()
-                    .filter_map(|item| item.as_str().or_else(|| item.get("value").and_then(|v| v.as_str())))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if let Some(&last) = vals.last() {
-                    city = last.to_string();
+                let (mut prev, mut last, mut count) = ("", "", 0usize);
+                for item in levels {
+                    if let Some(s) = item.0.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        prev = last;
+                        last = s;
+                        count += 1;
+                    }
                 }
-                if district.is_empty() && vals.len() >= 3 {
-                    district = vals[vals.len() - 2].to_string();
+                if count >= 1 {
+                    city = last;
+                }
+                if district.is_empty() && count >= 3 {
+                    district = prev;
                 }
             }
         }
         if datasets.len() < 4 {
-            if let Some(srcs) = props.get("sources").and_then(|s| s.as_array()) {
+            if let Some(ref srcs) = props.sources {
                 is_overture = true;
                 for s in srcs {
-                    if let Some(ds) = s.get("dataset").and_then(|d| d.as_str()) {
-                        let ds = ds.trim();
-                        if !ds.is_empty() && !datasets.iter().any(|x| x == ds) && datasets.len() < 4 {
+                    if let Some(ds) = s.dataset.as_trimmed() {
+                        if !datasets.iter().any(|x| x == ds) && datasets.len() < 4 {
                             datasets.push(ds.to_string());
                         }
                     }
                 }
             }
         }
-        grouper.push(AddrRow {
-            street: &street,
-            alt_streets: &[],
-            number: &number,
-            postcode: &postcode,
-            city: &city,
-            district: &district,
-            lon,
-            lat,
-        });
+        sink(AddrRow { street, alt_streets: &[], number, postcode, city, district, lon, lat });
     }
-    let (streets, numbers) = grouper.flush(each);
     let source_label = if is_overture {
         if datasets.is_empty() {
             "Overture Maps Addresses (upstream open government licenses)".into()
@@ -596,7 +890,7 @@ fn read_ndjson(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io::R
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("register");
         format!("Open address register {fname}")
     };
-    Ok(RegisterInfo { source_label, streets, numbers })
+    Ok(source_label)
 }
 
 /// Detected delimited register dialect and column indices.
@@ -650,11 +944,12 @@ fn find_all(headers: &[String], names: &[&str]) -> Vec<usize> {
 }
 
 fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
+    // Strip UTF-8 BOM before CSV splitting so BOM-prefixed quoted headers (`\u{feff}"nom_voie"`) parse cleanly.
+    let header_line = header_line.trim_start_matches('\u{feff}');
     // Check pipe separator (Australian G-NAF PSV) in addition to tab / semicolon / comma
     let pipes = header_line.bytes().filter(|&b| b == b'|').count();
     let sep = if pipes >= 3 && !header_line.contains('\t') { b'|' } else { detect_sep(header_line) };
-    let headers: Vec<String> =
-        split_csv_line(header_line, sep).into_iter().map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase()).collect();
+    let headers: Vec<String> = split_csv_line(header_line, sep).into_iter().map(|h| h.trim().to_lowercase()).collect();
     let has = |name: &str| headers.iter().any(|h| h == name);
 
     // Detect specific national schemas for accurate attribution, CRS, and field assembly
@@ -877,19 +1172,17 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     }
 }
 
-fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io::Result<RegisterInfo> {
+fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io::Result<String> {
     let mut rd = open_reader(path)?;
     let mut header = String::new();
-    if rd.read_line(&mut header)? == 0 {
-        return Ok(RegisterInfo::default());
+    if read_reg_line(&mut *rd, &mut header)? == 0 {
+        return Ok(String::new());
     }
     let header_clean = header.trim_end_matches(['\r', '\n']);
     let sc = detect_csv_schema(header_clean, cc);
-    let mut grouper = StreetGrouper::new(cc);
     let mut line = String::new();
     loop {
-        line.clear();
-        if rd.read_line(&mut line)? == 0 {
+        if read_reg_line(&mut *rd, &mut line)? == 0 {
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -955,7 +1248,9 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
                 parts.push(pre);
             }
             parts.push(base_st);
-            if !typ.is_empty() && !base_st.to_ascii_lowercase().ends_with(&typ.to_ascii_lowercase()) {
+            // Match street type only on a whole-word boundary so "First" + "St", "Oxford" + "Rd",
+            // "Prospect" + "Ct" keep their street type suffix.
+            if !typ.is_empty() && !base_st.split_whitespace().last().is_some_and(|w| w.eq_ignore_ascii_case(typ)) {
                 parts.push(typ);
             }
             if !post.is_empty() {
@@ -1008,7 +1303,7 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
                 let orient_full = if suf.is_empty() { orient.to_string() } else { format!("{orient}{suf}") };
                 if !base_hn.is_empty() {
                     let combined = format!("{base_hn}/{orient_full}");
-                    grouper.push(AddrRow {
+                    sink(AddrRow {
                         street: &street,
                         alt_streets: &alt_streets,
                         number: &combined,
@@ -1019,7 +1314,7 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
                         lat,
                     });
                 }
-                grouper.push(AddrRow {
+                sink(AddrRow {
                     street: &street,
                     alt_streets: &alt_streets,
                     number: &orient_full,
@@ -1030,7 +1325,7 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
                     lat,
                 });
             } else {
-                grouper.push(AddrRow {
+                sink(AddrRow {
                     street: &street,
                     alt_streets: &alt_streets,
                     number: base_hn,
@@ -1050,25 +1345,15 @@ fn read_delimited(path: &Path, cc: &str, each: impl FnMut(RegisterStreet)) -> io
             base_hn.to_string()
         } else if !ext.is_empty() {
             format!("{base_hn}{suf}-{ext}")
-        } else if suf.len() > 1 {
+        } else if suf.chars().count() > 1 {
             format!("{base_hn} {suf}")
         } else {
             format!("{base_hn}{suf}")
         };
 
-        grouper.push(AddrRow {
-            street: &street,
-            alt_streets: &alt_streets,
-            number: &number,
-            postcode: &postcode,
-            city: &city,
-            district,
-            lon,
-            lat,
-        });
+        sink(AddrRow { street: &street, alt_streets: &alt_streets, number: &number, postcode: &postcode, city: &city, district, lon, lat });
     }
-    let (streets, numbers) = grouper.flush(each);
-    Ok(RegisterInfo { source_label: sc.label.to_string(), streets, numbers })
+    Ok(sc.label.to_string())
 }
 
 #[cfg(test)]
@@ -1184,6 +1469,89 @@ mod tests {
         let village = cz_streets.iter().find(|s| s.city == "Horní Ves").unwrap();
         assert_eq!(village.names, vec!["Horní Ves"]);
         assert_eq!(village.numbers[0].0, "12");
+
+        // 4. Street-type word-boundary preservation + BOM before quoted header + Null Island rejection
+        let us_path = dir.join("us.csv");
+        std::fs::write(
+            &us_path,
+            concat!(
+                "\u{feff}\"street_name\",\"street_type\",\"house_number\",\"postcode\",\"city\",\"lon\",\"lat\"\n",
+                "\"First\",\"St\",\"10\",\"10001\",\"New York\",-73.99,40.75\n",
+                "\"Oxford\",\"Rd\",\"20\",\"10001\",\"New York\",-73.98,40.76\n",
+                "\"Main St\",\"St\",\"30\",\"10001\",\"New York\",-73.97,40.77\n",
+                "\"Null Island\",\"Ave\",\"1\",\"00000\",\"Nowhere\",0.0,0.0\n"
+            ),
+        )
+        .unwrap();
+        let mut us_streets = Vec::new();
+        read(&us_path, "us", |s| us_streets.push(s)).unwrap();
+        let names: Vec<&str> = us_streets.iter().map(|s| s.names[0].as_str()).collect();
+        assert!(names.contains(&"First St"), "{names:?}");
+        assert!(names.contains(&"Oxford Rd"), "{names:?}");
+        assert!(names.contains(&"Main St"), "{names:?}");
+        assert!(!names.contains(&"Null Island Ave"), "0,0 must be rejected: {names:?}");
+
+        // 5. Zero-DOM typed NDJSON / GeoJSONSeq: Overture string & object address_levels, numeric house numbers,
+        // 3D coordinates, null properties, escaped UTF-8 strings, and multi-country filtering
+        let nd_path = dir.join("overture.geojsonseq");
+        std::fs::write(
+            &nd_path,
+            concat!(
+                "\u{1e}{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[-73.9857,40.7484,12.5]},\"properties\":{\"country\":\"US\",\"street\":\"5th Avenue\",\"number\":350,\"postcode\":10118,\"city\":null,\"address_levels\":[{\"value\":\"NY\"},{\"value\":\"Manhattan\"},{\"value\":\"New York\"}],\"sources\":[{\"dataset\":\"NYC OpenData\",\"record_id\":\"x1\"}],\"ignored\":{\"nested\":[1,2,3]}}}\n",
+                "\u{1e}{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[13.3777,52.5163]},\"properties\":{\"country\":\"DE\",\"street\":\"Pariser Platz\",\"number\":\"1\",\"postcode\":\"10117\",\"address_levels\":[\"BE\",\"Berlin\"]}}\n",
+                "\u{1e}{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[-73.9855,40.7485]},\"properties\":{\"country\":\"US\",\"street\":\"5th \\\"Midtown\\\" Avenue\",\"number\":\"352\",\"postcode\":\"10118\",\"address_levels\":[\"NY\",\"New York\"]}}\n"
+            ),
+        )
+        .unwrap();
+        let mut us_nd = Vec::new();
+        let nd_info = read(&nd_path, "us", |s| us_nd.push(s)).unwrap();
+        assert!(
+            nd_info.source_label.contains("Overture Maps Addresses") && nd_info.source_label.contains("NYC OpenData"),
+            "{}",
+            nd_info.source_label
+        );
+        assert_eq!(us_nd.len(), 2);
+        let fifth = us_nd.iter().find(|s| s.names[0] == "5th Avenue").unwrap();
+        assert_eq!(fifth.city, "New York");
+        assert_eq!(fifth.district, "Manhattan");
+        assert_eq!(fifth.postcode, "10118");
+        assert_eq!(fifth.numbers[0].0, "350");
+        assert!(us_nd.iter().any(|s| s.names[0] == "5th \"Midtown\" Avenue" && s.numbers[0].0 == "352"));
+
+        // 6. Streaming `read_into` merges multiple register files for the same country & street without overwriting
+        let p1 = dir.join("de_part1.csv");
+        let p2 = dir.join("de_part2.csv");
+        std::fs::write(&p1, "street,number,postcode,city,lon,lat\nFriedrichstraße,10,10117,Berlin,13.3888,52.5170\n").unwrap();
+        std::fs::write(
+            &p2,
+            "street,number,postcode,city,district,lon,lat\nFRIEDRICHSTRASSE,10,10117,BERLIN,Mitte,13.3888,52.5170\nFriedrichstraße,12,10117,Berlin,Mitte,13.3889,52.5172\n",
+        )
+        .unwrap();
+        let mut b = Builder::new("de", crate::text::country_langs("de"));
+        let i1 = read_into(&p1, "de", &mut b).unwrap();
+        let i2 = read_into(&p2, "de", &mut b).unwrap();
+        b.finish_registers();
+        assert_eq!(i1.streets, 1);
+        assert_eq!(i1.numbers, 1);
+        // Second file merges onto the exact same street (even across `ß`/`SS` + case differences), dedups 10, adds 12
+        assert_eq!(i2.streets, 0);
+        assert_eq!(i2.numbers, 1);
+        let shard_out = dir.join("de_merged.idx");
+        let stats = b.finish(&shard_out, "test").unwrap();
+        assert_eq!(stats.register_streets, 1);
+        assert_eq!(stats.register_numbers, 2);
+        let w = crate::world::World::open(&shard_out).unwrap();
+        for want_hnr in ["10", "12"] {
+            let hits = w.search(&crate::search::Query {
+                q: format!("Friedrichstraße {want_hnr}, 10117 Berlin"),
+                limit: 3,
+                typos: true,
+                ..Default::default()
+            });
+            assert!(!hits.is_empty(), "missing merged house {want_hnr}");
+            let j = w.photon_json(&hits, "");
+            assert!(j.contains(&format!("\"housenumber\":\"{want_hnr}\"")), "{want_hnr} -> {j}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

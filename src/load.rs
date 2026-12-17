@@ -9,7 +9,7 @@
 //! time is measured from its scheduled time, so time spent waiting for a free connection counts.
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,23 @@ use std::time::{Duration, Instant};
 const MAX_LOAD_LINE: usize = 16 * 1024;
 const MAX_LOAD_HEADERS: usize = 128;
 const MAX_LOAD_BODY: usize = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn connect_bounded(addr: &str) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for sa in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "could not resolve address")))
+}
+
+fn is_valid_header_token(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b < 0x21 || b == 0x7f)
+}
 
 fn read_line_limited(r: &mut impl BufRead, out: &mut String, max: usize) -> std::io::Result<usize> {
     out.clear();
@@ -62,6 +79,9 @@ fn drain_exact(r: &mut impl Read, mut n: usize) -> std::io::Result<()> {
 /// One request on a kept connection. Returns the status, the size of the body, and whether the server closes the
 /// connection after it (`Connection: close`).
 fn ask(conn: &mut BufReader<TcpStream>, host: &str, path: &str) -> std::io::Result<(u16, usize, bool)> {
+    if !is_valid_header_token(host) || !is_valid_header_token(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid host or request path"));
+    }
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n");
     conn.get_mut().write_all(req.as_bytes())?;
     let mut line = String::new();
@@ -85,10 +105,18 @@ fn ask(conn: &mut BufReader<TcpStream>, host: &str, path: &str) -> std::io::Resu
         }
         if let Some((k, v)) = l.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                length = v.trim().parse::<usize>().ok();
+                let cv = v.trim();
+                if cv.is_empty() || !cv.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Content-Length"));
+                }
+                let cl = cv.parse::<usize>().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Content-Length"))?;
+                if length.is_some_and(|prev| prev != cl) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "conflicting Content-Length"));
+                }
+                length = Some(cl);
             } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
-            } else if k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close") {
+            } else if k.eq_ignore_ascii_case("connection") && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
                 close = true;
             }
         }
@@ -121,7 +149,12 @@ fn ask(conn: &mut BufReader<TcpStream>, host: &str, path: &str) -> std::io::Resu
                 }
                 break;
             }
-            drain_exact(conn, n + 2)?;
+            drain_exact(conn, n)?;
+            let mut crlf = [0u8; 2];
+            conn.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "missing chunk CRLF"));
+            }
             total += n;
         }
     } else if let Some(n) = length {
@@ -130,12 +163,27 @@ fn ask(conn: &mut BufReader<TcpStream>, host: &str, path: &str) -> std::io::Resu
         }
         drain_exact(conn, n)?;
         total = n;
+    } else if !matches!(status, 100..=199 | 204 | 304) {
+        // Without Content-Length or chunked framing, the stream cannot safely be reused for keep-alive.
+        close = true;
     }
     Ok((status, total, close))
 }
 
 /// Asks `paths` at `addr` ("127.0.0.1:8789") with `clients` connections for `seconds`. Prints one line of JSON.
 pub fn run(addr: &str, paths: &[String], clients: usize, seconds: f64) {
+    if paths.is_empty() {
+        eprintln!("load: --paths file is empty");
+        std::process::exit(2);
+    }
+    if clients == 0 {
+        eprintln!("load: --clients must be >= 1");
+        std::process::exit(2);
+    }
+    if !seconds.is_finite() || seconds <= 0.0 {
+        eprintln!("load: --seconds must be a positive finite number");
+        std::process::exit(2);
+    }
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let started = Instant::now();
@@ -148,10 +196,11 @@ pub fn run(addr: &str, paths: &[String], clients: usize, seconds: f64) {
                     while !stop.load(Relaxed) {
                         let path = &paths[next.fetch_add(1, Relaxed) % paths.len()];
                         if conn.is_none() {
-                            match TcpStream::connect(addr) {
+                            match connect_bounded(addr) {
                                 Ok(s) => {
                                     let _ = s.set_nodelay(true);
                                     let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+                                    let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                                     conn = Some(BufReader::new(s));
                                 }
                                 Err(_) => {
@@ -218,12 +267,16 @@ struct Record {
 /// failed, as a person who gave up; an answer slower than that counts as failed too. Writes one line per request
 /// to `out` (index, scheduled, released, sent, done in microseconds, status, bytes) and prints a summary as JSON.
 pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, give_up_ms: u64, out: &mut dyn Write) {
+    if connections == 0 {
+        eprintln!("load: --connections must be >= 1");
+        std::process::exit(2);
+    }
     let queue: Mutex<(VecDeque<usize>, bool)> = Mutex::new((VecDeque::new(), false));
     let ready = Condvar::new();
     let records: Mutex<Vec<Record>> = Mutex::new(vec![Record::default(); schedule.len()]);
     let started = Instant::now();
     let now = || started.elapsed().as_micros() as u64;
-    let give_up = give_up_ms * 1000;
+    let give_up = give_up_ms.saturating_mul(1000);
     let opened = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..connections {
@@ -249,7 +302,7 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                     let mut r = Record { scheduled: schedule[i].0, ..Record::default() };
                     r.released = r.scheduled; // (the dispatcher writes the real release time below)
                     let t = now();
-                    if t > r.scheduled + give_up {
+                    if t > r.scheduled.saturating_add(give_up) {
                         r.sent = t;
                         r.done = t;
                         r.status = 1;
@@ -257,10 +310,11 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                         continue;
                     }
                     if conn.is_none() {
-                        match TcpStream::connect(addr) {
+                        match connect_bounded(addr) {
                             Ok(s) => {
                                 let _ = s.set_nodelay(true);
                                 let _ = s.set_read_timeout(Some(Duration::from_millis(give_up_ms.max(1000))));
+                                let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                                 opened.fetch_add(1, Relaxed);
                                 conn = Some(BufReader::new(s));
                                 used = false;
@@ -296,9 +350,10 @@ pub fn open_loop(addr: &str, schedule: &[(u64, String)], connections: usize, giv
                                 let timed_out = matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock);
                                 if again && !timed_out {
                                     again = false;
-                                    if let Ok(s) = TcpStream::connect(addr) {
+                                    if let Ok(s) = connect_bounded(addr) {
                                         let _ = s.set_nodelay(true);
                                         let _ = s.set_read_timeout(Some(Duration::from_millis(give_up_ms.max(1000))));
+                                        let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                                         opened.fetch_add(1, Relaxed);
                                         conn = Some(BufReader::new(s));
                                         used = false;

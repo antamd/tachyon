@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.7 (2026-12-17)
+
+Adds Czech evidence number (`ev.148` / `148`) matching (`#65`, thanks @bator), Slovak and Czech orientation number (`1081/10` -> `10`) matching (`#66` / `#67`, thanks @nodrock), relaxed multi-shard routing and Lithuanian ordinal street fixes (`#64`, thanks @bator), streaming register ingestion with zero-DOM GeoJSON/NDJSON parsing (`src/register.rs`, `src/build.rs`), and a comprehensive security, correctness, and hardening sweep across search, format decoding, FFI, HTTP server, batch/CLI, builder, scripts, and CI. 100% compatible with existing `v3` and `v4` shards; all search, routing, and server improvements take effect immediately without rebuilding.
+
+### Added
+- **Czech evidence numbers (`#65`, `src/search.rs`, `src/text.rs`):** Bare digits and `ev.`-prefixed numbers (`ev.148`, `ev. 7`, `148`) now match Czech `cislo evidencni` house numbers while ranking below exact regular houses on the queried street.
+- **Slovak and Czech orientation numbers (`#66`, `#67`, `src/search.rs`):** Searches for the street-facing orientation number after the slash (`Hálova 10, Bratislava` -> `1081/10`) now resolve for both street houses and POIs in `sk` and `cz`, skipping 5-digit postcodes and keeping bare exact house numbers (`7`) ranked ahead of `3/7`.
+- **Streaming register builder & zero-DOM NDJSON (`src/register.rs`, `src/build.rs`, `src/main.rs`):** `register::read_into` now streams address register rows directly into `Builder::add_register_address` with interned house numbers, a 1-entry hot-street cache, multi-file street merging per country, and typed borrowed GeoJSON/NDJSON deserialization instead of `serde_json::Value` trees.
+
+### Fixed
+- **Relaxed routing, sub-postcode house ranking, and ordinal streets (`#64`, `src/world.rs`, `src/search.rs`, `src/text.rs`):**
+  - Added bounded Bloom + postcode relaxed shard routing (`guess_relaxed`) when strict all-word routing misses (e.g. Lithuanian inflected town names like `Pabiržio` for `Pabiržis` in >16-shard deployments) without waking cold shard dictionaries.
+  - Preserved hyphenated ordinal street words (`3-ioji`, `1-asis`, `5-th`, `3-я`) in `out.text`, softened same-region numeric sub-postcode mismatches via a dedicated flag (preventing UK/NL/CA/PT outward-only or leading-zero postcodes from outscoring exact postcodes), and added standalone hyphenated country-prefixed postcodes (`PL-00-001`, `PT-1000-001`).
+- **Search, text, routing, and memo hardening (`src/search.rs`, `src/text.rs`, `src/world.rs`, `src/memo.rs`):**
+  - Eliminated punctuation-only 220-shard fanout (`---` -> `59 us`), fixed `without_words` pre-intersection and `admin_qual_mask` ordering, added multilingual `BE`/`CH`/`LU`/`CA` query-time abbreviation bridges (`Pl. Flagey, Bruxelles`), fixed Uzbek/Thai/Persian tables and `U+FE0F` folding, made `normalize_numbers` O(N), guarded `lon.clamp` and `shards_near` against non-finite/inverted bounds, aligned `search_view` with `postcode_country`/`bbox`, added randomized `SeededFx` in `Memo`/`Answers`, and removed the `"\u{0}"` sentinel in `Answers`.
+- **Binary format, SIMD, and C-ABI FFI safety (`src/format.rs`, `src/scan.rs`, `src/ffi.rs`, `include/tachyon.h`):**
+  - Closed all crafted-shard panic and unbounded-loop paths across `DictBlocks`, `StrBlocks`, `PostOff`, `PostData`, `NumData`, `AdmOff`, `ClsOff`, `AdmWords`, `PfxIds`, `EntHotOff`, `Phon`, `get_slow`, and `covers(NaN)`. Sealed `cast<T>` with `unsafe trait Pod`.
+  - Added saturating `maxd32`/`maxp32` and `#[target_feature(enable = "neon")]` in `scan.rs`.
+  - Serialized `tachyon_reload` with a mutex, dropped old `World` outside the write lock, failed closed on invalid UTF-8 and malformed `bbox`, and wrapped `tachyon_string_free`/`tachyon_close` in `catch_unwind`.
+- **HTTP server, reload, batch CSV, CLI, and load generator (`src/serve.rs`, `src/batch.rs`, `src/main.rs`, `src/load.rs`):**
+  - Enforced cumulative Slowloris read/write deadlines with a zero-syscall buffered fast path (`ConnReader` + lazy `DeadlineWriter`), strict RFC 9112 request/header framing, `bad_geo_params` on `/search`, `/batch` concurrency/budget/radius caps, strict `--cors-origin` validation, atomic `io_mode_active()`, TOCTOU-free `world_fingerprint()`, and exponential backoff on failed hot reloads.
+  - Propagated worker panics and bounded RFC-4180 multi-line CSV parsing in `batch.rs`; rejected invalid CLI flag values in `main.rs`; added strict framing and timeouts in `load.rs`.
+- **Builder, PBF, dumps, registers, scripts, and CI (`src/build.rs`, `src/osm.rs`, `src/dump.rs`, `src/txt.rs`, `src/register_at.rs`, `src/value_filter.rs`, `scripts/`, `.github/`, `compose.yml`, `README.md`, `docs/pipeline.md`):**
+  - Fixed integer overflow, char-boundary truncation, `pzstd` skippable-frame detection, `zstd` window caps, `MAX_FRAME` / 1 MB line limits, BOM handling before quoted CSV headers, whole-word street-type suffixes (`First St`, `Oxford Rd`), and Null Island `(0,0)` rejection.
+  - Hardened `scripts/fetch-registers.sh`, `scripts/pull-shards.sh`, `scripts/install.sh`, `compose.yml`, and GitHub Actions workflows (safe zip extraction, digest validation, `persist-credentials: false`, FFI + shell syntax checks in CI, Docker Dependabot).
+
+### Verification
+- **Tests, Clippy & FFI:** `159/159` tests passing (`76` lib + `1` main + `10` multicountry + `68` roundtrip + `4` value_filters), `cargo clippy --all-targets --all-features --offline --locked -- -D warnings`, `cargo fmt --all -- --check`, FFI `cdylib`+`staticlib` build, and `sh -n`/`bash -n` on all scripts clean.
+- **Sealed accuracy (20,292 queries):** Zero regressions (`AT 4,886/5,216`, `DE 4,846/5,210`, `GR 4,303/4,575`, `JP 4,901/5,291`).
+- **A/B throughput & latency (`4` workers, `8` clients, `--answer-cache-mb 0`):** `/health` `673.6k -> 702.6k req/s` (`+4.3%`), single-shard `de.idx` `12.86k -> 12.74k req/s` (p50 `0.51 ms`), 220-shard `world` `7.34k -> 7.15k req/s` (p50 `0.89 ms`).
+
 ## 0.2.6 (2026-12-17)
 
 Fixes `<postcode> <town-prefix>` autocomplete ranking on rebuilt shards (`#62`, thanks @heldchen) and fixes four forward-search edge cases with extra tokens and cross-border postcode routing (`#63`, thanks @bator): European postal country prefixes (`LT-19201`, `LV-3120`, `L-8224`, `D-10115`, `A-1010`, `CH-8001`), trailing administrative settlement qualifiers (`Rakvere linn`, `Narva linn`, `Schöppenstedt, Stadt`, `Gelvonų mstl.`), leading district numbers before Hungarian streets (`XIII, 13 Klapka utca 4, 1134 Budapest`, `III, 03 Monostori út 29, 1031 Budapest`), and cross-border postcode + exact-town shard routing (`Rue de Rome 16, 8224 Mamer`, `Rue du Château 54, 6922 Berg`). 100% compatible with existing `v3` and `v4` shards; all search and routing improvements take effect immediately without rebuilding.

@@ -5029,12 +5029,13 @@ fn global_official_address_registers_end_to_end() {
         let mut b = Builder::new(cc, tachyon::text::country_langs(cc));
         for spec in &specs {
             if spec.matches_cc(cc) {
-                let info = tachyon::register::read(&spec.path, cc, |s| b.add_register_street(s)).unwrap();
+                let info = tachyon::register::read_into(&spec.path, cc, &mut b).unwrap();
                 if info.numbers > 0 {
                     b.sources.push(info.source_label);
                 }
             }
         }
+        b.finish_registers();
         b.add(&Place {
             osm_type: b'N',
             osm_id: 1,

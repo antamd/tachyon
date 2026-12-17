@@ -44,6 +44,9 @@ pub fn wien_district(postcode: &str) -> Option<&'static str> {
 
 /// Gauss-Krüger on MGI (EPSG:31254 to 31256) to WGS 84.
 pub fn to_wgs84(rw: f64, hw: f64, epsg: u32) -> Option<(f64, f64)> {
+    if !rw.is_finite() || !hw.is_finite() || !(-2_000_000.0..=2_000_000.0).contains(&rw) || !(-5_000_000.0..=5_000_000.0).contains(&hw) {
+        return None;
+    }
     const BESSEL_A: f64 = 6377397.155;
     const BESSEL_F: f64 = 1.0 / 299.1528128;
     const WGS_A: f64 = 6378137.0;
@@ -68,7 +71,7 @@ pub fn to_wgs84(rw: f64, hw: f64, epsg: u32) -> Option<(f64, f64)> {
         xi2 -= b * (2.0 * j * xi).sin() * (2.0 * j * eta).cosh();
         eta2 -= b * (2.0 * j * xi).cos() * (2.0 * j * eta).sinh();
     }
-    let chi = (xi2.sin() / eta2.cosh()).asin();
+    let chi = (xi2.sin() / eta2.cosh()).clamp(-1.0, 1.0).asin();
     let mut lat = chi;
     for (j, d) in delta.iter().enumerate() {
         lat += d * (2.0 * (j + 1) as f64 * chi).sin();
@@ -88,7 +91,11 @@ pub fn to_wgs84(rw: f64, hw: f64, epsg: u32) -> Option<(f64, f64)> {
         let h = p / la.cos() - nw;
         la = zz.atan2(p * (1.0 - e2w * nw / (nw + h)));
     }
-    Some((yy.atan2(xx).to_degrees(), la.to_degrees()))
+    let (out_lon, out_lat) = (yy.atan2(xx).to_degrees(), la.to_degrees());
+    if !out_lon.is_finite() || !out_lat.is_finite() || !(-180.0..=180.0).contains(&out_lon) || !(-90.0..=90.0).contains(&out_lat) {
+        return None;
+    }
+    Some((out_lon, out_lat))
 }
 
 /// One line of the register's CSV files: semicolons, values in quotes.
@@ -112,20 +119,33 @@ fn csv_fields(line: &str) -> Vec<String> {
     out
 }
 fn csv_rows(path: &Path, mut each: impl FnMut(&HashMap<String, usize>, &[String])) -> std::io::Result<usize> {
-    let f = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    use std::io::Read;
+    const MAX_AT_LINE: usize = 1 << 20;
+    let mut f = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     let mut head: HashMap<String, usize> = HashMap::new();
     let mut n = 0;
-    for (i, line) in f.lines().enumerate() {
-        let line = line?;
+    let mut i = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let got = f.by_ref().take((MAX_AT_LINE + 1) as u64).read_line(&mut line)?;
+        if got == 0 {
+            break;
+        }
+        if got > MAX_AT_LINE {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "BEV CSV line exceeds 1 MB"));
+        }
         let fields = csv_fields(&line);
         if i == 0 {
             for (j, h) in fields.iter().enumerate() {
                 head.insert(h.trim_start_matches('\u{feff}').to_string(), j);
             }
+            i += 1;
             continue;
         }
         each(&head, &fields);
         n += 1;
+        i += 1;
     }
     Ok(n)
 }
@@ -185,6 +205,7 @@ pub fn read(dir: &Path, mut each: impl FnMut(RegisterStreet)) -> std::io::Result
         let (Ok(rw), Ok(hw), Ok(epsg)) = (rw.parse::<f64>(), hw.parse::<f64>(), col(h, r, "EPSG").parse::<u32>()) else { return };
         let Some((lon, lat)) = to_wgs84(rw, hw, epsg) else { return };
         let plz = col(h, r, "PLZ").to_string();
+        let Some(number) = house_number(col(h, r, "GNRADRESSE"), col(h, r, "HNR_ADR_ZUSAMMEN")) else { return };
         let s = groups.entry((col(h, r, "SKZ").to_string(), plz.clone())).or_insert_with(|| RegisterStreet {
             names: if full.is_empty() { vec![name.clone()] } else { vec![name.clone(), full.clone()] },
             postcode: plz.clone(),
@@ -199,7 +220,6 @@ pub fn read(dir: &Path, mut each: impl FnMut(RegisterStreet)) -> std::io::Result
             cc: "at".into(),
             numbers: Vec::new(),
         });
-        let number = house_number(col(h, r, "GNRADRESSE"), col(h, r, "HNR_ADR_ZUSAMMEN")).unwrap_or_default();
         s.numbers.push((number, lon, lat));
     })?;
     let mut all: Vec<_> = groups.into_iter().collect();

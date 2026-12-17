@@ -17,20 +17,26 @@ pub struct Rule {
 
 pub fn parse(args: &[String]) -> Result<Vec<Rule>, String> {
     let mut rules: Vec<Rule> = Vec::new();
-    for (i, flag) in args.iter().enumerate() {
+    let mut i = 0;
+    while i < args.len() {
+        let flag = &args[i];
         let allow = match flag.as_str() {
             "--allow-values" => true,
             "--exclude-values" => false,
-            _ => continue,
+            _ => {
+                i += 1;
+                continue;
+            }
         };
         let usage = || format!("{flag} needs <cc>:<key>:<value>:<field>=<file>");
         // Split off the path first: it can contain colons and equals signs.
         let (scope, path) = args.get(i + 1).and_then(|s| s.split_once('=')).ok_or_else(usage)?;
+        i += 2;
         let parts: Vec<_> = scope.split(':').collect();
-        let &[cc, key, value, field] = parts.as_slice() else {
+        let &[cc_raw, key, value, field] = parts.as_slice() else {
             return Err(usage());
         };
-        let cc = cc.to_ascii_lowercase();
+        let cc = cc_raw.to_ascii_lowercase();
         if !super::is_safe_cc(&cc) || key.is_empty() || value.is_empty() || path.is_empty() {
             return Err(usage());
         }
@@ -77,8 +83,21 @@ pub fn keep(rules: &[Rule], p: &Place) -> bool {
         if r.cc != p.cc || r.key != p.key || r.value != p.value {
             continue;
         }
-        let s = (r.read)(p);
-        if (r.allow.is_empty() || r.allow.contains(s)) && !r.exclude.contains(s) {
+        let ok = if r.field == "name" {
+            let primary = p.names.first().map_or("", String::as_str).trim();
+            let is_excluded = |s: &str| {
+                let s = s.trim();
+                !s.is_empty() && r.exclude.contains(s)
+            };
+            let excluded =
+                p.names.iter().any(|n| is_excluded(n)) || is_excluded(&p.name_en) || p.lang_names.iter().any(|(_, n)| is_excluded(n));
+            let allowed = r.allow.is_empty() || r.allow.contains(primary);
+            allowed && !excluded
+        } else {
+            let s = (r.read)(p).trim();
+            (r.allow.is_empty() || r.allow.contains(s)) && !r.exclude.contains(s)
+        };
+        if ok {
             r.kept.fetch_add(1, Ordering::Relaxed);
         } else {
             r.excluded.fetch_add(1, Ordering::Relaxed);

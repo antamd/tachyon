@@ -1004,10 +1004,13 @@ fn issue63_country_postcode_prefix_admin_qual_district_and_cross_border_routing(
         serde_json::from_str(&w.photon_json(&hits, "en")).unwrap()
     };
 
-    // Case 1: LT- / LV- country prefixes on postcodes
+    // Case 1: LT- / LV- country prefixes on postcodes (full address and standalone postcode)
     let v_lt = ask("Vilniaus g. 7, LT-19201 Gelvonų mstl.");
     assert_eq!(v_lt["features"][0]["properties"]["housenumber"].as_str(), Some("7"), "{v_lt}");
     assert_eq!(v_lt["features"][0]["properties"]["city"].as_str(), Some("Gelvonai"), "{v_lt}");
+    let v_lt_pc = ask("LT-19201");
+    assert_eq!(v_lt_pc["features"][0]["properties"]["name"].as_str(), Some("19201"), "{v_lt_pc}");
+    assert_eq!(v_lt_pc["features"][0]["properties"]["osm_value"].as_str(), Some("postcode"), "{v_lt_pc}");
 
     let v_lv = ask("Pils iela 5B, LV-3120 Kandava");
     assert_eq!(v_lv["features"][0]["properties"]["housenumber"].as_str(), Some("5B"), "{v_lv}");
@@ -1139,4 +1142,371 @@ fn slovak_orientation_numbers_find_the_house() {
     // elsewhere the part after the slash is a flat or a stair, not the house
     assert_eq!(number(&at, "Hálova 10, Bratislava"), None);
     assert_eq!(number(&at, "Hálova 12, Bratislava").as_deref(), Some("12/5"));
+}
+
+#[test]
+fn issue64_relaxed_routing_same_region_house_and_ordinal_streets() {
+    let dir = temp_dir("issue64_lt_cases");
+
+    // Create 18 dummy country shards (> REGIONAL_CAP = 16) so relaxed Bloom+postcode routing is exercised
+    for idx in 0..18u8 {
+        let cc = format!("z{}", (b'a' + idx) as char);
+        let mut b = Builder::new(&cc, 0);
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: 900_000 + idx as u64,
+            kind: Kind::Place,
+            names: vec![format!("DummyTown{idx}")],
+            cc: cc.clone(),
+            lon: 1.0 + idx as f64 * 0.1,
+            lat: 45.0,
+            importance: 0.2,
+            key: "place".into(),
+            value: "town".into(),
+            atype: "city".into(),
+            ..Default::default()
+        });
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let mut b_lt = Builder::new("lt", text::LT);
+    // Case 1: Inflected town without LT- ("Braškių g. 22, 54476 Pabiržio k." -> Pabiržis)
+    b_lt.add(&Place {
+        osm_type: b'W',
+        osm_id: 544761,
+        kind: Kind::Street,
+        names: vec!["Braškių g.".into()],
+        postcode: "54476".into(),
+        city: "Pabiržis".into(),
+        cc: "lt".into(),
+        lon: 24.084,
+        lat: 54.994,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_lt.add(&Place {
+        osm_type: b'N',
+        osm_id: 544762,
+        kind: Kind::House,
+        street: "Braškių g.".into(),
+        housenumber: "22".into(),
+        postcode: "54476".into(),
+        city: "Pabiržis".into(),
+        cc: "lt".into(),
+        lon: 24.084,
+        lat: 54.994,
+        ..Default::default()
+    });
+    // Case 2: Same-city/same-region exact house vs houseless street ("Keramikų g. 13, LT-10255 Vilniaus m.")
+    b_lt.add(&Place {
+        osm_type: b'W',
+        osm_id: 102551,
+        kind: Kind::Street,
+        names: vec!["Keramikų g.".into()],
+        postcode: "10255".into(),
+        city: "Vilnius".into(),
+        state: "Vilniaus apskritis".into(),
+        cc: "lt".into(),
+        lon: 25.351,
+        lat: 54.728,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_lt.add(&Place {
+        osm_type: b'N',
+        osm_id: 102552,
+        kind: Kind::House,
+        street: "Keramikų g.".into(),
+        housenumber: "99".into(),
+        postcode: "10255".into(),
+        city: "Vilnius".into(),
+        state: "Vilniaus apskritis".into(),
+        cc: "lt".into(),
+        lon: 25.351,
+        lat: 54.728,
+        ..Default::default()
+    });
+    b_lt.add(&Place {
+        osm_type: b'W',
+        osm_id: 102321,
+        kind: Kind::Street,
+        names: vec!["Keramikų g.".into()],
+        postcode: "10232".into(),
+        city: "Vilnius".into(),
+        state: "Vilniaus apskritis".into(),
+        cc: "lt".into(),
+        lon: 25.349,
+        lat: 54.726,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_lt.add(&Place {
+        osm_type: b'N',
+        osm_id: 102322,
+        kind: Kind::House,
+        street: "Keramikų g.".into(),
+        housenumber: "13".into(),
+        postcode: "10232".into(),
+        city: "Vilnius".into(),
+        state: "Vilniaus apskritis".into(),
+        cc: "lt".into(),
+        lon: 25.349,
+        lat: 54.726,
+        ..Default::default()
+    });
+    // Case 3: Numbered / ordinal streets ("3-ioji g. 5" and "3-oji g. 16")
+    for (id, name, hn_list, pc, city, state) in [
+        (102471, "Kairėnės Sodų g.", &["3"][..], "10247", "Vilnius", "Vilniaus apskritis"),
+        (102472, "Kairėnės Sodų 3-ioji g.", &["3", "5"][..], "10247", "Vilnius", "Vilniaus apskritis"),
+        (792001, "Vyturio Sodų 8-oji g.", &["16"][..], "79200", "Šiauliai", "Šiaulių apskritis"),
+        (792002, "Vyturio Sodų 3-oji g.", &["3", "16"][..], "79200", "Šiauliai", "Šiaulių apskritis"),
+    ] {
+        b_lt.add(&Place {
+            osm_type: b'W',
+            osm_id: id * 10,
+            kind: Kind::Street,
+            names: vec![name.into()],
+            postcode: pc.into(),
+            city: city.into(),
+            state: state.into(),
+            cc: "lt".into(),
+            lon: 25.38,
+            lat: 54.73,
+            importance: 0.2,
+            key: "highway".into(),
+            value: "residential".into(),
+            atype: "street".into(),
+            ..Default::default()
+        });
+        for (j, hn) in hn_list.iter().enumerate() {
+            b_lt.add(&Place {
+                osm_type: b'N',
+                osm_id: id * 10 + 1 + j as u64,
+                kind: Kind::House,
+                street: name.into(),
+                housenumber: (*hn).into(),
+                postcode: pc.into(),
+                city: city.into(),
+                state: state.into(),
+                cc: "lt".into(),
+                lon: 25.38,
+                lat: 54.73,
+                ..Default::default()
+            });
+        }
+    }
+    b_lt.finish(&dir.join("lt.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "en")).unwrap()
+    };
+
+    // Case 1: Without LT- prefix, relaxed Bloom+postcode routing still finds LT and matches inflected town
+    let v1 = ask("Braškių g. 22, 54476 Pabiržio k.");
+    assert_eq!(v1["features"][0]["properties"]["housenumber"].as_str(), Some("22"), "{v1}");
+    assert_eq!(v1["features"][0]["properties"]["city"].as_str(), Some("Pabiržis"), "{v1}");
+
+    // Case 2: Exact house 13 in same city & postal region (10232) beats houseless street in 10255
+    let v2 = ask("Keramikų g. 13, LT-10255 Vilniaus m.");
+    assert_eq!(v2["features"][0]["properties"]["housenumber"].as_str(), Some("13"), "{v2}");
+    assert_eq!(v2["features"][0]["properties"]["postcode"].as_str(), Some("10232"), "{v2}");
+
+    // Case 3: Ordinal streets keep their ordinal number in street matching and pick the real house number
+    let v3a = ask("Kairėnės Sodų 3-ioji g. 5, LT-10247 Vilniaus m.");
+    assert_eq!(v3a["features"][0]["properties"]["street"].as_str(), Some("Kairėnės Sodų 3-ioji g."), "{v3a}");
+    assert_eq!(v3a["features"][0]["properties"]["housenumber"].as_str(), Some("5"), "{v3a}");
+
+    let v3b = ask("Vyturio Sodų 3-oji g. 16, LT-79200 Šiaulių m.");
+    assert_eq!(v3b["features"][0]["properties"]["street"].as_str(), Some("Vyturio Sodų 3-oji g."), "{v3b}");
+    assert_eq!(v3b["features"][0]["properties"]["housenumber"].as_str(), Some("16"), "{v3b}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue66_slovak_orientation_numbers_and_audit_ranking_invariants() {
+    let dir = temp_dir("issue66_and_audit");
+
+    // 1. Slovak shard with conscription/orientation house numbers ("1081/10", "10645/100" alongside "100A")
+    let mut b_sk = Builder::new("sk", text::SK);
+    b_sk.add(&Place {
+        osm_type: b'W',
+        osm_id: 66001,
+        kind: Kind::Street,
+        names: vec!["Hálova".into()],
+        postcode: "851 01".into(),
+        city: "Bratislava".into(),
+        cc: "sk".into(),
+        lon: 17.107,
+        lat: 48.126,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_sk.add(&Place {
+        osm_type: b'N',
+        osm_id: 66002,
+        kind: Kind::House,
+        street: "Hálova".into(),
+        housenumber: "1081/10".into(),
+        postcode: "851 01".into(),
+        city: "Bratislava".into(),
+        cc: "sk".into(),
+        lon: 17.1072,
+        lat: 48.1261,
+        ..Default::default()
+    });
+    b_sk.add(&Place {
+        osm_type: b'W',
+        osm_id: 66003,
+        kind: Kind::Street,
+        names: vec!["Vajnorská".into()],
+        postcode: "831 04".into(),
+        city: "Bratislava".into(),
+        cc: "sk".into(),
+        lon: 17.145,
+        lat: 48.172,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "primary".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    for (oid, hn, lon) in [(66004, "100A", 17.1451), (66005, "10645/100", 17.1460)] {
+        b_sk.add(&Place {
+            osm_type: b'N',
+            osm_id: oid,
+            kind: Kind::House,
+            street: "Vajnorská".into(),
+            housenumber: hn.into(),
+            postcode: "831 04".into(),
+            city: "Bratislava".into(),
+            cc: "sk".into(),
+            lon,
+            lat: 48.172,
+            ..Default::default()
+        });
+    }
+    b_sk.finish(&dir.join("sk.idx"), "test").unwrap();
+
+    // 2. UK shard: exact postcode SW1A 1AA MUST strictly outscore outward-only SW1A 2BB (audit P0 #1)
+    let mut b_gb = Builder::new("gb", text::EN);
+    for (oid, pc, lon) in [(77001, "SW1A 1AA", -0.1419), (77002, "SW1A 2BB", -0.1275)] {
+        b_gb.add(&Place {
+            osm_type: b'W',
+            osm_id: oid,
+            kind: Kind::Street,
+            names: vec!["King Street".into()],
+            postcode: pc.into(),
+            city: "London".into(),
+            cc: "gb".into(),
+            lon,
+            lat: 51.501,
+            importance: 0.25,
+            key: "highway".into(),
+            value: "residential".into(),
+            atype: "street".into(),
+            ..Default::default()
+        });
+        b_gb.add(&Place {
+            osm_type: b'N',
+            osm_id: oid + 100,
+            kind: Kind::House,
+            street: "King Street".into(),
+            housenumber: "10".into(),
+            postcode: pc.into(),
+            city: "London".into(),
+            cc: "gb".into(),
+            lon,
+            lat: 51.501,
+            ..Default::default()
+        });
+    }
+    b_gb.finish(&dir.join("gb.idx"), "test").unwrap();
+
+    // 3. Polish shard: standalone hyphenated country-prefixed postcode PL-00-001 (audit P1 #3)
+    let mut b_pl = Builder::new("pl", text::PL);
+    b_pl.add(&Place {
+        osm_type: b'R',
+        osm_id: 88001,
+        kind: Kind::Poi,
+        names: vec!["00-001".into()],
+        city: "Warszawa".into(),
+        cc: "pl".into(),
+        lon: 21.012,
+        lat: 52.230,
+        importance: 0.20,
+        key: "place".into(),
+        value: "postcode".into(),
+        atype: "other".into(),
+        ..Default::default()
+    });
+    b_pl.finish(&dir.join("pl.idx"), "test").unwrap();
+
+    // 4. Belgian bilingual shard (NL|FR): "Place Flagey" indexed as "pl", queried as "Pl. Flagey" (audit P1 #9)
+    let mut b_be = Builder::new("be", text::NL | text::FR);
+    b_be.add(&Place {
+        osm_type: b'W',
+        osm_id: 99001,
+        kind: Kind::Street,
+        names: vec!["Place Flagey".into()],
+        postcode: "1050".into(),
+        city: "Bruxelles".into(),
+        cc: "be".into(),
+        lon: 4.372,
+        lat: 48.827,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        atype: "street".into(),
+        ..Default::default()
+    });
+    b_be.finish(&dir.join("be.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "en")).unwrap()
+    };
+
+    // Issue #66: orientation number after slash matches, beating partial prefix 100A
+    let sk1 = ask("Hálova 10, Bratislava");
+    assert_eq!(sk1["features"][0]["properties"]["housenumber"].as_str(), Some("1081/10"), "{sk1}");
+    let sk2 = ask("Vajnorská 100 Bratislava");
+    assert_eq!(sk2["features"][0]["properties"]["housenumber"].as_str(), Some("10645/100"), "{sk2}");
+    let sk3 = ask("Vajnorská 100A Bratislava");
+    assert_eq!(sk3["features"][0]["properties"]["housenumber"].as_str(), Some("100A"), "{sk3}");
+
+    // Audit P0 #1: exact UK postcode strictly beats wrong same-outward postcode
+    let gb1 = ask("10 King Street, SW1A 1AA London");
+    assert_eq!(gb1["features"][0]["properties"]["postcode"].as_str(), Some("SW1A 1AA"), "{gb1}");
+    let gb2 = ask("10 King Street, SW1A 2BB London");
+    assert_eq!(gb2["features"][0]["properties"]["postcode"].as_str(), Some("SW1A 2BB"), "{gb2}");
+
+    // Audit P1 #2: punctuation-only query returns empty without fan-out
+    let empty_q = ask("---");
+    assert_eq!(empty_q["features"].as_array().unwrap().len(), 0);
+
+    // Audit P1 #3: standalone hyphenated country-prefixed postcode PL-00-001
+    let pl1 = ask("PL-00-001");
+    assert_eq!(pl1["features"][0]["properties"]["name"].as_str(), Some("00-001"), "{pl1}");
+
+    // Audit P1 #9: bilingual BE "Pl. Flagey" matches "Place Flagey"
+    let be1 = ask("Pl. Flagey, Bruxelles");
+    assert_eq!(be1["features"][0]["properties"]["name"].as_str(), Some("Place Flagey"), "{be1}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

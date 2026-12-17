@@ -8,7 +8,7 @@ Tachyon compiles one read-only `.idx` shard per country (plus an optional `world
 | --- | --- | --- | --- | --- |
 | **Photon JSON dump** (`--dump`) | Planet or country builds with Wikipedia importance | Planet: ~7 min on 32 threads (multi-frame input), ~31 GB RAM | Best (includes Nominatim address hierarchy + Wikipedia importance) | Weekly GraphHopper dump |
 | **Raw `.osm.pbf`** (`--pbf`) | Independent builds straight from OSM extracts | Country: seconds to minutes | Good (tag-based importance; no Wikipedia link counts) | Geofabrik or OSM planet `.pbf` |
-| **Address register** (`--register-at`) | Maximum house-number completeness (Austria) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open BEV CSV download (CC BY 4.0) |
+| **Address registers** (`--register`, `--register-dir`, `--register-at`) | Maximum house-number completeness (`at`, `be`, `ch`, `cz`, `fr`, `lu`, plus custom CSV/NDJSON/Overture) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open national portals (`scripts/fetch-registers.sh`) |
 | **CSV/TSV table** (`--txt`) | Your own place or address table, or any register already exported as delimited text | 1M rows: ~4 s, ~0.5 GB RAM (release) | As good as the table (importance from a column) | None |
 
 ## OpenStreetMap through a Photon dump
@@ -80,10 +80,15 @@ is not linked to its boundary. [docs/benchmark.md](benchmark.md) has the measure
 OpenStreetMap does not have every house number. Where a country publishes its address register under an open
 licence, Tachyon can read it and put its numbers first.
 
-| Country | Register | Licence | State |
+| Country | Register | Licence | Flag |
 | --- | --- | --- | --- |
-| Austria | [BEV Adressregister](https://www.bev.gv.at) | CC BY 4.0 | built in: `--register-at <dir>` |
-| others | [OpenAddresses](https://openaddresses.io) collects registers source by source | differs per source | planned, one source at a time |
+| Austria | [BEV Adressregister](https://www.bev.gv.at) | CC BY 4.0 | `--register-at <dir>` or `--register-dir <dir>` |
+| Belgium | [BOSA BeST Address](https://opendata.bosa.be) | Open Data / CC0 | `--register be:<path>` or `--register-dir <dir>` |
+| Switzerland | [swisstopo Gebaeudeadressverzeichnis](https://www.swisstopo.admin.ch) | Open Data | `--register ch:<path>` or `--register-dir <dir>` |
+| Czechia | [CUZK RUIAN](https://vdp.cuzk.cz) | Open Data | `--register cz:<path>` or `--register-dir <dir>` |
+| France | [IGN/Etalab BAN](https://adresse.data.gouv.fr) | Licence Ouverte 2.0 | `--register fr:<path>` or `--register-dir <dir>` |
+| Luxembourg | [ACT BD-Adresses (CACLR)](https://data.public.lu) | CC0 | `--register lu:<path>` or `--register-dir <dir>` |
+| Others | Open CSV/TSV/GeoJSON/Overture exports | Per-source open licence | `--register <cc>:<path>` (see [docs/registers.md](registers.md)) |
 
 A register street becomes an entry with all its house numbers. OpenStreetMap then adds the street's names as
 written on the map, its importance, and the numbers the register writes differently ("12-16" where the register

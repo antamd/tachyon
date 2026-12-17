@@ -245,6 +245,7 @@ pub struct BitWriter {
 impl BitWriter {
     #[inline]
     pub fn push(&mut self, v: u32, bits: u8) {
+        assert!(bits <= 32, "bit width {bits} exceeds 32");
         assert!(v as u64 <= mask(bits) as u64, "{v} does not fit in {bits} bits");
         self.acc |= (v as u64) << self.n;
         self.n += bits as u32;
@@ -312,16 +313,18 @@ pub fn put_signed(v: i64, out: &mut Vec<u8>) {
 fn get_slow(b: &[u8], pos: &mut usize) -> u64 {
     let mut v = 0u64;
     let mut shift = 0u32;
-    while *pos < b.len() {
+    let mut n = 0usize;
+    while *pos < b.len() && n < 10 {
         let x = b[*pos];
         *pos += 1;
+        n += 1;
         if shift < 64 {
             v |= ((x & 0x7f) as u64) << shift;
         }
         if x < 0x80 {
             return v;
         }
-        shift += 7;
+        shift = shift.saturating_add(7);
     }
     v
 }
@@ -702,6 +705,9 @@ impl<'a> Fc<'a> {
         }
         let b = lo - 1;
         let start = (b * FC_BLOCK) as u32;
+        if start >= self.len {
+            return None;
+        }
         let end = self.len.min(((b + 1) * FC_BLOCK) as u32);
         let &off = self.blocks.get(b)?;
         let mut p = off as usize;
@@ -782,6 +788,9 @@ impl<'a> Fc<'a> {
         }
         let b = lo - 1;
         let start = (b * FC_BLOCK) as u32;
+        if start >= self.len {
+            return self.len;
+        }
         let end = self.len.min(((b + 1) * FC_BLOCK) as u32);
         let Some(&off) = self.blocks.get(b) else { return end };
         let mut p = off as usize;
@@ -936,12 +945,12 @@ pub struct Ent<'a> {
 #[inline]
 fn get_ext(b: &[u8], p: &mut usize, x: i32, y: i32) -> [i32; 4] {
     let v = get(b, p);
-    let w = x - (v >> 1) as i32;
+    let w = x.wrapping_sub((v >> 1) as i32);
     let (mut n, mut ea, mut s) = (y, x, y);
     if v & 1 != 0 {
-        n += get(b, p) as i32;
-        ea += get(b, p) as i32;
-        s -= get(b, p) as i32;
+        n = n.wrapping_add(get(b, p) as i32);
+        ea = ea.wrapping_add(get(b, p) as i32);
+        s = s.wrapping_sub(get(b, p) as i32);
     }
     [w, n, ea, s]
 }
@@ -1149,12 +1158,26 @@ pub const LEVEL1: [Sec; 18] = [
     Sec::NumOsmData,
 ];
 
-fn cast<T>(b: &[u8]) -> &[T] {
-    // SAFETY: Caller only passes primitive/POD integer/array types `T` whose bit patterns are valid for any bytes;
-    // alignment is verified immediately below.
-    let (a, mid, _) = unsafe { b.align_to::<T>() };
-    assert!(a.is_empty(), "section not aligned");
+/// Marker trait for primitive little-endian POD integer types safe to reinterpret from aligned byte slices.
+/// # Safety
+/// Every bit pattern must be valid for `Self` and `Self` must have no padding or interior mutability.
+unsafe trait Pod: Copy {}
+// SAFETY: Primitive integers have no invalid bit patterns, padding, or interior mutability.
+unsafe impl Pod for u8 {}
+// SAFETY: Primitive integers have no invalid bit patterns, padding, or interior mutability.
+unsafe impl Pod for u32 {}
+// SAFETY: Primitive integers have no invalid bit patterns, padding, or interior mutability.
+unsafe impl Pod for u64 {}
+
+fn cast<T: Pod>(b: &[u8]) -> &[T] {
+    // SAFETY: `T: Pod` guarantees every bit pattern is valid; alignment and trailing bytes are verified below.
+    let (a, mid, c) = unsafe { b.align_to::<T>() };
+    assert!(a.is_empty() && c.is_empty(), "section not aligned");
     mid
+}
+
+fn is_valid_cc(cc: &str) -> bool {
+    cc.is_empty() || (cc.len() <= 16 && cc.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
 }
 
 /// Stable on-disk identity of a shard file across Unix and Windows for zero-copy reload reuse.
@@ -1182,25 +1205,30 @@ impl Shard {
             return Err("shard files are little-endian".into());
         }
         let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let ident = {
+        let mut ident = {
             let m = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
             file_ident(path, &m)
         };
         // SAFETY: Shard files are immutable read-only index files; callers follow the documented shard threat model.
         let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: {e}", path.display()))?;
+        ident.2 = map.len() as u64;
         if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_V3 && &map[..8] != MAGIC_LEGACY) {
             return Err(format!("{}: not a shard of this version", path.display()));
         }
         let v4 = &map[..8] == MAGIC;
-        let n = u64::from_le_bytes(map[8..16].try_into().expect("8-byte header count")) as usize;
+        let n = usize::try_from(u64::from_le_bytes(map[8..16].try_into().expect("8-byte header count")))
+            .map_err(|_| format!("{}: invalid section count", path.display()))?;
         if n > 256 || map.len() < 16 + n * 24 {
             return Err(format!("{}: truncated section table", path.display()));
         }
         let mut sec = [(0usize, 0usize); N_SEC];
         for i in 0..n {
             let at = 16 + i * 24;
-            let f = |k: usize| u64::from_le_bytes(map[at + k * 8..at + k * 8 + 8].try_into().expect("8-byte section field")) as usize;
-            let (id, off, len) = (f(0), f(1), f(2));
+            let f = |k: usize| {
+                usize::try_from(u64::from_le_bytes(map[at + k * 8..at + k * 8 + 8].try_into().expect("8-byte section field")))
+                    .map_err(|_| format!("{}: section field overflows usize", path.display()))
+            };
+            let (id, off, len) = (f(0)?, f(1)?, f(2)?);
             if !off.checked_add(len).is_some_and(|end| end <= map.len()) {
                 return Err(format!("{}: a section lies outside the file", path.display()));
             }
@@ -1248,6 +1276,9 @@ impl Shard {
         }
         let (o, l) = sec[Sec::Meta as usize];
         let mut meta: Meta = serde_json::from_slice(&map[o..o + l]).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !is_valid_cc(&meta.cc) {
+            return Err(format!("{}: invalid shard country code", path.display()));
+        }
         if meta.synonyms.len() > crate::text::MAX_SYNONYMS {
             return Err(format!("{}: too many custom synonyms ({})", path.display(), meta.synonyms.len()));
         }
@@ -1255,7 +1286,9 @@ impl Shard {
             meta.synonyms.sort_by(|a, b| a.0.cmp(&b.0));
             meta.synonyms.dedup_by(|a, b| a.0 == b.0);
         }
-        let (n_ents, n_words) = (meta.entries as u32, meta.words as u32);
+        let n_ents = u32::try_from(meta.entries).map_err(|_| format!("{}: meta.entries overflows u32", path.display()))?;
+        let n_words = u32::try_from(meta.words).map_err(|_| format!("{}: meta.words overflows u32", path.display()))?;
+        let _n_strs = u32::try_from(meta.strings).map_err(|_| format!("{}: meta.strings overflows u32", path.display()))?;
         if v4 && !(V4_REV_MIN..=V4_REV).contains(&meta.rev) {
             return Err(format!(
                 "{}: a format 4 shard of layout revision {}, this version reads revisions {V4_REV_MIN} to {V4_REV}: build it again",
@@ -1305,6 +1338,18 @@ impl Shard {
         check_u32("ClsOff", Sec::ClsOff, Sec::ClsData, 0)?;
         check_u32("StrBlocks", Sec::StrBlocks, Sec::StrData, 0)?;
         check_u32("DictBlocks", Sec::DictBlocks, Sec::DictData, 0)?;
+        let n_strs = self.meta.strings as usize;
+        if cast::<u32>(self.s(Sec::DictBlocks)).len() > nw.div_ceil(FC_BLOCK) {
+            return Err(format!("{}: DictBlocks exceeds meta.words", path.display()));
+        }
+        if cast::<u32>(self.s(Sec::StrBlocks)).len() > n_strs.div_ceil(FC_BLOCK) {
+            return Err(format!("{}: StrBlocks exceeds meta.strings", path.display()));
+        }
+        let pfx_n = self.s(Sec::PfxKeys).len() / PFX_KEY;
+        let pfx_ids_len = cast::<u32>(self.s(Sec::PfxIds)).len();
+        if pfx_n.checked_mul(PFX_TOP).is_none_or(|need| pfx_ids_len < need) {
+            return Err(format!("{}: PfxIds shorter than PfxKeys", path.display()));
+        }
         let n_grid = cast::<u32>(self.s(Sec::GridKeys)).len();
         check_u32("GridOff", Sec::GridOff, Sec::GridData, if n_grid > 0 { n_grid + 1 } else { 0 })?;
         let check_u64 = |name: &str, off_sec: Sec, data_sec: Sec, need: usize, tail: u64| -> Result<(), String> {
@@ -1326,11 +1371,19 @@ impl Shard {
             let need = ne.div_ceil(HOT_BLOCK);
             check_u64("EntHotOff", Sec::EntHotOff, Sec::EntHot, need, 0)?;
             check_u64("EntColdOff", Sec::EntColdOff, Sec::EntCold, need, 0)?;
+            if cast::<u64>(self.s(Sec::EntHotOff)).len() != need || cast::<u64>(self.s(Sec::EntColdOff)).len() != need {
+                return Err(format!("{}: EntHotOff/EntColdOff length mismatch ({need})", path.display()));
+            }
             // (every block's rows lie inside the section, with eight more bytes for the last field's load)
             let hot_len = self.s(Sec::EntHot).len();
             for (blk, &at) in cast::<u64>(self.s(Sec::EntHotOff)).iter().take(need).enumerate() {
                 let rows = (ne - blk * HOT_BLOCK).min(HOT_BLOCK);
-                if at as usize + self.hot.rows_len(rows) + 8 > hot_len {
+                let ok = usize::try_from(at)
+                    .ok()
+                    .and_then(|base| base.checked_add(self.hot.rows_len(rows)))
+                    .and_then(|end| end.checked_add(8))
+                    .is_some_and(|end| end <= hot_len);
+                if !ok {
                     return Err(format!("{}: EntHot truncated in block {blk}", path.display()));
                 }
             }
@@ -1454,7 +1507,11 @@ impl Shard {
     /// How many bytes the list of a place tuple's entries takes.
     pub fn adm_member_bytes(&self, adm: u32) -> usize {
         let off: &[u32] = cast(self.s(Sec::AdmMemOff));
-        (off[adm as usize + 1] - off[adm as usize]) as usize
+        let i = adm as usize;
+        match (off.get(i), off.get(i + 1)) {
+            (Some(&a), Some(&b)) => b.saturating_sub(a) as usize,
+            _ => 0,
+        }
     }
     /// Hoisted `(adm_mem_off, adm_mem_data)` slices for fast place-member walks in `search::gather`.
     #[inline]
@@ -1464,10 +1521,12 @@ impl Shard {
     /// Walks the entries that lie in a place tuple using pre-fetched slices.
     #[inline]
     pub fn walk_adm_members_raw(off: &[u32], data: &[u8], adm: u32, mut each: impl FnMut(u32)) {
-        let b = &data[off[adm as usize] as usize..off[adm as usize + 1] as usize];
+        let i = adm as usize;
+        let (Some(&a), Some(&b_end)) = (off.get(i), off.get(i + 1)) else { return };
+        let Some(b) = data.get(a as usize..b_end as usize) else { return };
         let (mut p, mut id) = (0, 0u32);
         while p < b.len() {
-            id += get(b, &mut p) as u32;
+            id = id.wrapping_add(get(b, &mut p) as u32);
             each(id);
         }
     }
@@ -1487,7 +1546,9 @@ impl Shard {
     /// Walks word `w`'s postings using pre-fetched slices without repeated section lookups.
     #[inline(always)]
     pub fn walk_postings_raw(off: &[u32], data: &[u8], w: u32, mut each: impl FnMut(u32) -> bool) -> bool {
-        let b = &data[off[w as usize] as usize..off[w as usize + 1] as usize];
+        let i = w as usize;
+        let (Some(&a), Some(&b_end)) = (off.get(i), off.get(i + 1)) else { return true };
+        let Some(b) = data.get(a as usize..b_end as usize) else { return true };
         if b.is_empty() {
             return true;
         }
@@ -1495,7 +1556,10 @@ impl Shard {
         let left = get(b, &mut pos) as u32;
         let mut last = 0u32;
         for _ in 0..left {
-            last += get(b, &mut pos) as u32;
+            if pos >= b.len() {
+                break;
+            }
+            last = last.wrapping_add(get(b, &mut pos) as u32);
             if !each(last) {
                 return false;
             }
@@ -1504,15 +1568,25 @@ impl Shard {
     }
     /// How many bytes the posting lists of the words [lo, hi) take: a quick measure of how common they are.
     pub fn post_bytes(&self, lo: u32, hi: u32) -> usize {
+        if lo >= hi {
+            return 0;
+        }
         let o = self.post_off();
-        (o[hi as usize] - o[lo as usize]) as usize
+        match (o.get(lo as usize), o.get(hi as usize)) {
+            (Some(&a), Some(&b)) => b.saturating_sub(a) as usize,
+            _ => 0,
+        }
     }
     /// The entries that carry this word, most important first.
     pub fn postings(&self, w: u32) -> Postings<'_> {
         let o = self.post_off();
-        let b = &self.s(Sec::PostData)[o[w as usize] as usize..o[w as usize + 1] as usize];
+        let i = w as usize;
+        let b = match (o.get(i), o.get(i + 1)) {
+            (Some(&a), Some(&b_end)) => self.s(Sec::PostData).get(a as usize..b_end as usize).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut pos = 0;
-        let left = if b.is_empty() { 0 } else { get(b, &mut pos) as u32 };
+        let left = if b.is_empty() { 0 } else { (get(b, &mut pos) as usize).min(b.len().saturating_sub(pos)) as u32 };
         Postings { b, pos, left, last: 0 }
     }
     /// Entry `id` with every field.
@@ -1562,19 +1636,31 @@ impl Shard {
     /// cold record in v4 (avoiding full entry/token/cold decoding during hit deduplication).
     #[inline]
     pub fn ent_name(&self, id: u32) -> u32 {
+        if id >= self.n_ents {
+            return NONE;
+        }
         if !self.v4 {
             return self.ent(id).name;
         }
         let hot_offs: &[u64] = cast(self.s(Sec::EntHotOff));
         let hot_data = self.s(Sec::EntHot);
         let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
+        let Some(&base_u64) = hot_offs.get(blk) else { return NONE };
+        let Ok(base) = usize::try_from(base_u64) else { return NONE };
         let l = &self.hot;
-        let base = hot_offs[blk] as usize;
         let bit = idx * l.row + l.at[hf::COLD_AT] as usize;
-        let cold_rel = (load(&hot_data[base..], bit) as u32 & l.mask[hf::COLD_AT]) as usize;
+        let Some(blk_data) = hot_data.get(base..) else { return NONE };
+        if (bit >> 3).saturating_add(8) > blk_data.len() {
+            return NONE;
+        }
+        let cold_rel = (load(blk_data, bit) as u32 & l.mask[hf::COLD_AT]) as usize;
         let cold_offs: &[u64] = cast(self.s(Sec::EntColdOff));
         let cold_data = self.s(Sec::EntCold);
-        let mut p = cold_offs[blk] as usize + cold_rel;
+        let Some(&cbase_u64) = cold_offs.get(blk) else { return NONE };
+        let Some(mut p) = usize::try_from(cbase_u64).ok().and_then(|cbase| cbase.checked_add(cold_rel)) else { return NONE };
+        if p >= cold_data.len() {
+            return NONE;
+        }
         get(cold_data, &mut p) as u32
     }
     /// Decodes entry `id` reusing `cursor` across ascending `id`s (e.g. inside one grid cell). In a v4 shard
@@ -1605,9 +1691,16 @@ impl Shard {
             return;
         }
         e.cold = true;
+        if e.id >= self.n_ents {
+            return;
+        }
         let offs: &[u64] = cast(self.s(Sec::EntColdOff));
         let b = self.s(Sec::EntCold);
-        let mut p = offs[e.id as usize / HOT_BLOCK] as usize + e.cold_rel as usize;
+        let Some(&cbase) = offs.get(e.id as usize / HOT_BLOCK) else { return };
+        let Some(mut p) = usize::try_from(cbase).ok().and_then(|c| c.checked_add(e.cold_rel as usize)) else { return };
+        if p >= b.len() {
+            return;
+        }
         let flags = e.flags;
         e.name = get(b, &mut p) as u32;
         if e.has_pc {
@@ -1689,22 +1782,51 @@ impl Shard {
     }
     #[inline]
     fn ent_raw(&self, id: u32, out_toks: Option<&mut [u32; 96]>, cursor: &mut (usize, usize, usize)) -> (Ent<'_>, usize) {
+        let empty = || {
+            (
+                Ent {
+                    name: NONE,
+                    adm: NONE,
+                    postcode: NONE,
+                    name_en: NONE,
+                    street: NONE,
+                    hnr: NONE,
+                    cold: true,
+                    id,
+                    num_osm_off: NONE_OFF,
+                    ..Default::default()
+                },
+                0,
+            )
+        };
+        if id >= self.n_ents {
+            return empty();
+        }
         let blocks: &[u64] = cast(self.s(Sec::EntBlocks));
         let data = self.s(Sec::EntData);
         let blk = id as usize / ENT_BLOCK;
         let idx = id as usize % ENT_BLOCK;
-        let (mut cur_idx, mut p) = if cursor.0 == blk && cursor.1 <= idx { (cursor.1, cursor.2) } else { (0, blocks[blk] as usize) };
+        let Some(&blk_off) = blocks.get(blk) else { return empty() };
+        let Ok(blk_base) = usize::try_from(blk_off) else { return empty() };
+        let (mut cur_idx, mut p) = if cursor.0 == blk && cursor.1 <= idx { (cursor.1, cursor.2) } else { (0, blk_base) };
         while cur_idx < idx {
+            if p >= data.len() {
+                return empty();
+            }
             let n = get(data, &mut p) as usize;
-            p += n;
+            let Some(next) = p.checked_add(n).filter(|&end| end <= data.len()) else { return empty() };
+            p = next;
             cur_idx += 1;
         }
+        if p >= data.len() {
+            return empty();
+        }
         let n = get(data, &mut p) as usize;
-        let next_p = p + n;
+        let Some(next_p) = p.checked_add(n).filter(|&end| end <= data.len()) else { return empty() };
         *cursor = (blk, idx + 1, next_p);
-        // read in the section, not a record slice, so `get` has eight bytes at a record's end
-        let b = data;
-        let flags = b[p];
+        // read in the section, bounded by `next_p` so a malformed v3 record never panics
+        let b = &data[..next_p];
+        let Some(&flags) = b.get(p) else { return empty() };
         p += 1;
         let mut e =
             Ent { kind: flags & 3, joined: flags & F_JOINED != 0, flags, cold: true, id, num_osm_off: NONE_OFF, ..Default::default() };
@@ -1713,21 +1835,23 @@ impl Shard {
         e.adm = (get(b, &mut p) as u32).wrapping_sub(1);
         e.postcode = (get(b, &mut p) as u32).wrapping_sub(1);
         e.has_pc = e.postcode != NONE;
-        e.x = get(b, &mut p) as i32 + self.meta.origin[0];
-        e.y = get(b, &mut p) as i32 + self.meta.origin[1];
-        e.imp = b[p];
-        e.rank = b[p + 1];
+        e.x = (get(b, &mut p) as i32).wrapping_add(self.meta.origin[0]);
+        e.y = (get(b, &mut p) as i32).wrapping_add(self.meta.origin[1]);
+        let Some(ir) = b.get(p..p + 2) else { return empty() };
+        e.imp = ir[0];
+        e.rank = ir[1];
         p += 2;
         if flags & F_OSM != 0 {
-            e.osm_type = b[p];
+            let Some(&ot) = b.get(p) else { return empty() };
+            e.osm_type = ot;
             p += 1;
             e.osm_id = get(b, &mut p);
         }
         if flags & F_EXT != 0 {
-            let w = e.x - get(b, &mut p) as i32;
-            let n = e.y + get(b, &mut p) as i32;
-            let ea = e.x + get(b, &mut p) as i32;
-            let s = e.y - get(b, &mut p) as i32;
+            let w = e.x.wrapping_sub(get(b, &mut p) as i32);
+            let n = e.y.wrapping_add(get(b, &mut p) as i32);
+            let ea = e.x.wrapping_add(get(b, &mut p) as i32);
+            let s = e.y.wrapping_sub(get(b, &mut p) as i32);
             e.ext = Some([w, n, ea, s]);
         }
         e.name_en = if flags & F_EN != 0 { get(b, &mut p) as u32 } else { NONE };
@@ -1738,16 +1862,20 @@ impl Shard {
             e.street = NONE;
             e.hnr = NONE;
         }
-        e.nw = b[p];
-        e.nn = b[p + 1];
-        e.nx = b[p + 2];
-        e.nc = b[p + 3];
+        let Some(cnts) = b.get(p..p + 4) else { return empty() };
+        e.nw = cnts[0];
+        e.nn = cnts[1];
+        e.nx = cnts[2];
+        e.nc = cnts[3];
         p += 4;
         let start = p;
         let total = e.nn as usize + e.nx as usize + e.nc as usize;
         let mut ntok = 0usize;
         if let Some(out) = out_toks {
             for k in 0..total {
+                if p >= b.len() {
+                    break;
+                }
                 let t = get(b, &mut p) as u32;
                 if let Some(slot) = out.get_mut(k) {
                     *slot = t;
@@ -1756,25 +1884,35 @@ impl Shard {
             }
         } else {
             for _ in 0..total {
+                if p >= b.len() {
+                    break;
+                }
                 get(b, &mut p);
             }
         }
         e.toks = &b[start..p];
-        if flags & F_NUM != 0 {
+        if flags & F_NUM != 0 && p < b.len() {
             e.num_off = get(b, &mut p);
             e.nnum = get(b, &mut p) as u32;
         }
-        assert!(p <= next_p, "an entry is longer than its record");
         (e, ntok)
     }
     pub fn adm(&self, id: u32) -> Adm<'_> {
         let off: &[u32] = cast(self.s(Sec::AdmOff));
-        let b = &self.s(Sec::AdmData)[off[id as usize] as usize..off[id as usize + 1] as usize];
+        let i = id as usize;
+        let b = match (off.get(i), off.get(i + 1)) {
+            (Some(&a), Some(&b_end)) => self.s(Sec::AdmData).get(a as usize..b_end as usize).unwrap_or(&[]),
+            _ => &[],
+        };
+        if b.is_empty() {
+            return Adm { city: NONE, district: NONE, county: NONE, state: NONE, cc: NONE, locality: NONE, near: &[], far: &[] };
+        }
         let mut p = 0;
         let mut f = || (get(b, &mut p) as u32).wrapping_sub(1);
         let (city, district, county, state, cc, locality) = (f(), f(), f(), f(), f(), f());
         let n = get(b, &mut p) as usize;
-        Adm { city, district, county, state, cc, locality, near: &b[p..p + n], far: &b[p + n..] }
+        let split = p.saturating_add(n).min(b.len());
+        Adm { city, district, county, state, cc, locality, near: &b[p..split], far: &b[split..] }
     }
     pub fn n_classes(&self) -> usize {
         cast::<u32>(self.s(Sec::ClsOff)).len().saturating_sub(1)
@@ -1795,7 +1933,14 @@ impl Shard {
     }
     pub fn class(&self, id: u32) -> Class<'_> {
         let off: &[u32] = cast(self.s(Sec::ClsOff));
-        let b = &self.s(Sec::ClsData)[off[id as usize] as usize..off[id as usize + 1] as usize];
+        let i = id as usize;
+        let b = match (off.get(i), off.get(i + 1)) {
+            (Some(&a), Some(&b_end)) => self.s(Sec::ClsData).get(a as usize..b_end as usize).unwrap_or(&[]),
+            _ => &[],
+        };
+        if b.is_empty() {
+            return Class { key: NONE, value: NONE, words: &[] };
+        }
         let mut p = 0;
         let key = get(b, &mut p) as u32;
         let value = get(b, &mut p) as u32;
@@ -1815,6 +1960,9 @@ impl Shard {
         let mut p = 0;
         let (mut n, mut x, mut y) = (0u32, e.x, e.y);
         for i in 0..e.nnum {
+            if p >= b.len() {
+                return;
+            }
             let v = get(b, &mut p);
             let mut rest = "";
             if v & 1 != 0 {
@@ -1827,11 +1975,11 @@ impl Shard {
             let num = if v & 2 != 0 {
                 u32::MAX
             } else {
-                n += (v >> 2) as u32;
+                n = n.wrapping_add((v >> 2) as u32);
                 n
             };
-            x += get_signed(b, &mut p) as i32;
-            y += get_signed(b, &mut p) as i32;
+            x = x.wrapping_add(get_signed(b, &mut p) as i32);
+            y = y.wrapping_add(get_signed(b, &mut p) as i32);
             if !each(i, Num { n: num, rest, x, y }) {
                 return;
             }
@@ -1851,6 +1999,9 @@ impl Shard {
         let mut p = 0;
         let (mut x, mut y) = (e.x, e.y);
         for i in 0..e.nnum {
+            if p >= b.len() {
+                return;
+            }
             let v = get(b, &mut p);
             if v & 1 != 0 {
                 let Some(&len) = b.get(p) else { return };
@@ -1860,8 +2011,8 @@ impl Shard {
                 }
                 p = next;
             }
-            x += get_signed(b, &mut p) as i32;
-            y += get_signed(b, &mut p) as i32;
+            x = x.wrapping_add(get_signed(b, &mut p) as i32);
+            y = y.wrapping_add(get_signed(b, &mut p) as i32);
             each(i, x, y);
         }
     }
@@ -1970,7 +2121,10 @@ impl Shard {
             if (x >> 32) as u32 != hash {
                 break;
             }
-            each(*x as u32);
+            let id = *x as u32;
+            if id < self.n_words {
+                each(id);
+            }
         }
     }
     /// The most important entries of the words that begin with `p`, when `p` is common enough to have them.
@@ -1993,7 +2147,7 @@ impl Shard {
         }
         if lo < n && keys[lo * PFX_KEY..(lo + 1) * PFX_KEY] == key[..] {
             let ids: &[u32] = cast(self.s(Sec::PfxIds));
-            let s = &ids[lo * PFX_TOP..(lo + 1) * PFX_TOP];
+            let s = ids.get(lo * PFX_TOP..(lo + 1) * PFX_TOP)?;
             let n = s.iter().position(|&x| x == NONE).unwrap_or(PFX_TOP);
             return Some(&s[..n]);
         }
@@ -2123,6 +2277,9 @@ impl Shard {
     }
     /// Whether the shard has anything in the one-degree cell around a point.
     pub fn covers(&self, lon: f64, lat: f64) -> bool {
+        if !lon.is_finite() || !lat.is_finite() {
+            return false;
+        }
         let c = self.s(Sec::Cover);
         let (x, y) = ((lon + 180.0).floor() as i32, (lat + 90.0).floor() as i32);
         if !(0..360).contains(&x) || !(0..180).contains(&y) || c.len() < 360 * 180 / 8 {
@@ -2146,9 +2303,26 @@ impl<'a> HotView<'a> {
     /// A v4 entry's hot row and its words: found by position, every field one load, shift and mask.
     #[inline(always)]
     pub fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'a>, usize) {
+        if id as usize >= self.n_ents {
+            return (
+                Ent {
+                    name: NONE,
+                    adm: NONE,
+                    postcode: NONE,
+                    name_en: NONE,
+                    street: NONE,
+                    hnr: NONE,
+                    cold: true,
+                    id,
+                    num_osm_off: NONE_OFF,
+                    ..Default::default()
+                },
+                0,
+            );
+        }
         let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
         let base = self.offs[blk] as usize;
-        let rows = (self.n_ents - blk * HOT_BLOCK).min(HOT_BLOCK);
+        let rows = self.n_ents.saturating_sub(blk * HOT_BLOCK).min(HOT_BLOCK);
         let l = &self.l;
         let blk_data = &self.data[base..];
         let row = idx * l.row;
@@ -2171,8 +2345,8 @@ impl<'a> HotView<'a> {
             nc: h(hf::NC) as u8,
             class: f(hf::CLASS),
             adm: f(hf::ADM).wrapping_sub(1),
-            x: f(hf::X) as i32 + self.origin[0],
-            y: f(hf::Y) as i32 + self.origin[1],
+            x: (f(hf::X) as i32).wrapping_add(self.origin[0]),
+            y: (f(hf::Y) as i32).wrapping_add(self.origin[1]),
             name_en: NONE,
             postcode: NONE,
             street: NONE,
@@ -2237,11 +2411,11 @@ impl<'a> HotView<'a> {
                 unsafe { _mm_prefetch(self.offs.as_ptr().add(fblk) as *const i8, _MM_HINT_T0) };
             }
             let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
-            if nblk < self.offs.len() {
+            if (near_id as usize) < self.n_ents && nblk < self.offs.len() {
                 let base = self.offs[nblk] as usize;
-                let rows = (self.n_ents - nblk * HOT_BLOCK).min(HOT_BLOCK);
-                let at = base + ((idx * self.l.row) >> 3);
-                let words = base + self.l.rows_len(rows);
+                let rows = self.n_ents.saturating_sub(nblk * HOT_BLOCK).min(HOT_BLOCK);
+                let at = base.saturating_add((idx * self.l.row) >> 3);
+                let words = base.saturating_add(self.l.rows_len(rows));
                 if at < self.data.len() {
                     // SAFETY: `at < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
                     unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
@@ -2273,7 +2447,7 @@ impl Iterator for Postings<'_> {
             return None;
         }
         self.left -= 1;
-        self.last += get(self.b, &mut self.pos) as u32;
+        self.last = self.last.wrapping_add(get(self.b, &mut self.pos) as u32);
         Some(self.last)
     }
 }
@@ -2290,10 +2464,11 @@ pub struct GridView<'a> {
 impl<'a> GridView<'a> {
     #[inline]
     fn walk_bucket(&self, i: usize, each: &mut impl FnMut(u32)) {
-        let b = &self.data[self.off[i] as usize..self.off[i + 1] as usize];
+        let (Some(&a), Some(&b_end)) = (self.off.get(i), self.off.get(i + 1)) else { return };
+        let Some(b) = self.data.get(a as usize..b_end as usize) else { return };
         let (mut p, mut id) = (0, 0u32);
         while p < b.len() {
-            id += get(b, &mut p) as u32;
+            id = id.wrapping_add(get(b, &mut p) as u32);
             each(id);
         }
     }
@@ -2378,8 +2553,8 @@ impl<'a> GeomView<'a> {
                 if p >= data.len() {
                     break;
                 }
-                x += get_signed(data, &mut p) as i32;
-                y += get_signed(data, &mut p) as i32;
+                x = x.wrapping_add(get_signed(data, &mut p) as i32);
+                y = y.wrapping_add(get_signed(data, &mut p) as i32);
                 pts.push((x, y));
             }
             if pts.len() >= 2 {

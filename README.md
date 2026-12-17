@@ -28,7 +28,7 @@ All 20,292 quality questions were drawn at random from the data both engines hol
 
 ## Quick start (10 seconds, no build required)
 
-Ready-to-use `v4` country shards (refreshed weekly from GraphHopper's Photon export, plus the Austrian BEV address register for `at`) are published as OCI artifacts at [`ghcr.io/marselnenaj/tachyon/shards`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon%2Fshards).
+Ready-to-use `v4` country shards (refreshed weekly from GraphHopper's Photon export, enriched with official open national address registers for `at`, `be`, `ch`, `cz`, `fr`, and `lu`) are published as OCI artifacts at [`ghcr.io/marselnenaj/tachyon/shards`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon%2Fshards).
 
 ### Option 1: Docker Compose (zero local tools)
 
@@ -93,7 +93,7 @@ curl 'http://127.0.0.1:8789/api?q=stephansp&lat=48.21&lon=16.37&limit=1'
 
 ### Option 3: Build from source or build your own shards
 
-Build from source with Rust 1.75+:
+Build from source with Rust 1.87+:
 
 ```sh
 cargo install --git https://github.com/marselnenaj/tachyon
@@ -214,7 +214,7 @@ Point any existing Photon client at Tachyon without changing request or response
 Tachyon compiles without Unix-only dependencies on Linux, macOS, Windows, iOS and Android:
 
 - **Compact shard profiles:** `tachyon build --profile mobile` drops minor micro-POIs (benches, trash bins) and optional indexes while keeping every place, street, house number, navigation POI and reverse street polyline (~43 % smaller shards; `--profile address` drops POIs entirely). Add `--state <name>` to build single-state or regional offline packs.
-- **C-ABI library (`--features ffi`):** Builds `libtachyon` (`cdylib` / `staticlib`) matching [include/tachyon.h](include/tachyon.h) (`tachyon_open`, `tachyon_reload`, `tachyon_search`, `tachyon_reverse`, `tachyon_info`, `tachyon_string_free`, `tachyon_close`) so mobile and desktop map apps can embed offline search in-process with zero HTTP overhead and hot-reload downloaded country packs.
+- **C-ABI library (`--features ffi`):** Build `libtachyon` (`cargo rustc --lib --release --features ffi --crate-type staticlib --crate-type cdylib`) matching [include/tachyon.h](include/tachyon.h) (`tachyon_open`, `tachyon_reload`, `tachyon_search`, `tachyon_reverse`, `tachyon_info`, `tachyon_string_free`, `tachyon_close`) so mobile and desktop map apps can embed offline search in-process with zero HTTP overhead and hot-reload downloaded country packs.
 
 ---
 
@@ -233,7 +233,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release-by-release benchmarks and fixes, an
 
 - Places, streets and objects: (c) [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, ODbL. A built shard is a derived database under the ODbL.
 - [GraphHopper](https://download1.graphhopper.com/public/) publishes the weekly exports Tachyon can build from, produced by [Photon](https://github.com/komoot/photon) and [Nominatim](https://nominatim.org). Tachyon implements Photon's response format; no Photon code is used.
-- Optional Austrian house numbers (`--register-at`): (c) Österreichisches Adressregister, [BEV](https://www.bev.gv.at), CC BY 4.0.
+- Official open national address registers (`--register`, `--register-dir`, `--register-at`): Austria BEV (CC BY 4.0), Belgium BOSA BeST (Open Data / CC0), Switzerland swisstopo (Open Data), Czechia CUZK RUIAN (Open Data), France IGN/Etalab BAN (Licence Ouverte 2.0), and Luxembourg ACT BD-Adresses (CC0). See [docs/registers.md](docs/registers.md).
 - Letter masks, stamped word marks and rank-ordered entries are inspired by [flea](https://github.com/thisisgm/flea).
 
 Code licence: **MIT**. See [LICENSE](LICENSE).

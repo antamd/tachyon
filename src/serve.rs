@@ -90,13 +90,15 @@ fn decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                Some(v) => {
-                    out.push(v);
-                    i += 2;
+            b'%' if i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() => {
+                match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
                 }
-                None => out.push(b'%'),
-            },
+            }
             c => out.push(c),
         }
         i += 1;
@@ -115,11 +117,11 @@ fn params(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Validates `--cors-origin` against empty values and HTTP header injection (CR/LF/control bytes).
+/// Validates `--cors-origin` against empty values, malformed origins, and HTTP header injection (CR/LF/control bytes).
 pub fn validate_cors_origin(origin: &str) -> Result<String, &'static str> {
     let o = origin.trim();
-    if o.is_empty() || o.bytes().any(|b| b < 0x21 || b == 0x7f) {
-        return Err("invalid --cors-origin: must be a single non-empty token without whitespace or control characters");
+    if o.is_empty() || o.bytes().any(|b| b < 0x21 || b == 0x7f) || !(o == "*" || o.starts_with("http://") || o.starts_with("https://")) {
+        return Err("invalid --cors-origin: must be '*' or an http(s):// origin without whitespace or control characters");
     }
     Ok(o.to_string())
 }
@@ -146,12 +148,12 @@ struct Shared {
     queue_ms: u64,
     /// level 0 of every shard read ahead (or no warming asked for)
     warm_done: std::sync::atomic::AtomicBool,
-    /// active warming threads (startup or reload): synchronized instead of racy stores to io_mode
+    /// active warming threads (startup or reload): read directly with Acquire/Release instead of a racy bool
     warming_active: AtomicUsize,
     /// high major page-fault rate observed by the watchdog
     io_faults: std::sync::atomic::AtomicBool,
-    /// extra workers search while warming or under real I/O page-fault pressure
-    io_mode: std::sync::atomic::AtomicBool,
+    /// concurrent `POST /batch` executions in flight
+    batch_active: AtomicUsize,
     /// optional validated `Access-Control-Allow-Origin` value (empty when disabled)
     cors_origin: String,
 }
@@ -163,25 +165,30 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
+struct BatchGuard<'a>(&'a Shared);
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.batch_active.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Shared {
-    fn update_io_mode(&self) {
-        let on = self.warming_active.load(Relaxed) > 0 || self.io_faults.load(Relaxed);
-        self.io_mode.store(on, Relaxed);
+    #[inline]
+    fn io_mode_active(&self) -> bool {
+        self.warming_active.load(std::sync::atomic::Ordering::Acquire) > 0 || self.io_faults.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
 struct WarmGuard<'a>(&'a Shared);
 impl<'a> WarmGuard<'a> {
     fn new(sh: &'a Shared) -> WarmGuard<'a> {
-        sh.warming_active.fetch_add(1, Relaxed);
-        sh.update_io_mode();
+        sh.warming_active.fetch_add(1, std::sync::atomic::Ordering::Release);
         WarmGuard(sh)
     }
 }
 impl Drop for WarmGuard<'_> {
     fn drop(&mut self) {
-        self.0.warming_active.fetch_sub(1, Relaxed);
-        self.0.update_io_mode();
+        self.0.warming_active.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -189,7 +196,7 @@ impl Drop for WarmGuard<'_> {
 struct FlightGuard<'a> {
     answers: &'a crate::memo::Answers,
     key: &'a str,
-    ticket: Option<Arc<(Mutex<Option<crate::memo::Answer>>, Condvar)>>,
+    ticket: Option<crate::memo::FlightTicket>,
 }
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
@@ -256,8 +263,6 @@ fn cache_key(path: &str, ps: &[(String, String)]) -> String {
             "zoom",
             "lang",
             "bbox",
-            "location_bias_scale",
-            "dedupe",
             "debug",
             "interpolate",
             "match",
@@ -282,8 +287,6 @@ fn cache_key(path: &str, ps: &[(String, String)]) -> String {
             "zoom",
             "lang",
             "bbox",
-            "location_bias_scale",
-            "dedupe",
             "debug",
             "interpolate",
             "match",
@@ -469,9 +472,8 @@ fn shed(reason: usize, st: &Stats) -> Answer {
 const SHED_DEADLINE: usize = 0;
 const SHED_REPLACED: usize = 1;
 
-/// What Photon refuses with 400: a position that is not a number or comes without its other half, a `bbox` that
-/// is not four numbers, a language it does not know, a `geometry` that is not true or false.
-fn bad_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static str> {
+/// Geographic parameter checks shared across Photon (`/api`, `/structured`, `/reverse`) and Nominatim (`/search`).
+fn bad_geo_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static str> {
     let num = |k: &str| get(k).map(|v| v.trim().parse::<f64>().ok().filter(|x| x.is_finite()));
     match (num("lat"), num("lon")) {
         (Some(None), _) | (_, Some(None)) => return Some("lat and lon must be numbers"),
@@ -497,6 +499,15 @@ fn bad_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static str
             return Some("bbox must have west <= east and south <= north");
         }
     }
+    None
+}
+
+/// What Photon refuses with 400: a position that is not a number or comes without its other half, a `bbox` that
+/// is not four numbers, a language it does not know, a `geometry` that is not true or false.
+fn bad_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static str> {
+    if let Some(m) = bad_geo_params(get) {
+        return Some(m);
+    }
     if let Some(l) = get("lang") {
         if !matches!(l, "" | "default" | "local" | "en" | "de" | "fr" | "it") {
             return Some("unknown lang");
@@ -521,7 +532,7 @@ fn session_of(target: &str) -> Option<u64> {
 /// (`extra`) searches only while the data is not all in memory, when searches wait for page faults, not for a CPU.
 fn worker(sh: &Shared, extra: bool) {
     loop {
-        if extra && !sh.io_mode.load(Relaxed) {
+        if extra && !sh.io_mode_active() {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
@@ -544,7 +555,7 @@ fn worker(sh: &Shared, extra: bool) {
                     // (looks again whether the data has come into memory meanwhile)
                     let (g, _) = sh.ready.wait_timeout(q, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner());
                     q = g;
-                    if !sh.io_mode.load(Relaxed) && q.is_empty() {
+                    if !sh.io_mode_active() && q.is_empty() {
                         break 'take None;
                     }
                 } else {
@@ -583,15 +594,35 @@ fn dispatch_batch(sh: &Shared, body: Vec<u8>) -> Answer {
     dispatch_job(sh, "/batch", Some(body))
 }
 
+fn is_search_path(target: &str) -> bool {
+    let path_only = target.split_once('?').map_or(target, |(p, _)| p);
+    matches!(
+        path_only,
+        "/api"
+            | "/api/"
+            | "/reverse"
+            | "/reverse/"
+            | "/reverse.php"
+            | "/structured"
+            | "/structured/"
+            | "/search"
+            | "/search/"
+            | "/search.php"
+    )
+}
+
 fn dispatch_job(sh: &Shared, target: &str, body: Option<Vec<u8>>) -> Answer {
-    let search = body.is_some()
-        || target.starts_with("/api")
-        || target.starts_with("/reverse")
-        || target.starts_with("/structured")
-        || target.starts_with("/search");
+    let search = body.is_some() || is_search_path(target);
     if !search || sh.workers == 0 {
         return match body {
-            Some(b) => handle_batch(sh, &b),
+            Some(b) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_batch(sh, &b))) {
+                Ok(a) => a,
+                Err(_) => {
+                    sh.stats.errors.fetch_add(1, Relaxed);
+                    eprintln!("tachyon: a batch request panicked");
+                    answer(500, "application/json", r#"{"message":"error"}"#.into())
+                }
+            },
             None => handle(sh, target),
         };
     }
@@ -624,8 +655,15 @@ fn dispatch_job(sh: &Shared, target: &str, body: Option<Vec<u8>>) -> Answer {
 }
 
 fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
+    const MAX_BATCH_TIME: Duration = Duration::from_secs(5);
     let st = &sh.stats;
     st.requests.fetch_add(1, Relaxed);
+    let max_concurrent_batches = if sh.workers > 1 { (sh.workers / 2).max(1) } else { usize::MAX };
+    if sh.batch_active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= max_concurrent_batches {
+        sh.batch_active.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        return shed(SHED_DEADLINE, st);
+    }
+    let _bg = BatchGuard(sh);
     let t = Instant::now();
     let items: Vec<BatchItem> = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -642,6 +680,9 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
     let mut out = String::with_capacity(2 + items.len() * 256);
     out.push('[');
     for (idx, item) in items.iter().enumerate() {
+        if t.elapsed() >= MAX_BATCH_TIME {
+            return shed(SHED_DEADLINE, st);
+        }
         if idx > 0 {
             out.push(',');
         }
@@ -654,7 +695,7 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
         let limit = item.limit.unwrap_or(1).clamp(1, 50);
         if item.reverse {
             if let (Some(x), Some(y)) = (lon, lat) {
-                let rad = item.radius.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0).clamp(0.001, 50.0);
+                let rad = item.radius.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0).clamp(0.01, 5.0);
                 let hits = w.reverse_filtered(x, y, limit, rad, active_filter.as_deref());
                 out.push_str(&w.photon_json(&hits, &item.lang));
             } else {
@@ -667,7 +708,15 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
             out.push_str(r#"{"features":[],"type":"FeatureCollection"}"#);
             continue;
         }
-        let bbox = item.bbox.filter(|b| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3]);
+        let bbox = item.bbox.filter(|b| {
+            b.iter().all(|v| v.is_finite())
+                && (-180.0..=180.0).contains(&b[0])
+                && (-90.0..=90.0).contains(&b[1])
+                && (-180.0..=180.0).contains(&b[2])
+                && (-90.0..=90.0).contains(&b[3])
+                && b[0] <= b[2]
+                && b[1] <= b[3]
+        });
         let zoom = item.zoom.filter(|z| z.is_finite()).map(|z| z.clamp(0.0, 22.0));
         let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
         let (lon_opt, lat_opt) = match (lon, lat) {
@@ -778,11 +827,10 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 let msg = if structured || is_nominatim { r#"{"message":"missing query"}"# } else { r#"{"message":"missing q"}"# };
                 return answer(400, "application/json", msg.into());
             }
-            if !is_nominatim {
-                if let Some(m) = bad_params(&get) {
-                    st.bad.fetch_add(1, Relaxed);
-                    return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
-                }
+            let param_err = if is_nominatim { bad_geo_params(&get) } else { bad_params(&get) };
+            if let Some(m) = param_err {
+                st.bad.fetch_add(1, Relaxed);
+                return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
             }
             let limit = get("limit").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 50);
             let zoom = f("zoom").map(|z| z.clamp(0.0, 22.0));
@@ -811,7 +859,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 None
             } else {
                 match w.answers.get(&key) {
-                    crate::memo::Lookup::Hit(a) if a.1 != "\u{0}" => {
+                    crate::memo::Lookup::Hit(a) => {
                         let us = t.elapsed().as_micros() as u64;
                         st.answered.fetch_add(1, Relaxed);
                         st.cached.fetch_add(1, Relaxed);
@@ -828,7 +876,6 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                             extra: format!("X-Search-Micros: {us}\r\nX-Shards: {}\r\n", a.1),
                         };
                     }
-                    crate::memo::Lookup::Hit(_) => None,
                     crate::memo::Lookup::Miss(t) => t,
                 }
             };
@@ -1060,7 +1107,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 "tachyon_io_mode",
                 "1 while the data is not all in memory and the extra workers search too.",
                 "gauge",
-                (sh.io_mode.load(Relaxed) as u8).to_string(),
+                (sh.io_mode_active() as u8).to_string(),
             );
             c(
                 &mut m,
@@ -1110,8 +1157,39 @@ fn reason(s: u16) -> &'static str {
 
 const MAX_HEAD: usize = 16384;
 
+/// RFC 9110 §5.6.2 HTTP field-name token character (`tchar`).
+#[inline]
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
+/// Checks whether an `Accept-Encoding` header value enables `gzip` (respecting `;q=0` / `;q=0.0`).
+fn accepts_gzip_encoding(v: &str) -> bool {
+    for part in v.split(',') {
+        let mut segs = part.split(';');
+        let Some(coding) = segs.next() else { continue };
+        if !coding.trim().eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in segs {
+            if let Some((pk, pv)) = param.split_once('=') {
+                if pk.trim().eq_ignore_ascii_case("q") {
+                    q = pv.trim().parse::<f32>().unwrap_or(0.0);
+                }
+            }
+        }
+        if q > 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reads one HTTP line with a hard byte bound so an unbounded line without `\n` cannot exhaust memory.
 /// Returns `Ok(None)` when the line exceeds `max` bytes.
+#[cfg(test)]
 fn read_line_limited<R: BufRead>(rd: &mut R, out: &mut String, max: usize) -> std::io::Result<Option<usize>> {
     out.clear();
     let n = rd.take((max + 1) as u64).read_line(out)?;
@@ -1122,6 +1200,178 @@ fn read_line_limited<R: BufRead>(rd: &mut R, out: &mut String, max: usize) -> st
         return Ok(None);
     }
     Ok(Some(n))
+}
+
+struct ConnReader {
+    rd: BufReader<TcpStream>,
+    raw: Vec<u8>,
+    cur_timeout: Duration,
+}
+
+impl ConnReader {
+    fn new(stream: TcpStream, initial_timeout: Duration) -> Self {
+        Self { rd: BufReader::with_capacity(8192, stream), raw: Vec::with_capacity(256), cur_timeout: initial_timeout }
+    }
+
+    #[inline]
+    fn has_buffered(&self) -> bool {
+        !self.rd.buffer().is_empty()
+    }
+
+    /// Reads one HTTP line enforcing both `max` bytes and a cumulative deadline across trickle reads.
+    /// Fast-paths lines already buffered in `BufReader` with zero syscalls and zero allocations.
+    /// When `deadline` is `None` (waiting for a new request line on an idle keep-alive socket), waits up to
+    /// `first_byte_timeout` for the first byte and then enforces `trickle_timeout` for the rest of the line.
+    fn read_line_with_deadline(
+        &mut self,
+        out: &mut String,
+        max: usize,
+        first_byte_timeout: Duration,
+        trickle_timeout: Duration,
+        mut deadline: Option<Instant>,
+    ) -> std::io::Result<Option<usize>> {
+        out.clear();
+        // Fast path: line is already sitting in `BufReader`'s internal buffer (common case for all headers after
+        // the request line arrives in a single TCP segment). No `Instant::now()`, no `setsockopt`, no `raw` copy.
+        {
+            let buf = self.rd.buffer();
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                let take = nl + 1;
+                if take > max {
+                    self.rd.consume(take.min(max + 1));
+                    return Ok(None);
+                }
+                let Ok(s) = std::str::from_utf8(&buf[..take]) else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 header"));
+                };
+                out.push_str(s);
+                self.rd.consume(take);
+                return Ok(Some(take));
+            }
+        }
+        self.raw.clear();
+        loop {
+            if self.rd.buffer().is_empty() {
+                let want = if let Some(dl) = deadline {
+                    let Some(left) = dl.checked_duration_since(Instant::now()) else {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "line deadline exceeded"));
+                    };
+                    left.max(Duration::from_millis(1))
+                } else {
+                    first_byte_timeout
+                };
+                if self.cur_timeout != want {
+                    let _ = self.rd.get_ref().set_read_timeout(Some(want));
+                    self.cur_timeout = want;
+                }
+            }
+            let buf = match self.rd.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                if self.raw.is_empty() {
+                    return Ok(Some(0));
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated line"));
+            }
+            let nl = buf.iter().position(|&b| b == b'\n');
+            let take = nl.map_or(buf.len(), |i| i + 1);
+            if self.raw.len().saturating_add(take) > max {
+                let consume = take.min(max.saturating_sub(self.raw.len()) + 1);
+                self.rd.consume(consume);
+                return Ok(None);
+            }
+            if self.raw.is_empty() && nl.is_some() {
+                let Ok(s) = std::str::from_utf8(&buf[..take]) else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 header"));
+                };
+                out.push_str(s);
+                self.rd.consume(take);
+                return Ok(Some(take));
+            }
+            if deadline.is_none() {
+                deadline = Some(Instant::now() + trickle_timeout);
+            }
+            self.raw.extend_from_slice(&buf[..take]);
+            self.rd.consume(take);
+            if nl.is_some() {
+                match std::str::from_utf8(&self.raw) {
+                    Ok(s) => {
+                        out.push_str(s);
+                        return Ok(Some(self.raw.len()));
+                    }
+                    Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 header")),
+                }
+            }
+        }
+    }
+
+    /// Reads exactly `body.len()` bytes before `deadline`, enforcing a cumulative timeout across trickle reads.
+    fn read_body_with_deadline(&mut self, body: &mut [u8], deadline: Instant) -> bool {
+        let mut read = 0usize;
+        while read < body.len() {
+            if self.rd.buffer().is_empty() {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let want = left.max(Duration::from_millis(1));
+                if self.cur_timeout != want {
+                    let _ = self.rd.get_ref().set_read_timeout(Some(want));
+                    self.cur_timeout = want;
+                }
+            }
+            match self.rd.read(&mut body[read..]) {
+                Ok(0) => return false,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Wraps a `TcpStream` to enforce a cumulative write deadline across partial writes (blocks slow-read DoS).
+/// Assumes the underlying stream already has `base_timeout` set so single-syscall writes incur zero extra syscalls.
+struct DeadlineWriter<'a> {
+    stream: &'a mut TcpStream,
+    base_timeout: Duration,
+    deadline: Option<Instant>,
+    tightened: bool,
+}
+impl<'a> DeadlineWriter<'a> {
+    #[inline]
+    fn new(stream: &'a mut TcpStream, base_timeout: Duration) -> Self {
+        Self { stream, base_timeout, deadline: None, tightened: false }
+    }
+}
+impl Drop for DeadlineWriter<'_> {
+    fn drop(&mut self) {
+        if self.tightened {
+            let _ = self.stream.set_write_timeout(Some(self.base_timeout));
+        }
+    }
+}
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(dl) = self.deadline {
+            let Some(left) = dl.checked_duration_since(Instant::now()) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write deadline exceeded"));
+            };
+            let _ = self.stream.set_write_timeout(Some(left.max(Duration::from_millis(1))));
+            self.tightened = true;
+        }
+        let n = self.stream.write(buf)?;
+        if n < buf.len() && self.deadline.is_none() {
+            self.deadline = Some(Instant::now() + self.base_timeout);
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 struct RespOpts<'a> {
@@ -1135,7 +1385,7 @@ struct RespOpts<'a> {
 fn write_http_response(resp: &mut Vec<u8>, out: &mut impl Write, a: &Answer, o: RespOpts<'_>) -> std::io::Result<()> {
     resp.clear();
     let conn = if o.close { "close" } else { "keep-alive" };
-    if o.accepts_gzip && o.method == "GET" && a.body.len() > 1024 {
+    if o.accepts_gzip && o.method == "GET" && a.status != 204 && a.body.len() > 1024 {
         let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(a.body.len() / 2), flate2::Compression::fast());
         if let Ok(gz) = enc.write_all(a.body.as_bytes()).and_then(|()| enc.finish()) {
             let vary = if o.vary_origin { "Origin, Accept-Encoding" } else { "Accept-Encoding" };
@@ -1157,49 +1407,39 @@ fn write_http_response(resp: &mut Vec<u8>, out: &mut impl Write, a: &Answer, o: 
     }
     let body = if o.method == "HEAD" || a.status == 204 { b"".as_slice() } else { a.body.as_bytes() };
     let vary = if o.vary_origin { "Vary: Origin\r\n" } else { "" };
-    let _ = write!(
-        resp,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
-        a.status,
-        reason(a.status),
-        a.ctype,
-        a.body.len(),
-        vary,
-        o.cors_hdr,
-        a.extra,
-        conn,
-    );
-    resp.extend_from_slice(body);
-    out.write_all(resp)
-}
-
-/// Reads exactly `body.len()` bytes from `rd` before `deadline`, enforcing a cumulative timeout across
-/// trickle reads so slow-body clients cannot pin worker connections past the deadline.
-fn read_body_with_deadline(rd: &mut BufReader<TcpStream>, body: &mut [u8], deadline: Instant) -> bool {
-    let mut read = 0usize;
-    while read < body.len() {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        let _ = rd.get_ref().set_read_timeout(Some(left.max(Duration::from_millis(1))));
-        match rd.read(&mut body[read..]) {
-            Ok(0) => return false,
-            Ok(n) => read += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        }
+    if a.status == 204 {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
+            vary, o.cors_hdr, a.extra, conn,
+        );
+    } else {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}{}{}Connection: {}\r\n\r\n",
+            a.status,
+            reason(a.status),
+            a.ctype,
+            a.body.len(),
+            vary,
+            o.cors_hdr,
+            a.extra,
+            conn,
+        );
+        resp.extend_from_slice(body);
     }
-    true
+    out.write_all(resp)
 }
 
 fn connection(sh: &Shared, stream: TcpStream) {
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(mut out) = stream.try_clone() else { return };
-    let mut rd = BufReader::with_capacity(8192, stream);
+    let mut rd = ConnReader::new(stream, IDLE_TIMEOUT);
     let mut line = String::with_capacity(256);
     let mut head = String::with_capacity(256);
     let mut resp = Vec::with_capacity(4096);
@@ -1208,8 +1448,7 @@ fn connection(sh: &Shared, stream: TcpStream) {
     let cors_hdr = if cors { format!("Access-Control-Allow-Origin: {}\r\n", sh.cors_origin) } else { String::new() };
     let vary_origin = cors && sh.cors_origin != "*";
     loop {
-        let _ = rd.get_ref().set_read_timeout(Some(IDLE_TIMEOUT));
-        match read_line_limited(&mut rd, &mut line, MAX_HEAD) {
+        match rd.read_line_with_deadline(&mut line, MAX_HEAD, IDLE_TIMEOUT, HEADER_TIMEOUT, None) {
             Ok(Some(0)) | Err(_) => return,
             Ok(None) => {
                 let _ = out.write_all(b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1217,7 +1456,7 @@ fn connection(sh: &Shared, stream: TcpStream) {
             }
             Ok(Some(_)) => {}
         }
-        if line.trim().is_empty() {
+        if line == "\r\n" || line == "\n" {
             blanks += 1;
             if blanks > MAX_BLANK_LINES {
                 return;
@@ -1225,10 +1464,16 @@ fn connection(sh: &Shared, stream: TcpStream) {
             continue;
         }
         blanks = 0;
-        let header_deadline = Instant::now() + HEADER_TIMEOUT;
-        let mut parts = line.split_whitespace();
+        let mut header_deadline: Option<Instant> = None;
+        let req_line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+        if req_line.contains('\r') {
+            let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let mut parts = req_line.split(' ');
         let (method, target, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         if method.is_empty()
+            || !method.bytes().all(is_tchar)
             || !target.starts_with('/')
             || target.bytes().any(|b| b < 0x21 || b == 0x7f)
             || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
@@ -1237,18 +1482,22 @@ fn connection(sh: &Shared, stream: TcpStream) {
             let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
-        // the headers: bounded size and total deadline, reject Transfer-Encoding, parse comma-separated Connection tokens
+        // the headers: bounded size and total deadline, strict RFC 9112 framing, reject Transfer-Encoding
         let mut size = line.len();
         let mut close = version != "HTTP/1.1";
+        let mut saw_close_any = false;
         let mut force_close = false;
         let mut accepts_gzip = false;
         let mut content_length: Option<usize> = None;
-        let mut bad_cl = false;
+        let mut bad_req = false;
         loop {
-            let Some(left) = header_deadline.checked_duration_since(Instant::now()) else { return };
-            let _ = rd.get_ref().set_read_timeout(Some(left.max(Duration::from_millis(1))));
             let rem = MAX_HEAD.saturating_sub(size);
-            match read_line_limited(&mut rd, &mut head, rem) {
+            let dl = if !rd.has_buffered() {
+                Some(*header_deadline.get_or_insert_with(|| Instant::now() + HEADER_TIMEOUT))
+            } else {
+                header_deadline
+            };
+            match rd.read_line_with_deadline(&mut head, rem, HEADER_TIMEOUT, HEADER_TIMEOUT, dl) {
                 Ok(Some(0)) | Err(_) => return,
                 Ok(None) => {
                     let _ =
@@ -1257,54 +1506,68 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 }
                 Ok(Some(n)) => size += n,
             }
-            let h = head.trim_end();
-            if h.is_empty() {
+            if head == "\r\n" || head == "\n" {
                 break;
             }
-            if let Some((k, v)) = h.split_once(':') {
-                if k.eq_ignore_ascii_case("transfer-encoding") {
-                    let _ = out.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    return;
-                }
-                if k.eq_ignore_ascii_case("connection") {
-                    let mut saw_close = false;
-                    let mut saw_keep_alive = false;
-                    for tok in v.split(',') {
-                        let tok = tok.trim();
-                        if tok.eq_ignore_ascii_case("close") {
-                            saw_close = true;
-                        } else if tok.eq_ignore_ascii_case("keep-alive") {
-                            saw_keep_alive = true;
-                        }
+            let h = head.strip_suffix("\r\n").or_else(|| head.strip_suffix('\n')).unwrap_or(&head);
+            if h.contains('\r') || h.starts_with(' ') || h.starts_with('\t') {
+                bad_req = true;
+                break;
+            }
+            let Some((k, v)) = h.split_once(':') else {
+                bad_req = true;
+                break;
+            };
+            if k.is_empty() || !k.bytes().all(is_tchar) {
+                bad_req = true;
+                break;
+            }
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                let _ = out.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            if k.eq_ignore_ascii_case("connection") {
+                let mut saw_close = false;
+                let mut saw_keep_alive = false;
+                for tok in v.split(',') {
+                    let tok = tok.trim_matches(|c| c == ' ' || c == '\t');
+                    if tok.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                    } else if tok.eq_ignore_ascii_case("keep-alive") {
+                        saw_keep_alive = true;
                     }
-                    if saw_close {
-                        close = true;
-                    } else if saw_keep_alive {
-                        close = false;
-                    }
                 }
-                if k.eq_ignore_ascii_case("content-length") {
-                    match v.trim().parse::<usize>() {
+                if saw_close {
+                    saw_close_any = true;
+                    close = true;
+                } else if saw_keep_alive && !saw_close_any {
+                    close = false;
+                }
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                let cv = v.trim_matches(|c| c == ' ' || c == '\t');
+                if cv.is_empty() || !cv.bytes().all(|b| b.is_ascii_digit()) {
+                    bad_req = true;
+                } else {
+                    match cv.parse::<usize>() {
                         Ok(cl) => {
                             if let Some(prev) = content_length {
                                 if prev != cl {
-                                    bad_cl = true;
+                                    bad_req = true;
                                 }
                             } else {
                                 content_length = Some(cl);
                             }
                         }
-                        Err(_) => bad_cl = true,
+                        Err(_) => bad_req = true,
                     }
                 }
-                if k.eq_ignore_ascii_case("accept-encoding")
-                    && v.split(',').any(|t| t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("gzip"))
-                {
-                    accepts_gzip = true;
-                }
+            }
+            if k.eq_ignore_ascii_case("accept-encoding") && accepts_gzip_encoding(v) {
+                accepts_gzip = true;
             }
         }
-        if bad_cl {
+        if bad_req {
             let _ = out.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
@@ -1328,7 +1591,7 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 Some(cl) => {
                     let mut body = vec![0u8; cl];
                     let body_deadline = Instant::now() + HEADER_TIMEOUT;
-                    if !read_body_with_deadline(&mut rd, &mut body, body_deadline) {
+                    if !rd.read_body_with_deadline(&mut body, body_deadline) {
                         return;
                     }
                     dispatch_batch(sh, body)
@@ -1342,18 +1605,26 @@ fn connection(sh: &Shared, stream: TcpStream) {
                 extra: "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\n".into(),
             }
         } else {
-            let allow = if cors { "Allow: GET, HEAD, OPTIONS\r\n" } else { "Allow: GET, HEAD\r\n" };
-            Answer { status: 405, ctype: "text/plain", body: "GET only".into(), extra: allow.into() }
+            let allow = if matches!(path_only, "/batch" | "/batch/") {
+                if cors {
+                    "Allow: POST, OPTIONS\r\n"
+                } else {
+                    "Allow: POST\r\n"
+                }
+            } else if cors {
+                "Allow: GET, HEAD, OPTIONS\r\n"
+            } else {
+                "Allow: GET, HEAD\r\n"
+            };
+            Answer { status: 405, ctype: "text/plain", body: "method not allowed".into(), extra: allow.into() }
         };
         let close = close || force_close;
         let t_write = Instant::now();
+        let mut dw = DeadlineWriter::new(&mut out, WRITE_TIMEOUT);
         let written =
-            write_http_response(&mut resp, &mut out, &a, RespOpts { method, accepts_gzip, vary_origin, cors_hdr: &cors_hdr, close });
-        if target.starts_with("/api")
-            || target.starts_with("/reverse")
-            || target.starts_with("/structured")
-            || target.starts_with("/search")
-        {
+            write_http_response(&mut resp, &mut dw, &a, RespOpts { method, accepts_gzip, vary_origin, cors_hdr: &cors_hdr, close });
+        drop(dw);
+        if is_search_path(target) {
             let i = Stage::Write as usize;
             sh.stats.stage_ns[i].fetch_add(t_write.elapsed().as_nanos() as u64, Relaxed);
             sh.stats.stage_calls[i].fetch_add(1, Relaxed);
@@ -1371,7 +1642,20 @@ fn connection(sh: &Shared, stream: TcpStream) {
         if line.capacity() > 4096 {
             line = String::with_capacity(256);
         }
+        if rd.raw.capacity() > 4096 {
+            rd.raw = Vec::with_capacity(256);
+        }
     }
+}
+
+/// Fingerprint derived from the actually opened `World` (closes TOCTOU between directory scan and `open`).
+fn world_fingerprint(w: &World) -> String {
+    let mut out = w.source.clone();
+    for s in &w.shards {
+        let (path, ino, len, sec, nsec) = &s.ident;
+        out.push_str(&format!("|{}:{ino}:{len}:{sec}:{nsec}", path.display()));
+    }
+    out
 }
 
 /// What the data looks like on disk right now: its real path and every shard's identity (inode, size and mtime).
@@ -1382,7 +1666,7 @@ fn fingerprint(p: &std::path::Path) -> Option<String> {
     if real.is_dir() {
         for f in std::fs::read_dir(&real).ok()? {
             let f = f.ok()?.path();
-            if f.extension().is_some_and(|e| e == "idx") {
+            if f.extension().is_some_and(|e| e == "idx") && std::fs::metadata(&f).is_ok_and(|m| m.is_file()) {
                 files.push(f);
             }
         }
@@ -1452,8 +1736,22 @@ fn process_majflt() -> Option<u64> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse().ok()
 }
 
-/// Warms the shards `which` of a world at a level, in order, within the budget; counts into the stats.
-fn warm(sh: &Shared, w: &World, which: &[usize], level: u8, budget: &mut usize) {
+/// Warms the shards `which` of a world at a level, in order, within the budget; stops early if `w` is superseded.
+fn warm(sh: &Shared, w: &Arc<World>, which: &[usize], level: u8, budget: &mut usize) {
+    for &i in which {
+        if !Arc::ptr_eq(w, &sh.current.read().unwrap_or_else(|e| e.into_inner())) {
+            break;
+        }
+        let n = w.shards[i].warm(level, budget);
+        sh.stats.warmed.fetch_add(n as u64, Relaxed);
+        if *budget == 0 {
+            break;
+        }
+    }
+}
+
+/// Warms a newly opened world before it becomes `sh.current`.
+fn warm_pending(sh: &Shared, w: &World, which: &[usize], level: u8, budget: &mut usize) {
     for &i in which {
         let n = w.shards[i].warm(level, budget);
         sh.stats.warmed.fetch_add(n as u64, Relaxed);
@@ -1494,11 +1792,11 @@ pub fn run(data: &str, listen: &str, o: &Options) {
     install_signal_handlers();
     let path = std::path::PathBuf::from(data);
     let t = Instant::now();
-    let (memo_mb, answer_mb) = (o.memo_mb, o.answer_cache_mb);
+    let (memo_bytes, answer_bytes) = (o.memo_mb.saturating_mul(1 << 20), o.answer_cache_mb.saturating_mul(1 << 20));
     let open = move |p: &std::path::Path, old: Option<&World>| {
         World::open_keeping(p, old).map(|mut w| {
-            w.memo = crate::memo::Memo::new(memo_mb << 20);
-            w.answers = crate::memo::Answers::new(answer_mb << 20);
+            w.memo = crate::memo::Memo::new(memo_bytes);
+            w.answers = crate::memo::Answers::new(answer_bytes);
             w
         })
     };
@@ -1509,6 +1807,7 @@ pub fn run(data: &str, listen: &str, o: &Options) {
             std::process::exit(1)
         }
     };
+    let initial_loaded = world_fingerprint(&first);
     eprintln!(
         "tachyon: {} opened in {:.3} s ({} shards, {} entries, {} house numbers, {:.1} MB on disk)",
         first.source,
@@ -1528,28 +1827,33 @@ pub fn run(data: &str, listen: &str, o: &Options) {
         },
         None => String::new(),
     };
+    let workers = o.workers.min(256);
+    let io_workers = o.io_workers.min(256);
     let sh = Arc::new(Shared {
         current: RwLock::new(Arc::new(first)),
         started: Instant::now(),
         stats: Stats::default(),
         queue: Mutex::new(VecDeque::new()),
         ready: Condvar::new(),
-        workers: o.workers,
+        workers,
         queue_ms: o.queue_ms,
         warm_done: std::sync::atomic::AtomicBool::new(o.warm.is_none()),
         warming_active: AtomicUsize::new(0),
         io_faults: std::sync::atomic::AtomicBool::new(false),
-        io_mode: std::sync::atomic::AtomicBool::new(false),
+        batch_active: AtomicUsize::new(0),
         cors_origin,
     });
-    for k in 0..o.workers + if o.workers > 0 { o.io_workers } else { 0 } {
+    for k in 0..workers + if workers > 0 { io_workers } else { 0 } {
         let sh = sh.clone();
-        let extra = k >= o.workers;
-        std::thread::Builder::new().stack_size(2 << 20).spawn(move || worker(&sh, extra)).expect("a search worker");
+        let extra = k >= workers;
+        if let Err(e) = std::thread::Builder::new().stack_size(2 << 20).spawn(move || worker(&sh, extra)) {
+            eprintln!("tachyon: cannot spawn worker thread {k}: {e}");
+            std::process::exit(1);
+        }
     }
     // watchdog: turn extra I/O workers on only when major page faults are actually happening (>= 200/s),
     // and turn them back off once warm (< 50/s) so CPU-bound traffic never oversubscribes the cores
-    if o.workers > 0 && o.io_workers > 0 {
+    if workers > 0 && io_workers > 0 {
         let sh = sh.clone();
         std::thread::spawn(move || {
             let mut prev = process_majflt().unwrap_or(0);
@@ -1559,11 +1863,9 @@ pub fn run(data: &str, listen: &str, o: &Options) {
                 let delta = cur.saturating_sub(prev);
                 prev = cur;
                 if delta >= 200 {
-                    sh.io_faults.store(true, Relaxed);
-                    sh.update_io_mode();
-                } else if delta < 50 && sh.io_faults.load(Relaxed) {
-                    sh.io_faults.store(false, Relaxed);
-                    sh.update_io_mode();
+                    sh.io_faults.store(true, std::sync::atomic::Ordering::Release);
+                } else if delta < 50 && sh.io_faults.load(std::sync::atomic::Ordering::Acquire) {
+                    sh.io_faults.store(false, std::sync::atomic::Ordering::Release);
                 }
             }
         });
@@ -1597,17 +1899,21 @@ pub fn run(data: &str, listen: &str, o: &Options) {
     // same is kept, not opened again), the new ones warmed within remaining headroom, then swapped in
     {
         let sh = sh.clone();
-        let mut loaded = fingerprint(&path).unwrap_or_default();
+        let mut loaded = initial_loaded;
         let warm_on = o.warm.is_some();
         std::thread::spawn(move || {
-            let mut tried = String::new();
+            let mut fail_fp = String::new();
+            let mut fail_backoff = Duration::from_secs(30);
+            let mut next_retry = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let Some(k) = fingerprint(&path) else { continue };
-                if k == loaded || k == tried {
+                if k == loaded {
                     continue;
                 }
-                tried = k.clone();
+                if k == fail_fp && Instant::now() < next_retry {
+                    continue;
+                }
                 let old = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
                 match open(&path, Some(&old)) {
                     Ok(w) => {
@@ -1617,14 +1923,16 @@ pub fn run(data: &str, listen: &str, o: &Options) {
                         let _wg = if warm_on { Some(WarmGuard::new(&sh)) } else { None };
                         if warm_on {
                             let mut budget = memory_budget(true);
-                            warm(&sh, &w, &fresh, 0, &mut budget);
+                            warm_pending(&sh, &w, &fresh, 0, &mut budget);
                         }
                         eprintln!("tachyon: switched to {} ({} shards, {} new)", w.source, w.shards.len(), fresh.len());
+                        let actual_fp = world_fingerprint(&w);
                         let w = Arc::new(w);
                         *sh.current.write().unwrap_or_else(|e| e.into_inner()) = w.clone();
                         sh.stats.reloads.fetch_add(1, Relaxed);
-                        loaded = k;
-                        tried.clear();
+                        loaded = actual_fp;
+                        fail_fp.clear();
+                        fail_backoff = Duration::from_secs(30);
                         if warm_on {
                             let mut budget = memory_budget(true);
                             warm(&sh, &w, &fresh, 1, &mut budget);
@@ -1633,6 +1941,13 @@ pub fn run(data: &str, listen: &str, o: &Options) {
                     Err(e) => {
                         eprintln!("tachyon: kept the data in use, the new data failed: {e}");
                         sh.stats.reload_failed.fetch_add(1, Relaxed);
+                        if fail_fp == k {
+                            fail_backoff = (fail_backoff * 2).min(Duration::from_secs(300));
+                        } else {
+                            fail_fp = k;
+                            fail_backoff = Duration::from_secs(30);
+                        }
+                        next_retry = Instant::now() + fail_backoff;
                     }
                 }
             }
@@ -1748,9 +2063,9 @@ mod tests {
             s.write_all(b"world").unwrap();
         });
         let (srv, _) = listener.accept().unwrap();
-        let mut rd = BufReader::new(srv);
+        let mut rd = ConnReader::new(srv, Duration::ZERO);
         let mut body = vec![0u8; 11];
-        assert!(read_body_with_deadline(&mut rd, &mut body, Instant::now() + Duration::from_secs(2)));
+        assert!(rd.read_body_with_deadline(&mut body, Instant::now() + Duration::from_secs(2)));
         assert_eq!(&body, b"hello world");
         client.join().unwrap();
 
@@ -1767,10 +2082,10 @@ mod tests {
             }
         });
         let (srv, _) = listener.accept().unwrap();
-        let mut rd = BufReader::new(srv);
+        let mut rd = ConnReader::new(srv, Duration::ZERO);
         let mut body = vec![0u8; 40];
         let started = Instant::now();
-        assert!(!read_body_with_deadline(&mut rd, &mut body, started + Duration::from_millis(150)));
+        assert!(!rd.read_body_with_deadline(&mut body, started + Duration::from_millis(150)));
         assert!(started.elapsed() < Duration::from_millis(700), "trickle read exceeded cumulative deadline");
         drop(rd);
         client.join().unwrap();
@@ -1783,9 +2098,68 @@ mod tests {
             s.write_all(b"short").unwrap();
         });
         let (srv, _) = listener.accept().unwrap();
-        let mut rd = BufReader::new(srv);
+        let mut rd = ConnReader::new(srv, Duration::ZERO);
         let mut body = vec![0u8; 10];
-        assert!(!read_body_with_deadline(&mut rd, &mut body, Instant::now() + Duration::from_secs(2)));
+        assert!(!rd.read_body_with_deadline(&mut body, Instant::now() + Duration::from_secs(2)));
         client.join().unwrap();
+    }
+
+    #[test]
+    fn http_audit_hardening_slowloris_rfc9112_and_decode() {
+        use std::net::TcpStream;
+
+        // 1. Slowloris trickle on request/header line is cut off by cumulative line deadline
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            for _ in 0..40 {
+                if s.write_all(b"X").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let (srv, _) = listener.accept().unwrap();
+        let mut rd = ConnReader::new(srv, Duration::ZERO);
+        let mut line = String::new();
+        let started = Instant::now();
+        let res = rd.read_line_with_deadline(&mut line, MAX_HEAD, Duration::from_secs(2), Duration::from_millis(150), None);
+        assert!(res.is_err(), "trickle line should time out");
+        assert!(started.elapsed() < Duration::from_millis(700), "trickle line exceeded cumulative deadline");
+        drop(rd);
+        client.join().unwrap();
+
+        // 2. Percent-decoder rejects leading '+' in hex escape (treats '%' literally and '+' as space)
+        assert_eq!(decode("%+1"), "% 1");
+        assert_eq!(decode("%20"), " ");
+
+        // 3. Accept-Encoding respects q=0
+        assert!(!accepts_gzip_encoding("gzip;q=0"));
+        assert!(!accepts_gzip_encoding("gzip; q=0.0, br"));
+        assert!(accepts_gzip_encoding("deflate, gzip;q=0.5"));
+
+        // 4. validate_cors_origin rejects CLI flags like --workers
+        assert!(validate_cors_origin("--workers").is_err());
+
+        // 5. 204 No Content omits Content-Length
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        let a = Answer { status: 204, ctype: "text/plain", body: String::new(), extra: String::new() };
+        write_http_response(
+            &mut buf,
+            &mut out,
+            &a,
+            RespOpts { method: "OPTIONS", accepts_gzip: false, vary_origin: false, cors_hdr: "", close: false },
+        )
+        .unwrap();
+        let wire = String::from_utf8(out).unwrap();
+        assert!(wire.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(!wire.contains("Content-Length:"), "{wire}");
+
+        // 6. bad_geo_params rejects out-of-range coords on /search
+        let ps = params("q=Berlin&lon=1e10&lat=50");
+        let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+        assert!(bad_geo_params(&get).is_some());
     }
 }

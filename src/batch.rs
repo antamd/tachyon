@@ -87,7 +87,44 @@ pub fn detect_sep(header: &str) -> u8 {
     }
 }
 
-/// Parses one RFC-4180 CSV/TSV record (single line, stripped of trailing `\r\n`).
+/// Maximum bytes allowed for a single CSV/TSV record (prevents unbounded line OOM).
+const MAX_CSV_RECORD: usize = 1 << 20;
+/// Maximum raw bytes buffered per parallel chunk alongside `CHUNK_ROWS`.
+const MAX_CHUNK_BYTES: usize = 16 << 20;
+
+/// Reads one RFC-4180 CSV/TSV record (handling multi-line quoted fields) with a hard byte bound.
+/// Returns `Ok(false)` on clean EOF before any bytes are read.
+fn read_csv_record<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> io::Result<bool> {
+    use std::io::Read;
+    out.clear();
+    let mut in_quote = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let rem = max_bytes.saturating_sub(out.len());
+        let n = reader.by_ref().take((rem + 1) as u64).read_line(&mut line)?;
+        if n == 0 {
+            return Ok(!out.is_empty());
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CSV record exceeds {max_bytes} bytes")));
+        }
+        for &b in line.as_bytes() {
+            if b == b'"' {
+                in_quote = !in_quote;
+            }
+        }
+        out.push_str(&line);
+        if !in_quote {
+            while out.ends_with('\n') || out.ends_with('\r') {
+                out.pop();
+            }
+            return Ok(true);
+        }
+    }
+}
+
+/// Parses one RFC-4180 CSV/TSV record (single or multi-line quoted, stripped of trailing `\r\n`).
 pub fn split_csv_line(line: &str, sep: u8) -> Vec<String> {
     let b = line.as_bytes();
     let mut out = Vec::new();
@@ -118,6 +155,10 @@ pub fn split_csv_line(line: &str, sep: u8) -> Vec<String> {
                 }
             }
             out.push(field);
+            // Skip any trailing whitespace/chars after the closing quote up to the next separator.
+            while i < b.len() && b[i] != sep {
+                i += 1;
+            }
             if i < b.len() && b[i] == sep {
                 i += 1;
                 continue;
@@ -251,11 +292,11 @@ impl RowOut {
 pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opts: &BatchOpts) -> io::Result<BatchStats> {
     let t0 = Instant::now();
     let mut header_line = String::new();
-    if reader.read_line(&mut header_line)? == 0 {
+    if !read_csv_record(&mut reader, &mut header_line, MAX_CSV_RECORD)? {
         return Ok(BatchStats::default());
     }
-    // Strip UTF-8 BOM and trailing CR/LF
-    let header_clean = header_line.trim_end_matches(['\r', '\n']).trim_start_matches('\u{feff}');
+    // Strip UTF-8 BOM
+    let header_clean = header_line.trim_start_matches('\u{feff}');
     let sep = opts.sep.unwrap_or_else(|| detect_sep(header_clean));
     let headers = split_csv_line(header_clean, sep);
 
@@ -313,32 +354,31 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
     let radius_km = if opts.radius_km.is_finite() && opts.radius_km > 0.0 { opts.radius_km.clamp(0.001, 50.0) } else { 1.0 };
 
     let mut stats = BatchStats::default();
-    let mut raw_chunk: Vec<String> = Vec::with_capacity(CHUNK_ROWS);
-    let mut line = String::new();
+    let mut parsed_rows: Vec<Vec<String>> = Vec::with_capacity(CHUNK_ROWS);
+    let mut record = String::new();
     loop {
-        raw_chunk.clear();
-        while raw_chunk.len() < CHUNK_ROWS {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
+        parsed_rows.clear();
+        let mut chunk_bytes = 0usize;
+        while parsed_rows.len() < CHUNK_ROWS && chunk_bytes < MAX_CHUNK_BYTES {
+            if !read_csv_record(&mut reader, &mut record, MAX_CSV_RECORD)? {
                 break;
             }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
+            if record.is_empty() {
                 continue;
             }
-            raw_chunk.push(trimmed.to_string());
+            chunk_bytes = chunk_bytes.saturating_add(record.len());
+            parsed_rows.push(split_csv_line(&record, sep));
         }
-        if raw_chunk.is_empty() {
+        if parsed_rows.is_empty() {
             break;
         }
-        let parsed_rows: Vec<Vec<String>> = raw_chunk.iter().map(|l| split_csv_line(l, sep)).collect();
         let n_rows = parsed_rows.len();
         let results: Vec<RowOut> = if threads == 1 || n_rows < 16 {
             parsed_rows.iter().map(|row| geocode_row(w, row, q_idx, lon_idx, lat_idx, opts, radius_km)).collect()
         } else {
             let chunk_size = n_rows.div_ceil(threads);
             let mut parts: Vec<Vec<RowOut>> = Vec::with_capacity(threads);
+            let mut panicked = false;
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for slice in parsed_rows.chunks(chunk_size) {
@@ -347,17 +387,26 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
                     }));
                 }
                 for h in handles {
-                    parts.push(h.join().unwrap_or_default());
+                    match h.join() {
+                        Ok(part) => parts.push(part),
+                        Err(_) => panicked = true,
+                    }
                 }
             });
+            if panicked {
+                return Err(io::Error::other("batch worker panicked"));
+            }
             let mut merged = Vec::with_capacity(n_rows);
             for p in parts {
                 merged.extend(p);
             }
+            if merged.len() != n_rows {
+                return Err(io::Error::other("batch worker result count mismatch"));
+            }
             merged
         };
 
-        for (raw, res) in raw_chunk.iter().zip(results.iter()) {
+        for (row, res) in parsed_rows.iter().zip(results.iter()) {
             stats.rows += 1;
             if res.matched {
                 stats.matched += 1;
@@ -365,7 +414,16 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
             if res.interpolated {
                 stats.interpolated += 1;
             }
-            writer.write_all(raw.as_bytes())?;
+            // Write normalized input columns (padding short ragged rows to `headers.len()`) so appended
+            // `tachyon_*` columns always align with the output header, including multi-line quoted cells.
+            let n_cols = headers.len().max(row.len());
+            for c in 0..n_cols {
+                if c > 0 {
+                    writer.write_all(&[sep])?;
+                }
+                let cell = row.get(c).map(String::as_str).unwrap_or("");
+                write_csv_field(&mut writer, cell, sep)?;
+            }
             let fields = [
                 res.lon.as_str(),
                 res.lat.as_str(),
@@ -439,6 +497,13 @@ fn geocode_row(
 
 /// Runs batch geocoding from file paths (`"-"` for stdin / stdout).
 pub fn run_files(w: &World, input: &str, output: &str, opts: &BatchOpts) -> io::Result<BatchStats> {
+    if input != "-" && output != "-" {
+        let same = input == output
+            || (std::fs::canonicalize(input).ok().is_some_and(|a| std::fs::canonicalize(output).ok().is_some_and(|b| a == b)));
+        if same {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--in and --out must not point to the same file"));
+        }
+    }
     let reader: Box<dyn BufRead> = if input == "-" {
         Box::new(BufReader::new(io::stdin().lock()))
     } else {
@@ -465,5 +530,14 @@ mod tests {
             split_csv_line(r#"1,"Stephansplatz 1, 1010 Wien","quoted ""ok"""#, b','),
             vec!["1", "Stephansplatz 1, 1010 Wien", r#"quoted "ok""#]
         );
+        // Trailing space after closing quote must not truncate remaining fields
+        assert_eq!(split_csv_line(r#""Stephansplatz 1" ,Wien"#, b','), vec!["Stephansplatz 1", "Wien"]);
+        // Multi-line quoted RFC-4180 record
+        let mut rd = BufReader::new(&b"\"line1\nline2\",Wien\nnext,Graz\n"[..]);
+        let mut rec = String::new();
+        assert!(read_csv_record(&mut rd, &mut rec, MAX_CSV_RECORD).unwrap());
+        assert_eq!(split_csv_line(&rec, b','), vec!["line1\nline2", "Wien"]);
+        assert!(read_csv_record(&mut rd, &mut rec, MAX_CSV_RECORD).unwrap());
+        assert_eq!(split_csv_line(&rec, b','), vec!["next", "Graz"]);
     }
 }

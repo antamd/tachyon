@@ -20,11 +20,12 @@ services:
       TACHYON_SHARDS: "${TACHYON_SHARDS:-at}"
     volumes:
       - tachyon-shards:/data
-    entrypoint: ["/bin/sh", "-eu", "-c"]
+    entrypoint: ["/bin/sh", "-euf", "-c"]
     command:
       - |
         REPO="marselnenaj/tachyon/shards"
-        TOKEN=$$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:$${REPO}:pull" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        TOKEN=$$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "https://ghcr.io/token?service=ghcr.io&scope=repository:$${REPO}:pull" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        [ -n "$$TOKEN" ]
         for raw in $$TACHYON_SHARDS; do
           cc=$$(printf '%s' "$$raw" | tr '[:upper:]' '[:lower:]')
           case "$$cc" in
@@ -32,11 +33,11 @@ services:
             *) echo "Invalid shard: $$raw" >&2; exit 1 ;;
           esac
           TAG="v4-$$cc"
-          if ! MANIFEST=$$(curl -fsSL -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}" 2>/dev/null); then
+          if ! MANIFEST=$$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}" 2>/dev/null); then
             TAG="v3-$$cc"
-            MANIFEST=$$(curl -fsSL -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}")
+            MANIFEST=$$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}")
           fi
-          printf '%s' "$$MANIFEST" | tr -d '\n\r' | awk -F'"digest":"sha256:' '{
+          LAYERS=$$(printf '%s' "$$MANIFEST" | tr -d '\n\r' | awk -F'"digest":"sha256:' '{
             for (i = 2; i <= NF; i++) {
               d = $$i; sub(/".*$$/, "", d)
               t = $$i
@@ -46,17 +47,19 @@ services:
                 print d " " t
               }
             }
-          }' | while IFS=' ' read -r digest title; do
+          }')
+          [ -n "$$LAYERS" ] || { echo "No layers found for $$TAG" >&2; exit 1; }
+          printf '%s\n' "$$LAYERS" | while IFS=' ' read -r digest title; do
             case "$$digest" in *[!0-9a-f]*) exit 1 ;; esac
             [ "$${#digest}" -eq 64 ] || exit 1
-            case "$$title" in */*|*..*) exit 1 ;; esac
+            case "$$title" in */*|*..*|.*|-*|*[!A-Za-z0-9._-]*) exit 1 ;; esac
             dest="/data/$$title"
             if [ -f "$$dest" ] && [ "$$(sha256sum "$$dest" | awk '{print $$1}')" = "$$digest" ]; then
               echo "$$title: up to date"
               continue
             fi
             echo "Downloading $$title ($$TAG)..."
-            curl -fSL --retry 3 --retry-delay 5 -H "Authorization: Bearer $${TOKEN}" "https://ghcr.io/v2/$${REPO}/blobs/sha256:$${digest}" -o "$${dest}.part"
+            curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 5 -H "Authorization: Bearer $${TOKEN}" "https://ghcr.io/v2/$${REPO}/blobs/sha256:$${digest}" -o "$${dest}.part"
             [ "$$(sha256sum "$${dest}.part" | awk '{print $$1}')" = "$$digest" ]
             mv -f "$${dest}.part" "$$dest"
           done

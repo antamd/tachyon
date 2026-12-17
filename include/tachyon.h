@@ -35,6 +35,11 @@ TachyonWorld *tachyon_open(const char *path, size_t expand_cache_mb);
  * Hot-reload the shard directory after offline packs are downloaded, updated, or removed.
  * Unchanged `.idx` files keep their existing mmap without re-reading.
  *
+ * IMPORTANT: Because `.idx` files are memory-mapped, callers MUST update them atomically
+ * (write to a temporary file in the same filesystem and rename over the target path; on
+ * Windows use versioned filenames or close before replacing). Overwriting or truncating a
+ * mapped `.idx` file in place can cause SIGBUS or undefined behaviour.
+ *
  * @return Number of loaded shards (>= 0) on success, or -1 on error.
  */
 int tachyon_reload(TachyonWorld *world);
@@ -44,8 +49,11 @@ int tachyon_reload(TachyonWorld *world);
  *
  * Pass NAN for unused lon/lat/zoom, 0 for default limit (10), and NULL or "" for unused
  * lang, bbox ("minlon,minlat,maxlon,maxlat"), layer (comma-separated), or osm_tag (comma-separated).
+ * Invalid UTF-8 in filter/bbox strings or malformed bbox strings fail closed and return an
+ * empty FeatureCollection.
  *
- * Free the returned non-null string with tachyon_string_free().
+ * @return Newly allocated UTF-8 JSON string (free with tachyon_string_free()), or NULL if
+ *         world is NULL or an internal error occurred.
  */
 char *tachyon_search(
     const TachyonWorld *world,
@@ -64,9 +72,11 @@ char *tachyon_search(
  * Reverse geocoding around (lon, lat) returning a Photon-compatible GeoJSON string.
  *
  * Pass 0 for default limit (5), NAN or <= 0 for default radius_km (1.0), and NULL or ""
- * for unused lang, layer, or osm_tag.
+ * for unused lang, layer, or osm_tag. Invalid UTF-8 in filter strings fails closed and
+ * returns an empty FeatureCollection.
  *
- * Free the returned non-null string with tachyon_string_free().
+ * @return Newly allocated UTF-8 JSON string (free with tachyon_string_free()), or NULL if
+ *         world is NULL or an internal error occurred.
  */
 char *tachyon_reverse(
     const TachyonWorld *world,
@@ -83,14 +93,20 @@ char *tachyon_reverse(
  * Return a JSON array describing every loaded offline shard (cc, file, entries,
  * house_numbers, bytes, format, rev, built, data_date, bbox).
  *
- * Free the returned non-null string with tachyon_string_free().
+ * @return Newly allocated UTF-8 JSON string (free with tachyon_string_free()), or NULL if
+ *         world is NULL or an internal error occurred.
  */
 char *tachyon_info(const TachyonWorld *world);
 
 /** Free a string returned by tachyon_search, tachyon_reverse, or tachyon_info. Safe with NULL. */
 void tachyon_string_free(char *s);
 
-/** Close and free a handle returned by tachyon_open. Safe with NULL. */
+/**
+ * Close and free a handle returned by tachyon_open. Safe with NULL.
+ *
+ * IMPORTANT: Callers must ensure no concurrent tachyon_search(), tachyon_reverse(),
+ * tachyon_info(), or tachyon_reload() calls are still executing on `world`.
+ */
 void tachyon_close(TachyonWorld *world);
 
 #ifdef __cplusplus

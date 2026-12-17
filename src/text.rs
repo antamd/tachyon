@@ -198,8 +198,8 @@ pub fn fold(t: &str) -> String {
         // Greek final sigma
         'ς' => out.push('σ'),
         c if c.is_alphanumeric() => out.push(c),
-        // marks that belong to the letter in Indic and South-East Asian scripts
-        c if c as u32 >= 0x900 && is_combining_mark(c) => out.push(c),
+        // marks that belong to the letter in Indic and South-East Asian scripts (exclude Unicode variation selectors)
+        c if c as u32 >= 0x900 && !matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF) && is_combining_mark(c) => out.push(c),
         _ => {
             if !out.ends_with(' ') && !out.is_empty() {
                 out.push(' ')
@@ -360,6 +360,44 @@ pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
         };
         if alt.is_some() {
             return alt;
+        }
+    }
+    // Multilingual shards (CH, LU, BE, CA) where two enabled language tables canonicalize the same abbreviation
+    // in opposite directions (e.g. FR "place"->"pl" vs NL "pl"->"plein" / DE "pl"->"platz", EN "boulevard"->"blvd"
+    // vs FR "boul"->"bd"): bridge both forms at query time so existing shards match without rebuilding.
+    if langs & (DE | FR) == (DE | FR) {
+        let alt = match w {
+            "platz" => Some("pl"),
+            "pl" => Some("platz"),
+            "sankt" => Some("st"),
+            "st" => Some("sankt"),
+            "doktor" => Some("dr"),
+            "dr" => Some("doktor"),
+            _ => None,
+        };
+        if alt.is_some() {
+            return alt;
+        }
+    }
+    if langs & (NL | FR) == (NL | FR) {
+        let alt = match w {
+            "plein" => Some("pl"),
+            "pl" => Some("plein"),
+            "sint" => Some("st"),
+            "st" => Some("sint"),
+            "dokter" => Some("dr"),
+            "dr" => Some("dokter"),
+            _ => None,
+        };
+        if alt.is_some() {
+            return alt;
+        }
+    }
+    if langs & (EN | FR) == (EN | FR) {
+        match w {
+            "blvd" => return Some("bd"),
+            "bd" => return Some("blvd"),
+            _ => {}
         }
     }
     None
@@ -539,14 +577,14 @@ const ABBR_ID: &[(&str, &str)] = &[("psn", "persiaran"), ("lbh", "lebuh"), ("lbr
 const ABBR_VI: &[(&str, &str)] = &[("dg", "duong")];
 const ABBR_AR: &[(&str, &str)] = &[("ش", "شارع"), ("ط", "طريق")];
 const ABBR_HE: &[(&str, &str)] = &[("רח", "רחוב"), ("שד", "שדרות"), ("דר", "דרך"), ("ככר", "כיכר")];
-const ABBR_UZ: &[(&str, &str)] = &[("koch", "kochasi"), ("kuch", "kochasi"), ("кўч", "кўчаси"), ("куч", "кўчаси")];
+const ABBR_UZ: &[(&str, &str)] = &[("koch", "kochasi"), ("kuch", "kochasi"), ("куч", "кучаси")];
 const ABBR_AZ: &[(&str, &str)] = &[("kuc", "kucesi"), ("pr", "prospekti"), ("dong", "dongesi"), ("meyd", "meydani")];
 const ABBR_IS: &[(&str, &str)] = &[("gt", "gata"), ("br", "braut"), ("vg", "vegur")];
 const ABBR_SQ: &[(&str, &str)] = &[("rr", "rruga"), ("blv", "bulevardi"), ("sh", "sheshi")];
 const ABBR_KA: &[(&str, &str)] = &[("ქ", "ქუჩა"), ("გამზ", "გამზირი"), ("ჩიხ", "ჩიხი"), ("შეს", "შესახვევი")];
 const ABBR_HY: &[(&str, &str)] = &[("փ", "փողոց"), ("պ", "պողոտա"), ("պող", "պողոտա"), ("նրբ", "նրբանցք")];
-const ABBR_FA: &[(&str, &str)] = &[("خ", "خيابان"), ("ك", "كوچه"), ("بلوار", "بلوار"), ("ميدان", "ميدان")];
-const ABBR_TH: &[(&str, &str)] = &[("ถ", "ถนน"), ("ซ", "ซอย")];
+const ABBR_FA: &[(&str, &str)] = &[("خ", "خيابان"), ("ك", "كوچه")];
+const ABBR_TH: &[(&str, &str)] = &[];
 const ABBR_KO: &[(&str, &str)] = &[];
 const ABBR_TL: &[(&str, &str)] = &[("brgy", "barangay"), ("bgy", "barangay"), ("subd", "subdivision")];
 
@@ -790,7 +828,8 @@ pub fn normalize_numbers(q: &str) -> String {
     let mut i = 0;
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     while i < chars.len() {
-        let j = (i..chars.len()).find(|&k| !(KANJI_DIGITS.contains(chars[k]) || chars[k] == '十')).unwrap_or(chars.len());
+        let limit = (i + 4).min(chars.len());
+        let j = (i..limit).find(|&k| !(KANJI_DIGITS.contains(chars[k]) || chars[k] == '十')).unwrap_or(limit);
         if j > i && j - i <= 3 && j < chars.len() && matches!(chars[j], '丁' | '番' | '号') {
             if let Some(n) = kanji_number(&chars[i..j]) {
                 out.extend(n.to_string().chars());
@@ -804,6 +843,7 @@ pub fn normalize_numbers(q: &str) -> String {
     chars = out;
     let digit = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_digit());
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut run_has_dash = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -812,6 +852,7 @@ pub fn normalize_numbers(q: &str) -> String {
         if matches!(c, '−' | '‐' | '‑' | '‒' | '–' | '—' | 'ー' | '―' | '－' | 'ｰ') && digit(prev) && digit(chars.get(i + 1))
         {
             out.push('-');
+            run_has_dash = true;
             i += 1;
             continue;
         }
@@ -820,6 +861,7 @@ pub fn normalize_numbers(q: &str) -> String {
             let skip = if chars.get(i + 1) == Some(&'地') { 2 } else { 1 };
             if digit(chars.get(i + skip)) {
                 out.push('-');
+                run_has_dash = true;
                 i += skip;
                 continue;
             }
@@ -830,12 +872,14 @@ pub fn normalize_numbers(q: &str) -> String {
             }
         }
         // 号 closing a block and house ("604-3号")
-        if c == '号' && digit(prev) {
-            let tail: String = out.iter().rev().take_while(|c| c.is_ascii_digit() || **c == '-').collect();
-            if tail.contains('-') {
-                i += 1;
-                continue;
-            }
+        if c == '号' && digit(prev) && run_has_dash {
+            i += 1;
+            continue;
+        }
+        if c == '-' {
+            run_has_dash = true;
+        } else if !c.is_ascii_digit() {
+            run_has_dash = false;
         }
         out.push(c);
         i += 1;
@@ -1433,6 +1477,21 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             let num_tok = strip_num_prefix(raw).or_else(|| t.starts_with(|c: char| c.is_ascii_digit()).then_some(t));
             if let Some(ntok) = num_tok {
                 let lead = ntok.bytes().take_while(u8::is_ascii_digit).count();
+                // Hyphenated ordinal street words ("3-ioji", "3-oji", "1-asis", "5-th", "3-я"): keep both
+                // the number and ordinal suffix in `out.text` (matching how `words()` indexes street names)
+                // so the ordinal number is never mistaken for a house number (#64).
+                if (1..=3).contains(&lead) && ntok.as_bytes().get(lead) == Some(&b'-') {
+                    let suf = &ntok[lead + 1..];
+                    if is_hyphen_ordinal_suffix(suf) {
+                        out.text.push_str(&ntok[..lead]);
+                        out.text.push(' ');
+                        out.text.push_str(suf);
+                        out.text.push(' ');
+                        seg_has_text = true;
+                        attach_letter = false;
+                        continue;
+                    }
+                }
                 let norm = crate::build::norm_num(ntok);
                 // Attach a following single ASCII letter ("12 a" -> "12a") when the token ends with a digit
                 // and is not a standalone postcode before any street or place text.
@@ -1775,14 +1834,14 @@ const STREET_KIND_ID: &[&str] = &["jalan", "jl", "jln", "gang", "gg", "lorong", 
 const STREET_KIND_VI: &[&str] = &["duong", "pho", "ngo", "hem", "ngach"];
 const STREET_KIND_AR: &[&str] = &["شارع", "طريق", "ميدان", "جاده", "زقاق", "ساحه"];
 const STREET_KIND_HE: &[&str] = &["רחוב", "שדרות", "דרך", "סמטה", "כיכר", "כביש"];
-const STREET_KIND_UZ: &[&str] = &["kochasi", "kuchasi", "shohkochasi", "кўчаси"];
+const STREET_KIND_UZ: &[&str] = &["kochasi", "kuchasi", "shohkochasi", "кучаси"];
 const STREET_KIND_AZ: &[&str] = &["kucesi", "prospekti", "dongesi", "meydani", "yolu"];
 const STREET_KIND_IS: &[&str] = &["gata", "braut", "vegur", "stigur", "torg"];
 const STREET_KIND_SQ: &[&str] = &["rruga", "bulevardi", "sheshi", "lagjja"];
 const STREET_KIND_KA: &[&str] = &["ქუჩა", "გამზირი", "ჩიხი", "შესახვევი", "მოედანი"];
 const STREET_KIND_HY: &[&str] = &["փողոց", "պողոտա", "նրբանցք", "հրապարակ"];
 const STREET_KIND_FA: &[&str] = &["خيابان", "كوچه", "بلوار", "ميدان", "بزرگراه"];
-const STREET_KIND_TH: &[&str] = &["ถนน", "ซอย"];
+const STREET_KIND_TH: &[&str] = &[];
 const STREET_KIND_KO: &[&str] = &["대로", "로", "길"];
 const STREET_KIND_TL: &[&str] = &["barangay", "subdivision", "kalye"];
 
@@ -1865,7 +1924,43 @@ const ADMIN_QUAL_DE: &[&str] = &[
     "kreis",
 ];
 const ADMIN_QUAL_ET: &[&str] = &["linn", "vald", "alev", "alevik", "kula", "asula", "linnaosa"];
-const ADMIN_QUAL_LT: &[&str] = &["mstl", "miestelis", "miestas", "kaimas", "k", "seniunija", "sen", "raj", "rajonas", "savivaldybe", "sav"];
+/// Whether `suf` after `<digits>-` is an ordinal suffix used in numbered street names (Lithuanian `3-ioji`,
+/// `3-oji`, `1-asis`, `3-iasis`; English `1-st`, `2-nd`, `3-rd`, `4-th`; French `1-er`, `2-eme`; Cyrillic
+/// `3-я`, `2-й`, `3-ая`, `2-ой`). Excludes nouns like Japanese `3-chome` and numeric ranges like `12-14`.
+fn is_hyphen_ordinal_suffix(suf: &str) -> bool {
+    if suf.is_empty() || suf.len() > 8 {
+        return false;
+    }
+    let low = fold(suf);
+    matches!(
+        low.as_str(),
+        "oji"
+            | "ioji"
+            | "asis"
+            | "iasis"
+            | "st"
+            | "nd"
+            | "rd"
+            | "th"
+            | "er"
+            | "re"
+            | "eme"
+            | "me"
+            | "te"
+            | "ste"
+            | "я"
+            | "и"
+            | "е"
+            | "ая"
+            | "ии"
+            | "ое"
+            | "ои"
+            | "ыи"
+    )
+}
+
+const ADMIN_QUAL_LT: &[&str] =
+    &["mstl", "miestelis", "miestas", "m", "kaimas", "k", "seniunija", "sen", "raj", "rajonas", "savivaldybe", "sav"];
 const ADMIN_QUAL_LV: &[&str] = &["novads", "pagasts", "pilseta", "ciems", "nov", "pag"];
 const ADMIN_QUAL_PL: &[&str] = &["gmina", "gm", "miasto", "wies", "powiat"];
 const ADMIN_QUAL_CS: &[&str] = &["obec", "mesto", "okres"];

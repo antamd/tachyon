@@ -64,8 +64,8 @@ fn typo_body_popcnt<M: Mask>(
         return;
     }
     let span = b - a;
-    let maxd32 = maxd as u32;
-    let maxp32 = (3 * maxd) as u32;
+    let maxd32 = u32::try_from(maxd).unwrap_or(u32::MAX);
+    let maxp32 = maxd32.saturating_mul(3);
     let has_pairs = !pairs.is_empty();
     let mut base = lo;
     while base < hi {
@@ -148,7 +148,7 @@ fn typo_body<M: Mask>(
             let i = base + bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let m = masks[i].wide();
-            if more_than(qm & !m, maxd) || more_than(m & !qm, maxd) || (has_pairs && more_than(qp & !pairs[i], 3 * maxd)) {
+            if more_than(qm & !m, maxd) || more_than(m & !qm, maxd) || (has_pairs && more_than(qp & !pairs[i], maxd.saturating_mul(3))) {
                 continue;
             }
             out.push(i as u32);
@@ -219,8 +219,8 @@ unsafe fn typo_avx2<M: Mask>(
         return;
     }
     let span = b - a;
-    let maxd32 = maxd as u32;
-    let maxp32 = (3 * maxd) as u32;
+    let maxd32 = u32::try_from(maxd).unwrap_or(u32::MAX);
+    let maxp32 = maxd32.saturating_mul(3);
     let va = _mm256_set1_epi8(a as i8);
     let vspan = _mm256_set1_epi8(span as i8);
     let mut base = lo;
@@ -319,7 +319,8 @@ unsafe fn prefix_avx2<M: Mask>(
 
 /// ARM64 NEON 16-lane length filter + hardware `cnt` popcount.
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[target_feature(enable = "neon")]
+#[inline]
 unsafe fn neon_block_bits16(
     ptr: *const u8,
     va: std::arch::aarch64::uint8x16_t,
@@ -361,8 +362,8 @@ unsafe fn typo_neon<M: Mask>(
         return;
     }
     let span = b - a;
-    let maxd32 = maxd as u32;
-    let maxp32 = (3 * maxd) as u32;
+    let maxd32 = u32::try_from(maxd).unwrap_or(u32::MAX);
+    let maxp32 = maxd32.saturating_mul(3);
     let va = vdupq_n_u8(a);
     let vspan = vdupq_n_u8(span);
     let bit_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -438,7 +439,11 @@ unsafe fn prefix_neon<M: Mask>(
 fn fast_neon() -> bool {
     use std::sync::OnceLock;
     static FAST: OnceLock<bool> = OnceLock::new();
-    *FAST.get_or_init(|| std::env::var_os("TACHYON_NO_SIMD").is_none() && std::env::var_os("ORTOLAN_NO_SIMD").is_none())
+    *FAST.get_or_init(|| {
+        std::env::var_os("TACHYON_NO_SIMD").is_none()
+            && std::env::var_os("ORTOLAN_NO_SIMD").is_none()
+            && std::arch::is_aarch64_feature_detected!("neon")
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

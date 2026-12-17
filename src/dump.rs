@@ -637,6 +637,9 @@ const PLACE_VALUES: [&str; 18] = [
 
 fn place(mut p: RawPlace) -> Option<Place> {
     let [lon, lat] = p.centroid?;
+    if !lon.is_finite() || !lat.is_finite() || !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+        return None;
+    }
     let mut names: Vec<String> = Vec::new();
     let mut name_en = String::new();
     let mut lang_names: Vec<(u8, String)> = Vec::new();
@@ -807,6 +810,11 @@ fn place(mut p: RawPlace) -> Option<Place> {
         bbox: p.bbox,
         importance: {
             let mut imp = p.importance.unwrap_or(0.05) as f32;
+            if !imp.is_finite() {
+                imp = 0.05;
+            } else {
+                imp = imp.clamp(0.0, 1.0);
+            }
             // gentle build-time tie-breaker from population and wikidata (0 bytes in shard)
             if kind == Kind::Place {
                 if p.extra.population > 0 {
@@ -910,8 +918,16 @@ pub fn read_frames<T: Send>(
                         .ok_or_else(|| std::io::Error::other(format!("truncated zstd frame at byte {off}")))?,
                 );
                 // (skippable frames, such as pzstd's frame sizes, carry no text)
-                if magic & 0xFFFF_FFF0 != 0x184D_2A50 && !feed.send(Job::Frame(rest[..len].to_vec())) {
-                    return Ok(());
+                if magic & 0xFFFF_FFF0 != 0x184D_2A50 {
+                    if len > MAX_FRAME {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("compressed zstd frame at byte {off} exceeds {} MB", MAX_FRAME >> 20),
+                        ));
+                    }
+                    if !feed.send(Job::Frame(rest[..len].to_vec())) {
+                        return Ok(());
+                    }
                 }
                 off += len;
             }
@@ -927,9 +943,12 @@ pub fn is_multi_frame(data: &[u8]) -> bool {
     data.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_some_and(|b| u32::from_le_bytes(b) & 0xFFFF_FFF0 == 0x184D_2A50)
 }
 
-/// Whether a file starts like zstd.
+/// Whether a file starts like zstd (standard frame magic or pzstd skippable frame magic).
 pub fn is_zstd(head: &[u8]) -> bool {
-    head.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_some_and(|b| u32::from_le_bytes(b) == 0xFD2F_B528)
+    head.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).is_some_and(|b| {
+        let m = u32::from_le_bytes(b);
+        m == 0xFD2F_B528 || (m & 0xFFFF_FFF0 == 0x184D_2A50)
+    })
 }
 
 /// The most text a frame may hold once decompressed, and the longest line: a dump's frames hold a few megabytes
@@ -1079,8 +1098,10 @@ fn run<T: Send>(
                         Job::Frame(z) => {
                             // (decompressed through a bounded reader: a small frame may expand to any size)
                             let mut text = Vec::new();
-                            let read = zstd::stream::read::Decoder::with_buffer(&z[..])
-                                .and_then(|d| d.take(MAX_FRAME as u64 + 1).read_to_end(&mut text));
+                            let read = zstd::stream::read::Decoder::with_buffer(&z[..]).and_then(|mut d| {
+                                d.window_log_max(24)?;
+                                d.take(MAX_FRAME as u64 + 1).read_to_end(&mut text)
+                            });
                             let failed = match read {
                                 Err(e) => Some(format!("a zstd frame of the dump: {e}")),
                                 Ok(_) if text.len() > MAX_FRAME => {

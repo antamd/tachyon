@@ -109,6 +109,20 @@ pub struct RegisterStreet {
     pub numbers: Vec<(String, f64, f64)>,
 }
 
+/// One row of an official address register streamed directly into `Builder::add_register_address`
+/// without buffering the entire country in an intermediate hash map.
+pub struct RegisterAddress<'a> {
+    pub street: &'a str,
+    pub alt_streets: &'a [&'a str],
+    pub number: &'a str,
+    pub postcode: &'a str,
+    pub city: &'a str,
+    pub district: &'a str,
+    pub cc: &'a str,
+    pub lon: f64,
+    pub lat: f64,
+}
+
 /// Texts numbered in the order they are first seen. Each text is stored once: an open-addressing table of
 /// ids finds it by its hash, which is kept so a reading thread's batch can hand it over with the text.
 #[derive(Default)]
@@ -569,8 +583,8 @@ pub fn simplify_polyline(pts: &[(i32, i32)], tol: i32, max_pts: usize) -> Vec<(i
             let d_sq = if len_sq == 0 {
                 vx * vx + vy * vy
             } else {
-                let cross = vx * dy - vy * dx;
-                (cross * cross) / len_sq
+                let cross = vx as i128 * dy as i128 - vy as i128 * dx as i128;
+                ((cross * cross) / len_sq as i128).min(i64::MAX as i128) as i64
             };
             if d_sq > best_d {
                 best_d = d_sq;
@@ -623,6 +637,12 @@ pub struct Builder {
     merging: Option<(std::sync::mpsc::SyncSender<Vec<Rec>>, std::thread::JoinHandle<Merge>)>,
     /// records sent to the merging thread
     queued: u64,
+    /// temporary register-grouping state (freed in `finish_registers` before OSM records arrive)
+    reg_norm: Interner,
+    reg_map: FxMap<(u32, u32, u32), u32>,
+    reg_pending: Vec<u32>,
+    /// 1-entry cache `(street, postcode, city, draft_id)` for consecutive rows on the same street
+    reg_last: Option<(String, String, String, u32)>,
 }
 
 /// The second half of `add`: entries, houses and street merging. Works on numbers only, so it can run on its own
@@ -804,7 +824,7 @@ fn unit(v7: i32) -> i32 {
 }
 fn km(ax: i32, ay: i32, bx: i32, by: i32) -> f64 {
     let lat = (ay as f64 / 1e7).to_radians();
-    ((ax - bx) as f64 / 1e7 * 111.32 * lat.cos()).hypot((ay - by) as f64 / 1e7 * 110.54)
+    ((ax as i64 - bx as i64) as f64 / 1e7 * 111.32 * lat.cos()).hypot((ay as i64 - by as i64) as f64 / 1e7 * 110.54)
 }
 fn leading(h: &str) -> u32 {
     let d: String = h.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1182,6 +1202,10 @@ impl Builder {
             m: Merge::default(),
             merging: None,
             queued: 0,
+            reg_norm: Interner::default(),
+            reg_map: FxMap::default(),
+            reg_pending: Vec::new(),
+            reg_last: None,
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -1226,57 +1250,191 @@ impl Builder {
         let Some((tx, _)) = self.merging.as_ref() else { return };
         tx.send(recs).expect("the merging thread stopped");
     }
+    /// Interns `s` lowercased into `self.reg_norm` using a stack buffer for ASCII strings (zero heap alloc).
+    fn intern_reg_key(&mut self, s: &str) -> u32 {
+        if s.is_ascii() && s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII bytes lowercased remain valid UTF-8.
+            let low = unsafe { std::str::from_utf8_unchecked(&buf[..s.len()]) };
+            self.reg_norm.id(low)
+        } else {
+            let low = s.to_lowercase();
+            self.reg_norm.id(&low)
+        }
+    }
+
+    /// Streams one official address register row directly into the builder, interning house-number strings and
+    /// coordinates immediately so multi-million-row national registers do not allocate an intermediate map of
+    /// heap `String`s. Multiple register files for the same country merge seamlessly onto the same street draft.
+    ///
+    /// Returns `(created_new_street, accepted_number)`. Call `finish_registers` after all registers are loaded
+    /// (also called automatically before OSM records or `finish`).
+    pub fn add_register_address(&mut self, a: RegisterAddress<'_>) -> (bool, bool) {
+        if !a.lon.is_finite() || !a.lat.is_finite() || !(-180.0..=180.0).contains(&a.lon) || !(-90.0..=90.0).contains(&a.lat) {
+            return (false, false);
+        }
+        let st = a.street.trim();
+        let hn = a.number.trim();
+        if st.is_empty() || hn.is_empty() || hn.len() > 64 {
+            return (false, false);
+        }
+        self.settle();
+        let pc = a.postcode.trim();
+        let ci = a.city.trim();
+        let di = a.district.trim();
+        let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| (ls == st && lp == pc && lc == ci).then_some(*lid));
+        let (id, created) = if let Some(existing) = cached {
+            (existing, false)
+        } else {
+            let key = self.n.street_key(st);
+            let reg_key = (key, self.intern_reg_key(pc), self.intern_reg_key(ci));
+            let res = if let Some(&existing) = self.reg_map.get(&reg_key) {
+                (existing, false)
+            } else {
+                let adm = self.n.adm(ci, di, "", "", a.cc, "");
+                let postcode = self.n.strs.id(pc);
+                let class = self.n.class("highway", "residential");
+                let names = vec![self.n.strs.id(st)];
+                let id = self.m.drafts.len() as u32;
+                self.m.drafts.push(Draft {
+                    kind: Kind::Street as u8,
+                    rank: 1,
+                    osm_type: 0,
+                    from_houses: false,
+                    register: true,
+                    class,
+                    names,
+                    name_en: 0,
+                    street: 0,
+                    hnr: 0,
+                    postcode,
+                    adm,
+                    x: 0,
+                    y: 0,
+                    ext: [0; 4],
+                    imp: 0.05,
+                    span: 0.0,
+                    osm_id: 0,
+                    nums: Vec::new(),
+                    lang_names: Vec::new(),
+                    lines: Vec::new(),
+                });
+                let city = self.n.adms[adm as usize][0];
+                self.m.note_adm(adm, city);
+                self.m.street_at.entry((key, city, postcode)).or_insert(id);
+                self.m.by_name.entry(key).or_default().push(id);
+                self.reg_map.insert(reg_key, id);
+                self.reg_pending.push(id);
+                self.stats.register_streets += 1;
+                (id, true)
+            };
+            match &mut self.reg_last {
+                Some((ls, lp, lc, lid)) => {
+                    ls.clear();
+                    ls.push_str(st);
+                    lp.clear();
+                    lp.push_str(pc);
+                    lc.clear();
+                    lc.push_str(ci);
+                    *lid = res.0;
+                }
+                None => self.reg_last = Some((st.to_string(), pc.to_string(), ci.to_string(), res.0)),
+            }
+            res
+        };
+
+        // Attach alternate multilingual street names (e.g. Belgian BeST NL/FR/DE)
+        for &alt in a.alt_streets {
+            let alt = alt.trim();
+            if !alt.is_empty() && !self.m.drafts[id as usize].names.iter().any(|&nid| self.n.strs.get(nid).eq_ignore_ascii_case(alt)) {
+                let nid = self.n.strs.id(alt);
+                self.m.drafts[id as usize].names.push(nid);
+            }
+        }
+        // Fill district if a later row supplies one
+        if !di.is_empty() {
+            let adm_id = self.m.drafts[id as usize].adm as usize;
+            let cur_dist = self.n.adms[adm_id][1];
+            if self.n.strs.get(cur_dist).is_empty() {
+                let mut tuple = self.n.adms[adm_id];
+                tuple[1] = self.n.strs.id(di);
+                let new_adm = self.n.adm_of(tuple);
+                self.m.drafts[id as usize].adm = new_adm;
+                self.m.note_adm(new_adm, tuple[0]);
+            }
+        }
+
+        let (x, y) = (e7(a.lon), e7(a.lat));
+        let hn_id = self.n.strs.id(hn);
+        let d = &mut self.m.drafts[id as usize];
+        // Fast-path adjacent box/apartment duplicates (common in sorted registers like BeST / BAN / BAG)
+        if d.nums.last().is_some_and(|n| n.0 == hn_id) {
+            return (created, false);
+        }
+        if d.nums.len() >= 30_000 {
+            let strs = &self.n.strs;
+            d.nums.sort_by(|a, b| strs.get(a.0).cmp(strs.get(b.0)));
+            d.nums.dedup_by(|a, b| a.0 == b.0);
+        }
+        if d.nums.len() < 30_000 {
+            d.nums.push((hn_id, x, y, 0));
+            return (created, true);
+        }
+        (created, false)
+    }
+
+    /// Finalizes all streamed register streets (deterministic sort + dedup of house numbers, centroid/extent
+    /// and importance computation) and releases temporary grouping tables before OSM records are merged.
+    pub fn finish_registers(&mut self) {
+        self.reg_last = None;
+        if self.reg_pending.is_empty() {
+            self.reg_map = FxMap::default();
+            self.reg_norm = Interner::default();
+            return;
+        }
+        self.settle();
+        let pending = std::mem::take(&mut self.reg_pending);
+        self.reg_map = FxMap::default();
+        self.reg_norm = Interner::default();
+        let strs = &self.n.strs;
+        for id in pending {
+            let d = &mut self.m.drafts[id as usize];
+            if d.nums.is_empty() {
+                continue;
+            }
+            d.nums.sort_by(|a, b| strs.get(a.0).cmp(strs.get(b.0)));
+            d.nums.dedup_by(|a, b| a.0 == b.0);
+            d.nums.shrink_to_fit();
+            let (ext, px, py) = spread(d.nums.iter().map(|n| (n.1, n.2))).unwrap_or(([0; 4], d.nums[0].1, d.nums[0].2));
+            d.ext = ext;
+            d.x = px;
+            d.y = py;
+            d.imp = 0.05 + 0.01 * (d.nums.len() as f32).ln_1p().min(5.0);
+            self.stats.register_numbers += d.nums.len() as u64;
+        }
+    }
+
     pub fn add_register_street(&mut self, s: RegisterStreet) {
         if s.names.is_empty() || s.numbers.is_empty() {
             return;
         }
-        self.settle();
-        let key = self.n.street_key(&s.names[0]);
-        let adm = self.n.adm(&s.city, &s.district, "", "", &s.cc, "");
-        let postcode = self.n.strs.id(&s.postcode);
-        let class = self.n.class("highway", "residential");
-        let names = s.names.iter().map(|n| self.n.strs.id(n)).collect();
-        let mut nums = Vec::with_capacity(s.numbers.len());
-        let (mut x, mut y) = (0, 0);
+        let alts: Vec<&str> = s.names.iter().skip(1).map(String::as_str).collect();
         for (h, lon, lat) in &s.numbers {
-            (x, y) = (e7(*lon), e7(*lat));
-            if !h.is_empty() {
-                nums.push((self.n.strs.id(h), x, y, 0));
-            }
+            self.add_register_address(RegisterAddress {
+                street: &s.names[0],
+                alt_streets: &alts,
+                number: h,
+                postcode: &s.postcode,
+                city: &s.city,
+                district: &s.district,
+                cc: &s.cc,
+                lon: *lon,
+                lat: *lat,
+            });
         }
-        self.stats.register_streets += 1;
-        self.stats.register_numbers += nums.len() as u64;
-        // (a street's weight before the map's importance joins it: how many houses it has)
-        let imp = 0.05 + 0.01 * (s.numbers.len() as f32).ln_1p().min(5.0);
-        let (ext, px, py) = spread(s.numbers.iter().map(|n| (e7(n.1), e7(n.2)))).unwrap_or(([0; 4], x, y));
-        let id = self.m.drafts.len() as u32;
-        self.m.drafts.push(Draft {
-            kind: Kind::Street as u8,
-            rank: 1,
-            osm_type: 0,
-            from_houses: false,
-            register: true,
-            class,
-            names,
-            name_en: 0,
-            street: 0,
-            hnr: 0,
-            postcode,
-            adm,
-            x: px,
-            y: py,
-            ext,
-            imp,
-            span: 0.0,
-            osm_id: 0,
-            nums,
-            lang_names: Vec::new(),
-            lines: Vec::new(),
-        });
-        let city = self.n.adms[adm as usize][0];
-        self.m.note_adm(adm, city);
-        self.m.street_at.insert((key, city, postcode), id);
-        self.m.by_name.entry(key).or_default().push(id);
     }
 
     /// Counts a place for its tuple and its vote on the tuple's translated names. In place order.
@@ -1303,6 +1461,9 @@ impl Builder {
 
     /// Adds one place without the pipeline.
     pub fn add(&mut self, p: &Place) {
+        if !self.reg_pending.is_empty() {
+            self.finish_registers();
+        }
         self.settle();
         let rec = self.n.rec(p, p.lines.clone(), self.options);
         self.vote(&rec);
@@ -1321,6 +1482,9 @@ impl Builder {
 
     /// Numbers a batch here while the merging thread handles the previous one. Takes the places' lines.
     pub fn add_batch(&mut self, batch: &mut [Place]) {
+        if !self.reg_pending.is_empty() {
+            self.finish_registers();
+        }
         let mut recs = Vec::with_capacity(batch.len());
         for p in batch.iter_mut() {
             if p.kind == Kind::Street && p.key != "highway" {
@@ -1343,6 +1507,9 @@ impl Builder {
     /// it was first to number get the builder's numbers, so they are numbered as if the place were added here.
     /// Takes the batch's places; what is left of it can be dropped anywhere.
     pub fn add_local(&mut self, lb: &mut LocalBatch) {
+        if !self.reg_pending.is_empty() {
+            self.finish_registers();
+        }
         let items = std::mem::take(&mut lb.items);
         let mut map = Remap::default();
         let mut recs = Vec::with_capacity(items.len());
@@ -1584,11 +1751,14 @@ impl Builder {
                     d.ext = ext;
                 }
             }
-            d.imp = 0.05 + 0.01 * (d.nums.len() as f32).ln_1p().min(5.0);
+            d.imp = d.imp.max(0.05 + 0.01 * (d.nums.len() as f32).ln_1p().min(5.0));
         }
     }
 
     pub fn finish(mut self, out: &Path, built: &str) -> io::Result<Stats> {
+        if !self.reg_pending.is_empty() {
+            self.finish_registers();
+        }
         self.settle();
         self.attach_houses();
         self.m.street_at = FxMap::default();
@@ -1748,11 +1918,14 @@ impl Builder {
         // ---- postings: an entry is listed under its names, its extras, its street's words, its kind, and its postcode
         let mut post_at = vec![0u32; n_words + 1];
         let each_word = |i: usize, f: &mut dyn FnMut(u32)| {
-            for &t in &tok[tok_at[i] as usize..tok_at[i + 1] as usize] {
+            let entry_toks = &tok[tok_at[i] as usize..tok_at[i + 1] as usize];
+            for &t in entry_toks {
                 f(t);
             }
             for &t in &class_words[drafts[i].class as usize] {
-                f(t);
+                if !entry_toks.contains(&t) {
+                    f(t);
+                }
             }
             let pc = entry_pc_idx[i];
             if pc != NONE {
@@ -1856,7 +2029,18 @@ impl Builder {
             synonyms,
             name_langs: self.name_langs.clone(),
         };
-        let tmp = out.with_extension("part");
+        struct TempGuard(Option<std::path::PathBuf>);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut tmp_name = out.as_os_str().to_os_string();
+        tmp_name.push(format!(".part.{}", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp_name);
+        let mut tmp_guard = TempGuard(Some(tmp.clone()));
         let mut w = Writer::create(&tmp)?;
         if !v4 {
             w = w.v3();
@@ -1963,8 +2147,8 @@ impl Builder {
                 let mut off = Vec::with_capacity(n_words + 1);
                 w.begin(Sec::PostData)?;
                 for i in 0..n_words {
-                    assert!(w.len() <= u32::MAX as u64, "postings over 4 GB: split the shard");
-                    off.push(w.len() as u32);
+                    let at = u32::try_from(w.len()).map_err(|_| io::Error::other("postings over 4 GB: split the shard"))?;
+                    off.push(at);
                     let l = list(i);
                     if l.is_empty() {
                         continue;
@@ -1978,7 +2162,8 @@ impl Builder {
                     }
                     w.write(&buf)?;
                 }
-                off.push(w.len() as u32);
+                let end = u32::try_from(w.len()).map_err(|_| io::Error::other("postings over 4 GB: split the shard"))?;
+                off.push(end);
                 w.end();
                 w.section_u32(Sec::PostOff, &off)?;
                 Ok(w)
@@ -2001,8 +2186,11 @@ impl Builder {
                         let lead = leading(h);
                         let digits = h.chars().take_while(|c| c.is_ascii_digit()).count();
                         let rest = if lead == u32::MAX { h } else { &h[digits..] };
-                        let rest = &rest[..rest.len().min(255)];
-                        let rest = if rest.is_char_boundary(rest.len()) { rest } else { "" };
+                        let mut end = rest.len().min(255);
+                        while end > 0 && !rest.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        let rest = &rest[..end];
                         let v = if lead == u32::MAX {
                             2
                         } else {
@@ -2048,7 +2236,7 @@ impl Builder {
                         if !d.nums.is_empty() {
                             flags |= format::F_NUM;
                         }
-                        if d.osm_id != 0 {
+                        if d.osm_id != 0 && d.osm_id < (1 << 62) {
                             flags |= format::F_OSM;
                         }
                         if d.name_en != 0 && d.name_en != d.names[0] {
@@ -2276,7 +2464,7 @@ impl Builder {
                 let mut off = Vec::with_capacity(adms.len() + 1);
                 w.begin(Sec::AdmData)?;
                 for (a, (near, far)) in adms.iter().zip(&adm_words) {
-                    off.push(w.len() as u32);
+                    off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("AdmData exceeds 4 GB"))?);
                     buf.clear();
                     a.iter().for_each(|&s| put(opt(s), &mut buf));
                     let mut t = Vec::new();
@@ -2286,7 +2474,7 @@ impl Builder {
                     far.iter().for_each(|&x| put(x as u64, &mut buf));
                     w.write(&buf)?;
                 }
-                off.push(w.len() as u32);
+                off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("AdmData exceeds 4 GB"))?);
                 w.end();
                 w.section_u32(Sec::AdmOff, &off)?;
                 // Build AdmMem + AdmMemOff first so we know each adm tuple's exact byte weight when pruning
@@ -2307,7 +2495,7 @@ impl Builder {
                 let mut mem_off = Vec::with_capacity(adms.len() + 1);
                 w.begin(Sec::AdmMem)?;
                 for a in 0..adms.len() {
-                    mem_off.push(w.len() as u32);
+                    mem_off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("AdmMem exceeds 4 GB"))?);
                     buf.clear();
                     let mut last = 0;
                     for &e in &mem[mem_at[a] as usize..mem_at[a + 1] as usize] {
@@ -2316,7 +2504,7 @@ impl Builder {
                     }
                     w.write(&buf)?;
                 }
-                mem_off.push(w.len() as u32);
+                mem_off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("AdmMem exceeds 4 GB"))?);
                 w.end();
                 w.section_u32(Sec::AdmMemOff, &mem_off)?;
                 drop(mem);
@@ -2388,14 +2576,14 @@ impl Builder {
                 let mut off = Vec::with_capacity(classes.len() + 1);
                 w.begin(Sec::ClsData)?;
                 for ((k, v), list) in classes.iter().zip(&class_words) {
-                    off.push(w.len() as u32);
+                    off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("ClsData exceeds 4 GB"))?);
                     buf.clear();
                     put(sid[*k as usize] as u64, &mut buf);
                     put(sid[*v as usize] as u64, &mut buf);
                     list.iter().for_each(|&x| put(x as u64, &mut buf));
                     w.write(&buf)?;
                 }
-                off.push(w.len() as u32);
+                off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("ClsData exceeds 4 GB"))?);
                 w.end();
                 w.section_u32(Sec::ClsOff, &off)?;
                 Ok(w)
@@ -2419,12 +2607,12 @@ impl Builder {
                     }
                     for line in &d.lines {
                         for seg in line.windows(2) {
-                            let (ax, ay) = seg[0];
-                            let (bx, by) = seg[1];
-                            let steps = (((bx - ax).abs().max((by - ay).abs())) / (CELL / 2)).clamp(1, 64);
+                            let (ax, ay) = (seg[0].0 as i64, seg[0].1 as i64);
+                            let (bx, by) = (seg[1].0 as i64, seg[1].1 as i64);
+                            let steps = ((bx - ax).abs().max((by - ay).abs()) / (CELL as i64 / 2)).clamp(1, 64);
                             for s in 0..=steps {
-                                let ux = ax + (bx - ax) * s / steps;
-                                let uy = ay + (by - ay) * s / steps;
+                                let ux = (ax + (bx - ax) * s / steps) as i32;
+                                let uy = (ay + (by - ay) * s / steps) as i32;
                                 push_cell(ux, uy, &mut cells);
                             }
                         }
@@ -2437,7 +2625,7 @@ impl Builder {
                 let mut i = 0;
                 while i < cells.len() {
                     keys.push(cells[i].0);
-                    off.push(w.len() as u32);
+                    off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("GridData exceeds 4 GB"))?);
                     buf.clear();
                     let mut last = 0;
                     let mut j = i;
@@ -2449,7 +2637,7 @@ impl Builder {
                     w.write(&buf)?;
                     i = j;
                 }
-                off.push(w.len() as u32);
+                off.push(u32::try_from(w.len()).map_err(|_| io::Error::other("GridData exceeds 4 GB"))?);
                 w.end();
                 w.section_u32(Sec::GridKeys, &keys)?;
                 w.section_u32(Sec::GridOff, &off)?;
@@ -2713,6 +2901,7 @@ impl Builder {
 
         let bytes = w.finish()?;
         std::fs::rename(&tmp, out)?;
+        tmp_guard.0 = None;
         self.stats.entries = n as u64;
         self.stats.house_numbers = house_numbers;
         self.stats.words = n_words as u64;
@@ -3045,6 +3234,6 @@ fn spread(points: impl Iterator<Item = (i32, i32)> + Clone) -> Option<([i32; 4],
     xs.sort_unstable();
     ys.sort_unstable();
     let (mx, my) = (xs[xs.len() / 2], ys[ys.len() / 2]);
-    let best = points.min_by_key(|p| (p.0 - mx).abs() as i64 + (p.1 - my).abs() as i64)?;
+    let best = points.min_by_key(|p| (p.0 as i64 - mx as i64).abs() + (p.1 as i64 - my as i64).abs())?;
     Some(([xs[0], *ys.last()?, *xs.last()?, ys[0]], best.0, best.1))
 }

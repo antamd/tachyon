@@ -13,7 +13,7 @@ use crate::world::{Filter, World};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Default expansion cache budget (in MB) for embedded mobile/desktop clients when `expand_cache_mb == 0`.
 const DEFAULT_EMBED_MEMO_MB: usize = 8;
@@ -22,15 +22,30 @@ const DEFAULT_EMBED_MEMO_MB: usize = 8;
 pub struct TachyonWorld {
     path: PathBuf,
     memo_mb: usize,
+    reload_lock: Mutex<()>,
     current: RwLock<Option<Arc<World>>>,
 }
 
-fn cstr_opt<'a>(p: *const c_char) -> Option<&'a str> {
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TachyonWorld>();
+};
+
+/// Reads an optional NUL-terminated UTF-8 C string.
+/// Returns `Ok(None)` for `NULL` or `""`, `Ok(Some(s))` for valid non-empty UTF-8, and `Err(())` for invalid UTF-8
+/// so callers fail closed instead of silently dropping filters or bounding boxes.
+/// # Safety
+/// `p` must be `NULL` or a valid NUL-terminated C string that remains valid for `'a`.
+unsafe fn cstr_opt<'a>(p: *const c_char) -> Result<Option<&'a str>, ()> {
     if p.is_null() {
-        return None;
+        return Ok(None);
     }
-    // SAFETY: Caller passes either NULL or a valid NUL-terminated C string.
-    unsafe { CStr::from_ptr(p) }.to_str().ok().filter(|s| !s.is_empty())
+    // SAFETY: Caller guarantees `p` is a valid NUL-terminated C string for `'a`.
+    match unsafe { CStr::from_ptr(p) }.to_str() {
+        Ok("") => Ok(None),
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Err(()),
+    }
 }
 
 fn to_cstring(s: String) -> *mut c_char {
@@ -56,14 +71,29 @@ fn open_dir_or_empty(path: &Path, memo_mb: usize, old: Option<&World>) -> Result
     }
 }
 
-fn parse_bbox(raw: Option<&str>) -> Option<[f64; 4]> {
-    let b = raw?;
-    let v: Vec<f64> = b.split(',').filter_map(|x| x.trim().parse::<f64>().ok().filter(|n| n.is_finite())).collect();
-    if v.len() == 4 && v[0] <= v[2] && v[1] <= v[3] {
-        Some([v[0], v[1], v[2], v[3]])
-    } else {
-        None
+fn parse_bbox(raw: Option<&str>) -> Result<Option<[f64; 4]>, ()> {
+    let Some(b) = raw else { return Ok(None) };
+    let mut parts = b.split(',');
+    let mut v = [0.0f64; 4];
+    for slot in &mut v {
+        let Some(tok) = parts.next() else { return Err(()) };
+        let Ok(n) = tok.trim().parse::<f64>() else { return Err(()) };
+        if !n.is_finite() {
+            return Err(());
+        }
+        *slot = n;
     }
+    if parts.next().is_some()
+        || !(-180.0..=180.0).contains(&v[0])
+        || !(-90.0..=90.0).contains(&v[1])
+        || !(-180.0..=180.0).contains(&v[2])
+        || !(-90.0..=90.0).contains(&v[3])
+        || v[0] > v[2]
+        || v[1] > v[3]
+    {
+        return Err(());
+    }
+    Ok(Some(v))
 }
 
 fn parse_filter(layer: Option<&str>, osm_tag: Option<&str>) -> Option<Arc<Filter>> {
@@ -89,11 +119,12 @@ fn empty_geojson() -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn tachyon_open(path: *const c_char, expand_cache_mb: usize) -> *mut TachyonWorld {
     std::panic::catch_unwind(|| {
-        let Some(p) = cstr_opt(path) else { return std::ptr::null_mut() };
+        // SAFETY: Caller guarantees `path` is NULL or a valid NUL-terminated C string.
+        let Ok(Some(p)) = (unsafe { cstr_opt(path) }) else { return std::ptr::null_mut() };
         let pb = PathBuf::from(p);
         let memo_mb = if expand_cache_mb == 0 { DEFAULT_EMBED_MEMO_MB } else { expand_cache_mb.min(512) };
         match open_dir_or_empty(&pb, memo_mb, None) {
-            Ok(w) => Box::into_raw(Box::new(TachyonWorld { path: pb, memo_mb, current: RwLock::new(w) })),
+            Ok(w) => Box::into_raw(Box::new(TachyonWorld { path: pb, memo_mb, reload_lock: Mutex::new(()), current: RwLock::new(w) })),
             Err(_) => std::ptr::null_mut(),
         }
     })
@@ -102,6 +133,7 @@ pub unsafe extern "C" fn tachyon_open(path: *const c_char, expand_cache_mb: usiz
 
 /// Hot-reloads the shard directory after offline country/region packs are added, updated, or removed.
 /// Unchanged `.idx` files keep their existing `mmap` without re-reading.
+/// Callers must replace `.idx` files atomically (write temp file + rename), never overwrite or truncate them in place.
 ///
 /// Returns the number of loaded shards (`>= 0`) on success, or `-1` on error.
 /// # Safety
@@ -114,11 +146,16 @@ pub unsafe extern "C" fn tachyon_reload(world: *mut TachyonWorld) -> c_int {
         }
         // SAFETY: Valid pointer created by `tachyon_open`.
         let tw = unsafe { &*world };
+        let _guard = tw.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = tw.current.read().unwrap_or_else(|e| e.into_inner()).clone();
         match open_dir_or_empty(&tw.path, tw.memo_mb, prev.as_deref()) {
             Ok(next) => {
-                let count = next.as_ref().map_or(0, |w| w.shards.len()) as c_int;
-                *tw.current.write().unwrap_or_else(|e| e.into_inner()) = next;
+                let count = next.as_ref().map_or(0, |w| c_int::try_from(w.shards.len()).unwrap_or(c_int::MAX));
+                let old = {
+                    let mut w = tw.current.write().unwrap_or_else(|e| e.into_inner());
+                    std::mem::replace(&mut *w, next)
+                };
+                drop(old);
                 count
             }
             Err(_) => -1,
@@ -152,13 +189,23 @@ pub unsafe extern "C" fn tachyon_search(
         if world.is_null() {
             return std::ptr::null_mut();
         }
-        let Some(query_str) = cstr_opt(q) else {
+        // SAFETY: Caller guarantees non-null string arguments are valid NUL-terminated C strings.
+        let Ok(Some(query_str)) = (unsafe { cstr_opt(q) }) else {
             return empty_geojson();
         };
         let trimmed = query_str.trim();
         if trimmed.is_empty() {
             return empty_geojson();
         }
+        // SAFETY: Caller guarantees non-null string arguments are valid NUL-terminated C strings.
+        let (Ok(layer_opt), Ok(tag_opt), Ok(bbox_raw)) =
+            (unsafe { cstr_opt(layer) }, unsafe { cstr_opt(osm_tag) }, unsafe { cstr_opt(bbox) })
+        else {
+            return empty_geojson();
+        };
+        let Ok(bbox_opt) = parse_bbox(bbox_raw) else {
+            return empty_geojson();
+        };
         // SAFETY: Valid pointer created by `tachyon_open`.
         let tw = unsafe { &*world };
         let Some(w) = tw.current.read().unwrap_or_else(|e| e.into_inner()).clone() else {
@@ -171,14 +218,14 @@ pub unsafe extern "C" fn tachyon_search(
             (None, None)
         };
         let zoom_opt = zoom.is_finite().then(|| zoom.clamp(0.0, 22.0));
-        let filter = parse_filter(cstr_opt(layer), cstr_opt(osm_tag));
+        let filter = parse_filter(layer_opt, tag_opt);
         let ask = if filter.is_some() { (lim * 2).max(20) } else { lim };
         let p = Query {
             q: trimmed.chars().take(200).collect(),
             lon: lon_opt,
             lat: lat_opt,
             limit: ask,
-            bbox: parse_bbox(cstr_opt(bbox)),
+            bbox: bbox_opt,
             typos: true,
             zoom: zoom_opt,
             filter: filter.clone(),
@@ -189,7 +236,8 @@ pub unsafe extern "C" fn tachyon_search(
             hits.retain(|h| w.keeps(flt, h));
             hits.truncate(lim);
         }
-        let lang_str = cstr_opt(lang).unwrap_or("");
+        // SAFETY: Caller guarantees `lang` is NULL or a valid NUL-terminated C string.
+        let lang_str = unsafe { cstr_opt(lang) }.ok().flatten().unwrap_or("");
         to_cstring(w.photon_json(&hits, lang_str))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -228,9 +276,14 @@ pub unsafe extern "C" fn tachyon_reverse(
         };
         let lim = if limit == 0 { 5 } else { (limit as usize).clamp(1, 50) };
         let rad = if radius_km.is_finite() && radius_km > 0.0 { radius_km.clamp(0.001, 50.0) } else { 1.0 };
-        let filter = parse_filter(cstr_opt(layer), cstr_opt(osm_tag));
+        // SAFETY: Caller guarantees non-null string arguments are valid NUL-terminated C strings.
+        let (Ok(layer_opt), Ok(tag_opt)) = (unsafe { cstr_opt(layer) }, unsafe { cstr_opt(osm_tag) }) else {
+            return empty_geojson();
+        };
+        let filter = parse_filter(layer_opt, tag_opt);
         let hits = w.reverse_filtered(lon, lat, lim, rad, filter.as_deref());
-        let lang_str = cstr_opt(lang).unwrap_or("");
+        // SAFETY: Caller guarantees `lang` is NULL or a valid NUL-terminated C string.
+        let lang_str = unsafe { cstr_opt(lang) }.ok().flatten().unwrap_or("");
         to_cstring(w.photon_json(&hits, lang_str))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -282,12 +335,14 @@ pub unsafe extern "C" fn tachyon_info(world: *const TachyonWorld) -> *mut c_char
 /// `s` must be NULL or a pointer previously returned by `tachyon_search`, `tachyon_reverse`, or `tachyon_info` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn tachyon_string_free(s: *mut c_char) {
-    if !s.is_null() {
-        // SAFETY: Pointer came from `CString::into_raw` in this module.
-        unsafe {
-            drop(CString::from_raw(s));
+    let _ = std::panic::catch_unwind(|| {
+        if !s.is_null() {
+            // SAFETY: Pointer came from `CString::into_raw` in this module.
+            unsafe {
+                drop(CString::from_raw(s));
+            }
         }
-    }
+    });
 }
 
 /// Closes and frees a handle returned by [`tachyon_open`]. Safe with `NULL`.
@@ -295,12 +350,14 @@ pub unsafe extern "C" fn tachyon_string_free(s: *mut c_char) {
 /// `world` must be NULL or a live pointer returned by [`tachyon_open`] with no concurrent calls still using it.
 #[no_mangle]
 pub unsafe extern "C" fn tachyon_close(world: *mut TachyonWorld) {
-    if !world.is_null() {
-        // SAFETY: Pointer came from `Box::into_raw` in `tachyon_open`.
-        unsafe {
-            drop(Box::from_raw(world));
+    let _ = std::panic::catch_unwind(|| {
+        if !world.is_null() {
+            // SAFETY: Pointer came from `Box::into_raw` in `tachyon_open`.
+            unsafe {
+                drop(Box::from_raw(world));
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -440,6 +497,20 @@ mod tests {
         let rev =
             take_string(unsafe { tachyon_reverse(w, 16.3726, 48.2086, 3, 0.5, lang_en.as_ptr(), std::ptr::null(), std::ptr::null()) });
         assert!(rev.contains("Stephansplatz"), "expected Stephansplatz in {rev}");
+
+        // Fail-closed on invalid UTF-8 filter/bbox and malformed bbox
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let bad_bbox = CString::new("1,garbage,2,3,4").unwrap();
+        for (bb, ly) in [
+            (bad_utf8.as_ptr() as *const c_char, std::ptr::null()),
+            (bad_bbox.as_ptr(), std::ptr::null()),
+            (std::ptr::null(), bad_utf8.as_ptr() as *const c_char),
+        ] {
+            let r = take_string(unsafe {
+                tachyon_search(w, q_hnr.as_ptr(), f64::NAN, f64::NAN, f64::NAN, 5, std::ptr::null(), bb, ly, std::ptr::null())
+            });
+            assert_eq!(r, r#"{"features":[],"type":"FeatureCollection"}"#);
+        }
 
         unsafe { tachyon_close(w) };
         let _ = std::fs::remove_dir_all(&dir);
