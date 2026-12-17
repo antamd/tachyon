@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.10 (2026-12-17)
+
+Fixes candidate crowding and multi-shard routing for cityless street queries (such as `Bahnhofstraße 1` or `Kirchstraße 1`), preventing high-importance POIs, tiny hamlets, or numeric tokens from crowding out real numbered streets. 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.
+
+### Fixed
+- **Deep street & house-number candidate scanning (`src/search.rs`):** When scanning postings for ultra-common street names (with or without house numbers), continues past the top-40 unfiltered postings (and past the 1,500-entry `walk_names` cutoff) until enough actual numbered streets are collected, preventing stations, churches, and other POIs on that street from crowding out real addresses.
+- **Multi-shard routing for cityless street queries (`src/world.rs`):** Tracks whether `world.idx` hits contain a real settlement (`kind == 0`, `imp >= 0.25`) vs. only a tiny hamlet/POI and distinguishes postcode-routed queries, preventing noisy single-word hamlets or numeric tokens from hijacking shard routing.
+
 ## 0.2.9 (2026-12-17)
 
 Fixes postcode inheritance and multi-postcode splitting in `tachyon build` for official address registers that omit a postcode column (such as German state ALKIS registers for BW and NW). Register sources that supply their own postcodes (AT BEV, CH GWR, FR BAN, BE BeST, LU, CZ, etc.) remain unchanged. Shards previously built with postcode-less registers should be rebuilt to populate postcodes.
