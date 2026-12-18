@@ -6034,3 +6034,124 @@ fn register_without_postcode_inherits_and_splits_osm_postcodes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn us_numbered_ordinal_streets_and_match_level() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-us-ordinal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", tachyon::text::EN);
+
+    let mut add_street_house = |id: u64, street: &str, hn: &str, city: &str, dist: &str, state: &str, pc: &str, lon: f64, lat: f64| {
+        b.add(&Place {
+            osm_type: b'W',
+            osm_id: id,
+            kind: Kind::Street,
+            names: vec![street.into()],
+            city: city.into(),
+            district: dist.into(),
+            state: state.into(),
+            postcode: pc.into(),
+            lon,
+            lat,
+            importance: 0.3,
+            key: "highway".into(),
+            value: "residential".into(),
+            cc: "us".into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id + 10_000,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: hn.into(),
+            city: city.into(),
+            district: dist.into(),
+            state: state.into(),
+            postcode: pc.into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "us".into(),
+            ..Default::default()
+        });
+    };
+
+    add_street_house(1, "52nd Street", "746", "New York", "Brooklyn", "NY", "11220", -74.0060, 40.6405);
+    add_street_house(2, "55th Street", "150", "New York", "Brooklyn", "NY", "11220", -74.0100, 40.6430);
+    add_street_house(3, "West 42nd Street", "120", "New York", "Manhattan", "NY", "10036", -73.9840, 40.7550);
+    add_street_house(4, "East 42nd Street", "120", "New York", "Manhattan", "NY", "10017", -73.9760, 40.7515);
+    add_street_house(5, "30th Road", "14-33", "New York", "Queens", "NY", "11102", -73.9300, 40.7700);
+    add_street_house(6, "14th Street Northwest", "1350", "Washington", "Downtown", "DC", "20005", -77.0320, 38.9080);
+    add_street_house(7, "North 3rd Street", "500", "Phoenix", "Central City", "AZ", "85004", -112.0695, 33.4535);
+    add_street_house(8, "Saint Marks Avenue", "746", "New York", "Brooklyn", "NY", "11217", -73.9740, 40.6760);
+
+    // Distractor POI on 55th Street with a different housenumber (150) to verify match.level
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 90_001,
+        kind: Kind::Poi,
+        names: vec!["Brooklyn Deli".into()],
+        street: "55th Street".into(),
+        housenumber: "150".into(),
+        city: "New York".into(),
+        district: "Brooklyn".into(),
+        state: "NY".into(),
+        postcode: "11220".into(),
+        lon: -74.0100,
+        lat: 40.6430,
+        importance: 0.4,
+        key: "shop".into(),
+        value: "deli".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+
+    let p = dir.join("us.idx");
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+
+    let check_house = |q: &str, want_street: &str, want_hn: &str| {
+        let query = Query { q: q.into(), limit: 3, typos: true, ..Default::default() };
+        let hits = w.search(&query);
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json_match(&hits, "en", &query, true)).unwrap();
+        let props = &v["features"][0]["properties"];
+        assert_eq!(props["street"].as_str(), Some(want_street), "{q}: {v}");
+        assert_eq!(props["housenumber"].as_str(), Some(want_hn), "{q}: {v}");
+        assert_eq!(props["match"]["level"].as_str(), Some("house"), "{q}: {v}");
+        assert_eq!(props["debug"]["housenumber_match"].as_str(), Some("exact"), "{q}: {v}");
+    };
+
+    check_house("746 52nd St, Brooklyn, NY 11220", "52nd Street", "746");
+    check_house("746 52 St, Brooklyn, NY 11220", "52nd Street", "746");
+    check_house("52nd St 746, 11220 Brooklyn", "52nd Street", "746");
+    check_house("52 St 746, 11220 Brooklyn", "52nd Street", "746");
+    check_house("120 W 42nd St, New York", "West 42nd Street", "120");
+    check_house("120 West 42 Street, New York", "West 42nd Street", "120");
+    check_house("W 42nd St 120, New York", "West 42nd Street", "120");
+    check_house("14-33 30th Rd, Queens, NY 11102", "30th Road", "14-33");
+    check_house("1350 14th St NW, Washington, DC 20005", "14th Street Northwest", "1350");
+    check_house("500 N 3rd St, Phoenix, AZ", "North 3rd Street", "500");
+    check_house("746 St Marks Ave, Brooklyn", "Saint Marks Avenue", "746");
+
+    // A POI whose stored housenumber does not match the query must not claim match.level = "house"
+    let q_miss = Query { q: "999 Brooklyn Deli, 11220".into(), limit: 1, typos: true, ..Default::default() };
+    let hits_miss = w.search(&q_miss);
+    let v_miss: serde_json::Value = serde_json::from_str(&w.photon_json_match(&hits_miss, "en", &q_miss, true)).unwrap();
+    assert_eq!(v_miss["features"][0]["properties"]["name"].as_str(), Some("Brooklyn Deli"));
+    assert_eq!(v_miss["features"][0]["properties"]["match"]["level"].as_str(), Some("poi"), "{v_miss}");
+    assert_eq!(v_miss["features"][0]["properties"]["debug"]["housenumber_match"].as_str(), Some("missing"), "{v_miss}");
+
+    // Matching the POI's own housenumber still reports match.level = "house"
+    let q_hit = Query { q: "150 Brooklyn Deli, 11220".into(), limit: 1, typos: true, ..Default::default() };
+    let hits_hit = w.search(&q_hit);
+    let v_hit: serde_json::Value = serde_json::from_str(&w.photon_json_match(&hits_hit, "en", &q_hit, true)).unwrap();
+    assert_eq!(v_hit["features"][0]["properties"]["name"].as_str(), Some("Brooklyn Deli"));
+    assert_eq!(v_hit["features"][0]["properties"]["match"]["level"].as_str(), Some("house"), "{v_hit}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

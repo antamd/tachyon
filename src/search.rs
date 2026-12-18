@@ -381,6 +381,11 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
             x.ids.push((i, 0.999));
         }
     }
+    if let Some(alt) = text::ordinal_alt(w, langs) {
+        if let Some(i) = dict.find(&alt) {
+            x.ids.push((i, 0.999));
+        }
+    }
     if prefix {
         x.range = dict.prefix_range(w);
         for alt in text::prefix_alts(w, langs) {
@@ -504,7 +509,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
 }
 
 /// The entries of a set that lie around a point: cell by cell outwards until there are enough.
-fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cands: &mut Vec<u32>) {
+fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cap: usize, cands: &mut Vec<u32>) {
     let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
     let grid = s.grid_view();
     let start = cands.len();
@@ -513,7 +518,7 @@ fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cands: &mut Vec<u32>) {
             cands.push(id);
         }
     });
-    if cands.len() - start >= 300 {
+    if cands.len() - start >= cap {
         return;
     }
     for r in 1..=15i32 {
@@ -529,7 +534,7 @@ fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cands: &mut Vec<u32>) {
             grid.cell(cx + dx, cy - r, &mut push);
             grid.cell(cx + dx, cy + r, &mut push);
         }
-        if cands.len() - start >= 300 {
+        if cands.len() - start >= cap {
             return;
         }
     }
@@ -548,7 +553,7 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
     let cells = nx.saturating_mul(ny);
     if cells > 256 {
         let (lon, lat) = center.unwrap_or(((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5));
-        around(s, lon, lat, set, cands);
+        around(s, lon, lat, set, 300, cands);
         return;
     }
     let scan_all = !complete && cells <= 9;
@@ -568,7 +573,7 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
     }
 }
 
-fn eq_norm_num(raw: &str, norm: &str) -> bool {
+pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
     raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).eq(norm.chars())
 }
 
@@ -586,12 +591,12 @@ fn eq_evidence_num(raw: &str, norm: &str) -> bool {
 
 /// Countries that write a house as "1081/10": the number unique in the town (súpisné / popisné číslo), then the
 /// position on the street (orientačné / orientační číslo). Elsewhere the part after the slash is a flat or a stair.
-fn has_orientation_numbers(cc: &str) -> bool {
+pub(crate) fn has_orientation_numbers(cc: &str) -> bool {
     matches!(cc, "sk" | "cz")
 }
 
 /// Whether `norm` ("10") is the orientation number of the house number `raw` ("1081/10").
-fn eq_orientation_num(raw: &str, norm: &str) -> bool {
+pub(crate) fn eq_orientation_num(raw: &str, norm: &str) -> bool {
     raw.split_once('/').is_some_and(|(_, o)| eq_norm_num(o, norm))
 }
 
@@ -1561,9 +1566,30 @@ fn run(
         }
     } else if nt >= 2 {
         // every word is common: the entries that carry the two rarest by name, or one by name in a place the
-        // other names
+        // other names. When the rarest word is a post-comma place word or a huge city/state whose `adm` list
+        // exceeds `2 * COMMON_WALK` (e.g. "1911 3rd Ave, New York, 10029" or "1911 3rd Ave New York"), pivot
+        // on the rarest non-kind street word so `around`/`in_bbox` and name scans actually gather streets (#75).
         order.sort_by_key(|&i| exp[i].bytes);
-        let (a, b) = (order[0], order[1]);
+        let (mut a, mut b) = (order[0], order[1]);
+        if after_comma_mask != 0 && a < 32 && after_comma_mask & (1 << a) != 0 {
+            if let Some(&pre) = order
+                .iter()
+                .find(|&&i| i < 32 && after_comma_mask & (1 << i) == 0 && kind_mask & (1 << i) == 0 && exp[i].bytes <= COMMON_WALK)
+            {
+                b = a;
+                a = pre;
+            }
+        } else if exp[a].place_bytes > 2 * COMMON_WALK {
+            if let Some(&st) = order.iter().find(|&&i| {
+                i != a
+                    && (i >= 32 || (kind_mask | admin_qual_mask) & (1 << i) == 0)
+                    && exp[i].place_bytes <= 2 * COMMON_WALK
+                    && exp[i].bytes <= COMMON_WALK
+            }) {
+                b = a;
+                a = st;
+            }
+        }
         for (u, v, both) in [(a, b, true), (b, a, false)] {
             if !both && (exp[v].places.is_empty() || exp[v].place_bytes > 2 * COMMON_WALK) {
                 continue;
@@ -1593,35 +1619,40 @@ fn run(
                 }
             }
             if both {
-                // the rarer word's entries inside the bounding box or around the centre of the map, else its most important ones
+                // the rarer word's entries inside the bounding box or around the centre of the map, plus its
+                // most important entries when no hard bbox restricts the query (so a position bias in Midtown
+                // or another city never hides an explicitly named outer-borough or remote address)
+                let want_num = !nums.is_empty();
                 if let Some(b) = p.bbox {
                     in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
-                } else if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-                    around(s, lon, lat, set, near);
                 } else {
-                    let mut n = 0usize;
-                    let mut numbered = 0usize;
-                    let want_num = !nums.is_empty();
-                    walk_names(post_off, post_data, &exp[u], |e| {
-                        n += 1;
-                        if n <= 1500 {
-                            cands.push(e);
-                            if want_num {
+                    if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
+                        around(s, lon, lat, set, if want_num { 1000 } else { 300 }, near);
+                    }
+                    if p.lon.is_none() || want_num {
+                        let mut n = 0usize;
+                        let mut numbered = 0usize;
+                        walk_names(post_off, post_data, &exp[u], |e| {
+                            n += 1;
+                            if n <= 1500 {
+                                cands.push(e);
+                                if want_num {
+                                    let ent = s.ent(e);
+                                    if ent.kind == 1 && ent.nnum > 0 {
+                                        numbered += 1;
+                                    }
+                                }
+                                n < 1500 || (want_num && numbered < 64)
+                            } else {
                                 let ent = s.ent(e);
                                 if ent.kind == 1 && ent.nnum > 0 {
+                                    cands.push(e);
                                     numbered += 1;
                                 }
+                                numbered < 64 && n < 15_000 && cands.len() < MAX_CANDIDATES
                             }
-                            n < 1500 || (want_num && numbered < 64)
-                        } else {
-                            let ent = s.ent(e);
-                            if ent.kind == 1 && ent.nnum > 0 {
-                                cands.push(e);
-                                numbered += 1;
-                            }
-                            numbered < 64 && n < 15_000 && cands.len() < MAX_CANDIDATES
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
@@ -1714,7 +1745,7 @@ fn run(
             if let Some(b) = p.bbox {
                 in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
             } else if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-                around(s, lon, lat, set, near);
+                around(s, lon, lat, set, if !nums.is_empty() { 1000 } else { 300 }, near);
             }
         }
     }
@@ -2956,10 +2987,15 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         let qk = (is_de && nchars >= 4 && qw.bytes().all(|b| b.is_ascii_lowercase())).then(|| text::koeln(qw));
         let qtr = text::translit(qw);
         let dir_alts = text::directional_alts(qw, langs);
+        let ord_alt = text::ordinal_alt(qw, langs);
         let short_alt = allow_prefix.then(|| text::short_abbr_expansion(qw, langs)).flatten();
         let pfx_alts = if allow_prefix { text::prefix_alts(qw, langs) } else { Vec::new() };
         for (prio, field, tw) in &field_words {
-            let cand = if tw == qw || dir_alts.contains(&tw.as_str()) || short_alt.as_deref() == Some(tw.as_str()) {
+            let cand = if tw == qw
+                || dir_alts.contains(&tw.as_str())
+                || ord_alt.as_deref() == Some(tw.as_str())
+                || short_alt.as_deref() == Some(tw.as_str())
+            {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
             } else if allow_prefix && ((tw.len() > qw.len() && tw.starts_with(qw)) || pfx_alts.contains(&tw.as_str())) {
                 Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })

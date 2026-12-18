@@ -1439,6 +1439,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         let mut attach_block = false;
         let mut seg_has_text = false;
         let mut skip_next = false;
+        let mut last_hn_idx: Option<usize> = None;
         for (idx, &raw) in tokens.iter().enumerate() {
             if skip_next {
                 skip_next = false;
@@ -1534,19 +1535,36 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             }
             if attach_letter && raw.len() == 1 && raw.as_bytes()[0].is_ascii_alphabetic() {
                 let is_dir = matches!(raw.as_bytes()[0].to_ascii_lowercase(), b'n' | b's' | b'e' | b'w');
-                let alpha_after = if is_dir {
-                    tokens[idx + 1..]
-                        .iter()
-                        .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
-                        .take_while(|s| !s.is_empty() && s.chars().next().is_some_and(char::is_alphabetic))
-                        .count()
+                let street_after = if is_dir {
+                    let tail = &tokens[idx + 1..];
+                    let mut count = 0usize;
+                    for (j, tok) in tail.iter().enumerate() {
+                        let s = tok.trim_matches(|c: char| !c.is_alphanumeric());
+                        if s.is_empty() {
+                            break;
+                        }
+                        let is_street_tok = s.chars().next().is_some_and(char::is_alphabetic)
+                            || is_english_ordinal(s)
+                            || (is_bare_street_num(s)
+                                && tail
+                                    .get(j + 1)
+                                    .map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()))
+                                    .is_some_and(|n| is_en_numbered_street_kind(n) || is_en_cardinal_dir(n)));
+                        if is_street_tok {
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    count
                 } else {
                     0
                 };
-                // Keep cardinal directionals (N/S/E/W) separate when followed by street words ("350 N State St",
-                // "Salt Lake City, 350 N State St"), while preserving European house-number suffixes ("12 e",
-                // "12 e, Wien", "Hauptstraße 12 e Wien", "12 A Hauptstraße").
-                let directional_prefix = is_dir && ((!seg_has_text && alpha_after >= 1) || alpha_after >= 2);
+                // Keep cardinal directionals (N/S/E/W) separate when followed by street words or numbered
+                // streets ("350 N State St", "123 W 42nd St", "500 N 3rd St", "123 W 42 St",
+                // "Salt Lake City, 350 N State St"), while preserving European house-number suffixes
+                // ("12 e", "12 e, Wien", "Hauptstraße 12 e Wien", "12 A Hauptstraße").
+                let directional_prefix = is_dir && ((!seg_has_text && street_after >= 1) || street_after >= 2);
                 if !directional_prefix {
                     if let Some((num, _)) = out.nums.last_mut() {
                         num.push(raw.as_bytes()[0].to_ascii_lowercase() as char);
@@ -1587,7 +1605,8 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     continue;
                 }
             }
-            let num_tok = strip_num_prefix(raw).or_else(|| t.starts_with(|c: char| c.is_ascii_digit()).then_some(t));
+            let prefixed_num = strip_num_prefix(raw);
+            let num_tok = prefixed_num.or_else(|| t.starts_with(|c: char| c.is_ascii_digit()).then_some(t));
             if let Some(ntok) = num_tok {
                 let lead = ntok.bytes().take_while(u8::is_ascii_digit).count();
                 // Hyphenated ordinal street words ("3-ioji", "3-oji", "1-asis", "5-th", "3-я"): keep both
@@ -1605,6 +1624,43 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
+                // English ordinal street tokens ("52nd St", "W 42nd St", "3rd Ave", "14th St NW", "30th Rd"):
+                // keep the ordinal in `out.text` so it is matched as a required street word rather than
+                // consumed as an extra house number (#75).
+                if prefixed_num.is_none() && is_english_ordinal(ntok) {
+                    out.text.push_str(ntok);
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                // Bare (suffix-less) numbered street ("746 52 St", "123 West 42 Street Manhattan",
+                // "52 St, Brooklyn", "52 St 746", "W 42 St New York", "14 St NW", "350 S 400 E"):
+                // keep the street number in `out.text` without disturbing prefix street forms
+                // ("746 St Marks Ave", "5 Avenue Victor Hugo", "5 Boulevard Haussmann",
+                // "12 St. Pöltner Straße", "12 ter Rue de la Paix").
+                if prefixed_num.is_none() && is_bare_street_num(ntok) {
+                    let prev = idx.checked_sub(1).map(|i| tokens[i].trim_matches(|c: char| !c.is_alphanumeric()));
+                    let next2 = tokens.get(idx + 2).map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()));
+                    let prev_dir = prev.is_some_and(is_en_cardinal_dir);
+                    let preceded_by_hn = last_hn_idx.is_some_and(|p| p + 1 == idx || (p + 2 == idx && prev_dir));
+                    let is_kind_next = next.is_some_and(is_en_numbered_street_kind);
+                    let is_grid_street = preceded_by_hn && prev_dir && next.is_some_and(is_en_cardinal_dir);
+                    let street_first = is_kind_next
+                        && (next2.is_none()
+                            || next2.is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()) || is_en_any_dir(s))
+                            || prev_dir
+                            || next.is_some_and(|n| n.eq_ignore_ascii_case("street")));
+                    if (is_kind_next && preceded_by_hn) || street_first || is_grid_street {
+                        out.text.push_str(ntok);
+                        out.text.push(' ');
+                        seg_has_text = true;
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
                 let norm = crate::build::norm_num(ntok);
                 // Attach a following single ASCII letter ("12 a" -> "12a") when the token ends with a digit
                 // and is not a standalone postcode before any street or place text.
@@ -1612,6 +1668,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 let postcode_like = lead >= 5 || (lead == 4 && out.text.is_empty());
                 attach_letter = trailing_digit && !postcode_like;
                 attach_block = !postcode_like;
+                last_hn_idx = Some(idx);
                 out.nums.push((norm, lead));
                 // (a word after a dash stays text: "3-chome")
                 for part in ntok.split(['-', '/', '.']).skip(1) {
@@ -2039,6 +2096,103 @@ const ADMIN_QUAL_DE: &[&str] = &[
     "kreis",
 ];
 const ADMIN_QUAL_ET: &[&str] = &["linn", "vald", "alev", "alevik", "kula", "asula", "linnaosa"];
+/// English ordinal suffix (`"st"`, `"nd"`, `"rd"`, `"th"`) for a positive integer `n`.
+fn english_ordinal_suffix(n: u32) -> &'static str {
+    match n % 100 {
+        11..=13 => "th",
+        _ => match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        },
+    }
+}
+
+/// Whether `s` is an English ordinal number (`1st`, `2nd`, `3rd`, `4th`, `14th`, `42nd`, `52nd`, `125th`, ...).
+pub fn is_english_ordinal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 3 || b.len() > 6 || !b[0].is_ascii_digit() || b[0] == b'0' {
+        return false;
+    }
+    let digits = b.len() - 2;
+    if !b[..digits].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let Ok(n) = s[..digits].parse::<u32>() else { return false };
+    n > 0 && s[digits..].eq_ignore_ascii_case(english_ordinal_suffix(n))
+}
+
+/// Query-time English cardinal -> ordinal alias (`"52"` -> `"52nd"`, `"1"` -> `"1st"`, `"42"` -> `"42nd"`),
+/// gated to English shards so suffix-less numbered street queries (`"746 52 St"`, `"123 West 42 Street"`)
+/// match indexed ordinal streets (`"52nd Street"`, `"West 42nd Street"`) on existing shards without
+/// rebuilding (#75). Intentionally one-way (cardinal -> ordinal only) so ordinal queries (`"3rd Ave"`) do
+/// not pull in unrelated bare numbers (`"Community Board 3"`, `"Ward 3"`, `"Route 3"`).
+pub fn ordinal_alt(w: &str, langs: u64) -> Option<String> {
+    if langs & EN == 0 {
+        return None;
+    }
+    let b = w.as_bytes();
+    if b.is_empty() || b.len() > 3 || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n: u32 = w.parse().ok()?;
+    let suf = english_ordinal_suffix(n);
+    let mut out = String::with_capacity(b.len() + 2);
+    out.push_str(w);
+    out.push_str(suf);
+    Some(out)
+}
+
+fn is_bare_street_num(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=3).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit)
+}
+
+fn is_en_numbered_street_kind(s: &str) -> bool {
+    if s.len() < 2 || s.len() > 9 || !s.is_ascii() {
+        return false;
+    }
+    const KINDS: &[&str] = &[
+        "st",
+        "street",
+        "ave",
+        "av",
+        "avenue",
+        "rd",
+        "road",
+        "blvd",
+        "boulevard",
+        "pl",
+        "place",
+        "ln",
+        "lane",
+        "dr",
+        "drive",
+        "ct",
+        "court",
+        "terrace",
+        "way",
+        "pkwy",
+        "parkway",
+        "cir",
+        "circle",
+        "sq",
+        "square",
+    ];
+    KINDS.iter().any(|k| s.eq_ignore_ascii_case(k))
+}
+
+fn is_en_cardinal_dir(s: &str) -> bool {
+    const DIRS: &[&str] = &["n", "s", "e", "w", "north", "south", "east", "west"];
+    s.len() <= 5 && DIRS.iter().any(|d| s.eq_ignore_ascii_case(d))
+}
+
+fn is_en_any_dir(s: &str) -> bool {
+    const INTER: &[&str] = &["ne", "nw", "se", "sw", "northeast", "northwest", "southeast", "southwest"];
+    is_en_cardinal_dir(s) || (s.len() <= 9 && INTER.iter().any(|d| s.eq_ignore_ascii_case(d)))
+}
+
 /// Whether `suf` after `<digits>-` is an ordinal suffix used in numbered street names (Lithuanian `3-ioji`,
 /// `3-oji`, `1-asis`, `3-iasis`; English `1-st`, `2-nd`, `3-rd`, `4-th`; French `1-er`, `2-eme`; Cyrillic
 /// `3-я`, `2-й`, `3-ая`, `2-ой`). Excludes nouns like Japanese `3-chome` and numeric ranges like `12-14`.
@@ -2466,6 +2620,103 @@ mod tests {
         let p = parse("Giesbergstr.27, 34117 Kassel");
         assert_eq!(p.nums, vec![("27".to_string(), 2), ("34117".to_string(), 5)]);
         assert_eq!(words(&p.text, DE), vec!["giesbergstrasse", "kassel"]);
+    }
+
+    #[test]
+    fn parses_us_numbered_and_ordinal_streets() {
+        // Ordinal streets with leading/trailing house numbers and directional prefixes (#75)
+        let p = parse("746 52nd St, Brooklyn, NY 11220");
+        assert_eq!(p.nums, vec![("746".to_string(), 3), ("11220".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["52nd", "st", "brooklyn", "ny"]);
+
+        let p = parse("746 52 St, Brooklyn, NY 11220");
+        assert_eq!(p.nums, vec![("746".to_string(), 3), ("11220".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["52", "st", "brooklyn", "ny"]);
+
+        let p = parse("123 W 42nd St, New York");
+        assert_eq!(p.nums, vec![("123".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["w", "42nd", "st", "new", "york"]);
+
+        let p = parse("123 West 42 Street Manhattan");
+        assert_eq!(p.nums, vec![("123".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["west", "42", "st", "manhattan"]);
+
+        let p = parse("123 W 42 St, New York");
+        assert_eq!(p.nums, vec![("123".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["w", "42", "st", "new", "york"]);
+
+        let p = parse("500 N 3rd St, Phoenix, AZ");
+        assert_eq!(p.nums, vec![("500".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["n", "3rd", "st", "phoenix", "az"]);
+
+        let p = parse("1350 14th St NW, Washington, DC 20005");
+        assert_eq!(p.nums, vec![("1350".to_string(), 4), ("20005".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["14th", "st", "nw", "washington", "dc"]);
+
+        let p = parse("14-33 30th Rd, Queens, NY 11102");
+        assert_eq!(p.nums, vec![("1433".to_string(), 2), ("11102".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["30th", "rd", "queens", "ny"]);
+
+        let p = parse("W 42nd St 123, New York");
+        assert_eq!(p.nums, vec![("123".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["w", "42nd", "st", "new", "york"]);
+
+        let p = parse("52nd St 746, 11220 Brooklyn");
+        assert_eq!(p.nums, vec![("746".to_string(), 3), ("11220".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["52nd", "st", "brooklyn"]);
+
+        let p = parse("52 St 746, 11220 Brooklyn");
+        assert_eq!(p.nums, vec![("746".to_string(), 3), ("11220".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["52", "st", "brooklyn"]);
+
+        let p = parse("350 S 400 E, Salt Lake City");
+        assert_eq!(p.nums, vec![("350".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["s", "400", "e", "salt", "lake", "city"]);
+
+        // Prefix street names and European house numbers must never be mistaken for numbered streets
+        let p = parse("746 St Marks Ave, Brooklyn");
+        assert_eq!(p.nums, vec![("746".to_string(), 3)]);
+        assert_eq!(words(&p.text, EN), vec!["st", "marks", "ave", "brooklyn"]);
+
+        let p = parse("5 Avenue Victor Hugo, Paris");
+        assert_eq!(p.nums, vec![("5".to_string(), 1)]);
+        assert_eq!(words(&p.text, FR), vec!["av", "victor", "hugo", "paris"]);
+
+        let p = parse("5 Boulevard Haussmann, Paris");
+        assert_eq!(p.nums, vec![("5".to_string(), 1)]);
+        assert_eq!(words(&p.text, FR), vec!["bd", "haussmann", "paris"]);
+
+        let p = parse("12 ter Rue de la Paix, Paris");
+        assert_eq!(p.nums, vec![("12".to_string(), 2)]);
+
+        let p = parse("12 St. Pöltner Straße, Wien");
+        assert_eq!(p.nums, vec![("12".to_string(), 2)]);
+        assert_eq!(words(&p.text, DE), vec!["sankt", "poltner", "strasse", "wien"]);
+
+        let p = parse("10 Dr. Karl Renner Ring, Wien");
+        assert_eq!(p.nums, vec![("10".to_string(), 2)]);
+
+        let p = parse("Hauptstraße 12 e 1010 Wien");
+        assert_eq!(p.nums, vec![("12e".to_string(), 2), ("1010".to_string(), 4)]);
+
+        // UK postcodes ending in ordinal-like inward codes still parse as postcodes
+        let p = parse("G2 2ND");
+        assert_eq!(p.nums, vec![("g22nd".to_string(), 0)]);
+        assert!(p.text.is_empty());
+
+        // One-way cardinal -> ordinal expansion on English shards only
+        assert_eq!(ordinal_alt("1", EN).as_deref(), Some("1st"));
+        assert_eq!(ordinal_alt("2", EN).as_deref(), Some("2nd"));
+        assert_eq!(ordinal_alt("3", EN).as_deref(), Some("3rd"));
+        assert_eq!(ordinal_alt("11", EN).as_deref(), Some("11th"));
+        assert_eq!(ordinal_alt("12", EN).as_deref(), Some("12th"));
+        assert_eq!(ordinal_alt("13", EN).as_deref(), Some("13th"));
+        assert_eq!(ordinal_alt("21", EN).as_deref(), Some("21st"));
+        assert_eq!(ordinal_alt("52", EN).as_deref(), Some("52nd"));
+        assert_eq!(ordinal_alt("52", DE), None);
+        assert_eq!(ordinal_alt("3rd", EN), None);
+        assert_eq!(ordinal_alt("0", EN), None);
+        assert_eq!(ordinal_alt("1000", EN), None);
     }
     #[test]
     fn folds() {

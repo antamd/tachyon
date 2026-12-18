@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.13 (2026-12-18)
+
+Fixes US and English numbered/ordinal street matching (`746 52nd St`, `746 52 St`, `123 W 42nd St`, `1350 14th St NW`, `14-33 30th Rd`, `500 N 3rd St`, `350 S 400 E`, and `/structured`, `#75`, thanks @mariogiampieri), improves `match.level` accuracy on POI fallbacks, and adds the Croatian DGU address register preset (`#74`, thanks @bator). 100% compatible with existing `v3` and `v4` shards; all search fixes take effect immediately without rebuilding.
+
+### Fixed
+- **US and English ordinal / numbered street parsing (`#75`, `src/text.rs`, `src/search.rs`):**
+  - `parse_for` now keeps English ordinal street tokens (`1st`, `2nd`, `3rd`, `4th`, `14th`, `42nd`, `52nd`, `30th`, ...) and bare numbered street tokens (`746 52 St`, `123 West 42 Street`, `52 St 746`, `14 St NW`, `350 S 400 E`) in `out.text` instead of stripping them into `out.nums`, while preserving prefix street forms (`746 St Marks Ave`, `5 Avenue Victor Hugo`, `5 Boulevard Haussmann`, `12 St. Pöltner Straße`, `12 ter Rue de la Paix`) and UK postcodes (`G2 2ND`).
+  - Kept cardinal directional prefixes (`N`, `S`, `E`, `W`) separate from leading house numbers when followed by ordinal or bare numbered streets (`123 W 42nd St`, `500 N 3rd St`, `123 W 42 St`) instead of gluing them onto the house number (`123w`, `500n`).
+  - Added a query-time English `cardinal -> ordinal` alias (`52 -> 52nd`, `42 -> 42nd`) in `expand_inner` and `explain_hit` (`debug=1`) so suffix-less numbered street queries match indexed ordinal streets on existing shards without rebuilding.
+- **Common-word megacity candidate gathering (`#75`, `src/search.rs`):** When every query word exceeds `CAP_BYTES` (e.g. `1911 3rd Ave, New York, 10029`), `Gather` now pivots on the rarest non-kind street word rather than a post-comma megacity word (`york`) and pairs `around()` (cap 1000 for numbered addresses) with top-ranked street name postings so outer-borough and non-local numbered addresses are never crowded out by nearby POIs.
+- **Accurate `match.level` for POI fallbacks (`#75`, `src/world.rs`):** `&match=1` now reports `level: "house"` only for matched street houses or POIs whose own `housenumber` matched a queried number, reporting `"poi"` when a fallback POI's house number did not match.
+- **Overture Maps pipe stdin and HR DGU converter hardening (`scripts/fetch-registers.sh`, `.github/workflows/shards.yml`):** Fixed `fetch_overture` piping DuckDB stdout into `python3 -c` instead of overwriting stdin with a heredoc, and hardened `fetch_hr` with a bounded decompressed byte reader, LAEA inverse domain checks, and `gzip -t` verification.
+
+### Added
+- **Croatian DGU address register preset (`#74`, `scripts/fetch-registers.sh`, `.github/workflows/shards.yml`, `docs/registers.md`):** Added `fetch-registers.sh hr` (1.68M official DGU INSPIRE addresses under Otvorena dozvola RH) and wired `hr` into the weekly prebuilt shard workflow.
+
 ## 0.2.12 (2026-12-18)
 
 Fixes `?interpolate=1` for standard address queries ending with the house number (`#72`, PR `#73`, thanks @KozinV and @lumpenop). 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.

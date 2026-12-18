@@ -1912,9 +1912,18 @@ impl World {
             let atype_str = if is_house { "house" } else { ATYPE[ent_atype(&e)] };
             put_str(&mut out, &mut first, "type", atype_str);
             if let Some(mq) = match_q {
+                let parsed = crate::text::parse_for(&mq.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
+                let exact_hnr = e.hnr != NONE && !parsed.nums.is_empty() && {
+                    let hnr = strs.get(e.hnr, &mut buf);
+                    let orient = search::has_orientation_numbers(&s.meta.cc);
+                    parsed
+                        .nums
+                        .iter()
+                        .any(|(qn, d)| *d > 0 && (search::eq_norm_num(hnr, qn) || (orient && search::eq_orientation_num(hnr, qn))))
+                };
                 let level = if h.interp != 0 {
                     "interpolated"
-                } else if is_house || e.hnr != NONE || atype_str == "house" {
+                } else if is_house || exact_hnr {
                     "house"
                 } else if e.kind == 1 {
                     "street"
@@ -1925,7 +1934,6 @@ impl World {
                 } else {
                     "poi"
                 };
-                let parsed = crate::text::parse_for(&mq.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
                 let exact_pc = if e.postcode != NONE && !parsed.nums.is_empty() {
                     let norm_epc = crate::text::norm_postcode(strs.get(e.postcode, &mut buf));
                     !norm_epc.is_empty() && parsed.nums.iter().any(|(qn, d)| (*d == 0 || *d >= 4) && qn == &norm_epc)
