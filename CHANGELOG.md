@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.14 (2026-12-18)
+
+Fixes neighbouring-postcode house ranking and mega-word street candidate gathering reported in the `#75` follow-up (`872 Broadway, New York, NY 10003`, `606 W 116th St, New York, NY 10027`, `140 Church St, New York, NY 10007`, `10 River Rd, Manhattan, 10044`, thanks @mariogiampieri). 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.
+
+### Fixed
+- **Neighbouring same-region postcode house ranking (`#75`, `src/search.rs`):** Added an exact non-typo full-street house bonus (`+0.80`) and increased the same-region postcode mismatch rescue (`+1.05` -> `+1.45`) so an exact house match on an adjacent ZIP/postcode segment beats a houseless segment carrying higher OSM way importance or closer map bias, while an exact postcode + exact house match still wins clearly (`+0.85`).
+- **Mega-word street candidate gathering (`#75`, `src/search.rs`):** Allowed the megacity `Gather` pivot to select distinctive street words exceeding `COMMON_WALK` (such as `church`, `river`, `park`), added an inverted `around_mega` grid-to-postings intersection when `IdSet` overflows (`>= 60,000` entries) with zero random entity reads, and added direct `marks` filtering on `\x1f<pc>` postcode postings (up to 2,048 entries) for skipped street words exceeding 256 KB.
+
 ## 0.2.13 (2026-12-18)
 
 Fixes US and English numbered/ordinal street matching (`746 52nd St`, `746 52 St`, `123 W 42nd St`, `1350 14th St NW`, `14-33 30th Rd`, `500 N 3rd St`, `350 S 400 E`, and `/structured`, `#75`, thanks @mariogiampieri), improves `match.level` accuracy on POI fallbacks, and adds the Croatian DGU address register preset (`#74`, thanks @bator). 100% compatible with existing `v3` and `v4` shards; all search fixes take effect immediately without rebuilding.

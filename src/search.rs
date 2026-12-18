@@ -540,6 +540,58 @@ fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cap: usize, cands: &mut Ve
     }
 }
 
+/// Inverted `around` used only when a mega-word (e.g. "church", "court", "river") overflowed `IdSet`
+/// (`held >= SET_IDS`): fills `set` with raw `u32` entry IDs from grid cells around `(lon, lat)` (zero
+/// random entity reads) and then sequentially scans `exp`'s posting list against `set`.
+#[allow(clippy::too_many_arguments)]
+fn around_mega(
+    s: &Shard,
+    lon: f64,
+    lat: f64,
+    post_off: &[u32],
+    post_data: &[u8],
+    ex: &Ex,
+    set: &mut IdSet,
+    cap: usize,
+    cands: &mut Vec<u32>,
+) {
+    let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
+    let grid = s.grid_view();
+    set.clear();
+    let mut cell_ids = 0usize;
+    for r in 0..=10i32 {
+        let mut add = |id: u32| {
+            if cell_ids < SET_IDS {
+                set.add(id);
+                cell_ids += 1;
+            }
+        };
+        if r == 0 {
+            grid.cell(cx, cy, &mut add);
+        } else {
+            grid.col_range(cx - r, cy - r, cy + r, &mut add);
+            grid.col_range(cx + r, cy - r, cy + r, &mut add);
+            for dx in (-r + 1)..r {
+                grid.cell(cx + dx, cy - r, &mut add);
+                grid.cell(cx + dx, cy + r, &mut add);
+            }
+        }
+        if cell_ids >= SET_IDS {
+            break;
+        }
+    }
+    if cell_ids == 0 {
+        return;
+    }
+    let start = cands.len();
+    walk_names(post_off, post_data, ex, |e| {
+        if set.has(e) {
+            cands.push(e);
+        }
+        cands.len() - start < cap
+    });
+}
+
 /// Entries inside a bounding box: for boxes up to 256 grid cells, walk the cells directly and match
 /// against `set` (or accept cell entries up to a cap if `set` overflowed on a tiny box); for larger
 /// boxes, fall back to `around` at the map centre or box centre.
@@ -1572,9 +1624,8 @@ fn run(
         order.sort_by_key(|&i| exp[i].bytes);
         let (mut a, mut b) = (order[0], order[1]);
         if after_comma_mask != 0 && a < 32 && after_comma_mask & (1 << a) != 0 {
-            if let Some(&pre) = order
-                .iter()
-                .find(|&&i| i < 32 && after_comma_mask & (1 << i) == 0 && kind_mask & (1 << i) == 0 && exp[i].bytes <= COMMON_WALK)
+            if let Some(&pre) =
+                order.iter().find(|&&i| i < 32 && after_comma_mask & (1 << i) == 0 && kind_mask & (1 << i) == 0 && exp[i].bytes > 0)
             {
                 b = a;
                 a = pre;
@@ -1584,7 +1635,7 @@ fn run(
                 i != a
                     && (i >= 32 || (kind_mask | admin_qual_mask) & (1 << i) == 0)
                     && exp[i].place_bytes <= 2 * COMMON_WALK
-                    && exp[i].bytes <= COMMON_WALK
+                    && exp[i].bytes > 0
             }) {
                 b = a;
                 a = st;
@@ -1626,30 +1677,45 @@ fn run(
                 if let Some(b) = p.bbox {
                     in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
                 } else {
+                    let near_before = near.len();
                     if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-                        around(s, lon, lat, set, if want_num { 1000 } else { 300 }, near);
+                        let cap = if want_num { 1000 } else { 300 };
+                        if held >= SET_IDS && exp[u].bytes <= 1024 * 1024 {
+                            around_mega(s, lon, lat, post_off, post_data, &exp[u], set, cap, near);
+                        } else {
+                            around(s, lon, lat, set, cap, near);
+                        }
                     }
                     if p.lon.is_none() || want_num {
+                        let local_found = near.len() > near_before;
+                        let max_scan = if local_found { 1500 } else { 15_000 };
+                        let hot_scan = s.hot_view();
                         let mut n = 0usize;
                         let mut numbered = 0usize;
                         walk_names(post_off, post_data, &exp[u], |e| {
                             n += 1;
                             if n <= 1500 {
                                 cands.push(e);
-                                if want_num {
-                                    let ent = s.ent(e);
+                                if want_num && !local_found {
+                                    let ent = match &hot_scan {
+                                        Some(h) => h.ent_hot(e, None).0,
+                                        None => s.ent(e),
+                                    };
                                     if ent.kind == 1 && ent.nnum > 0 {
                                         numbered += 1;
                                     }
                                 }
-                                n < 1500 || (want_num && numbered < 64)
+                                n < 1500 || (want_num && !local_found && numbered < 64)
                             } else {
-                                let ent = s.ent(e);
+                                let ent = match &hot_scan {
+                                    Some(h) => h.ent_hot(e, None).0,
+                                    None => s.ent(e),
+                                };
                                 if ent.kind == 1 && ent.nnum > 0 {
                                     cands.push(e);
                                     numbered += 1;
                                 }
-                                numbered < 64 && n < 15_000 && cands.len() < MAX_CANDIDATES
+                                numbered < 64 && n < max_scan && cands.len() < MAX_CANDIDATES
                             }
                         });
                     }
@@ -1756,16 +1822,21 @@ fn run(
     if n_pc_word > 0 && (typos || nums.len() >= 2 || cands.len() >= 500 || cands.is_empty() || cost(order[0]) > CAP_BYTES) {
         let mut by_name_bytes: [usize; MAX_WORDS] = [0; MAX_WORDS];
         let mut n_by = 0usize;
+        let mut skipped_street_mask: u16 = 0;
         for (i, ex) in exp.iter().enumerate().take(nt) {
             if ex.bytes > 0 && ex.bytes <= 256 * 1024 {
                 by_name_bytes[n_by] = i;
                 n_by += 1;
+            } else if ex.bytes > 256 * 1024 && i < 16 && (kind_mask | admin_qual_mask) & (1 << i) == 0 {
+                skipped_street_mask |= 1u16 << i;
             }
         }
         by_name_bytes[..n_by].sort_by_key(|&i| {
             let is_skip = (i < 32 && (kind_mask | admin_qual_mask) & (1 << i) != 0) as u8;
             (is_skip, exp[i].bytes)
         });
+        let pc_hot = (skipped_street_mask != 0).then(|| s.hot_view()).flatten();
+        let mut pc_toks = [0u32; 96];
         for &(_, pc_id) in &pc_word[..n_pc_word] {
             if s.post_bytes(pc_id, pc_id + 1) > CAP_BYTES {
                 continue;
@@ -1790,6 +1861,20 @@ fn run(
                     }
                     true
                 });
+            }
+            // When a distinctive street word exceeded 256 KB (e.g. "church", "park", "river", "court"),
+            // filter the postcode's entries directly against `marks` instead of walking the mega-word's list.
+            if skipped_street_mask != 0 && held <= 2048 {
+                let mut pc_cursor = (usize::MAX, 0usize, 0usize);
+                for e in s.postings(pc_id).take(2048) {
+                    let n = match &pc_hot {
+                        Some(h) => h.ent_hot(e, Some(&mut pc_toks)).1,
+                        None => s.ent_tokens(e, &mut pc_toks, &mut pc_cursor).1,
+                    };
+                    if pc_toks[..n].iter().any(|&t| m.get(t).is_some_and(|(mk, _)| mk & skipped_street_mask != 0)) {
+                        near.push(e);
+                    }
+                }
             }
             // Fallback for tiny postcodes where every street word was ultra-common (> 256 KB postings)
             if near.len() == before && held <= 512 {
@@ -2428,6 +2513,7 @@ fn run(
 
         // ---- house numbers and postcodes
         let mut num = NONE;
+        let mut exact_house = false;
         let mut interp = 0u32;
         let (mut hx, mut hy) = (e.x, e.y);
         let mut missing = 0;
@@ -2623,6 +2709,7 @@ fn run(
                 }
                 if let Some((i, bonus, x, y)) = found {
                     num = i;
+                    exact_house = bonus >= 1.2;
                     (hx, hy) = (x, y);
                     score += if street_typo { bonus * 0.4 } else { bonus };
                     continue;
@@ -2740,13 +2827,16 @@ fn run(
             score += missing_cost;
         }
         // A street crossing a sub-postcode boundary inside the same town/postal region (e.g. 4800 Verviers /
-        // 4802 Heusy or 10255 / 10232 Vilnius): only when the numeric same-region mismatch penalty (-0.8) fired
-        // (never on outward-prefix, live-prefix or leading-zero positive branches), soften it for an exact house
-        // on a non-typo full street in the matching admin area so the exact house beats a houseless street segment
-        // while exact postcode + exact house still wins by +1.25 (#59, #64).
+        // 4802 Heusy, 10255 / 10232 Vilnius, or 10003 / 10010 NYC): soften the numeric same-region mismatch
+        // penalty (-0.8) for an exact house on a non-typo full street in the matching admin area so the exact
+        // house beats a houseless street segment (even one with higher OSM way importance or closer map bias)
+        // while exact postcode + exact house still wins clearly (+0.85) (#59, #64, #75).
         let matched_adm = place_hits > 0 || (adm_any_mask & !kind_mask & !admin_qual_mask) != 0;
+        if exact_house && e.kind == 1 && !street_typo && !swapped_street && cov >= 0.99 && unmatched == 0 {
+            score += 0.80;
+        }
         if same_region_mismatch && !exact_pc && num != NONE && !street_typo && !swapped_street && cov >= 0.99 && matched_adm {
-            score += 1.05;
+            score += 1.45;
         }
         if has_filter {
             let kept = if is_house { allow_houses && cc_ok } else { entry_ok };

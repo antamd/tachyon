@@ -6155,3 +6155,156 @@ fn us_numbered_ordinal_streets_and_match_level() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn neighbouring_postcode_exact_house_beats_higher_importance_houseless_segment() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-neighbour-zip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", tachyon::text::EN);
+
+    // High-importance Broadway segment in 10003 (closer to City Hall, does NOT have house 872)
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 1,
+        kind: Kind::Street,
+        names: vec!["Broadway".into()],
+        city: "New York".into(),
+        district: "Manhattan".into(),
+        state: "NY".into(),
+        postcode: "10003".into(),
+        lon: -73.9910,
+        lat: 40.7336,
+        importance: 0.60,
+        key: "highway".into(),
+        value: "primary".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 101,
+        kind: Kind::House,
+        street: "Broadway".into(),
+        housenumber: "750".into(),
+        city: "New York".into(),
+        district: "Manhattan".into(),
+        state: "NY".into(),
+        postcode: "10003".into(),
+        lon: -73.9910,
+        lat: 40.7336,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+
+    // Lower-importance adjacent Broadway segment in 10010 (carries exact house 872)
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["Broadway".into()],
+        city: "New York".into(),
+        district: "Manhattan".into(),
+        state: "NY".into(),
+        postcode: "10010".into(),
+        lon: -73.9900,
+        lat: 40.7376,
+        importance: 0.09,
+        key: "highway".into(),
+        value: "primary".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 102,
+        kind: Kind::House,
+        street: "Broadway".into(),
+        housenumber: "872".into(),
+        city: "New York".into(),
+        district: "Manhattan".into(),
+        state: "NY".into(),
+        postcode: "10010".into(),
+        lon: -73.9900,
+        lat: 40.7376,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+
+    // Control: both segments carry house 500 -> exact postcode 10003 must still win over 10010
+    for (id, pc, lat) in [(201u64, "10003", 40.7336), (202u64, "10010", 40.7376)] {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "Broadway".into(),
+            housenumber: "500".into(),
+            city: "New York".into(),
+            district: "Manhattan".into(),
+            state: "NY".into(),
+            postcode: pc.into(),
+            lon: -73.9905,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "us".into(),
+            ..Default::default()
+        });
+    }
+
+    let p = dir.join("us.idx");
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+
+    // 1. Neighbouring ZIP + exact house beats higher-importance houseless segment in exact ZIP
+    let q1 = Query {
+        q: "872 Broadway, New York, NY 10003".into(),
+        lon: Some(-74.0060),
+        lat: Some(40.7128),
+        zoom: Some(11.0),
+        limit: 3,
+        typos: true,
+        ..Default::default()
+    };
+    let h1 = w.search(&q1);
+    let v1: serde_json::Value = serde_json::from_str(&w.photon_json_match(&h1, "en", &q1, true)).unwrap();
+    assert_eq!(v1["features"][0]["properties"]["street"].as_str(), Some("Broadway"), "{v1}");
+    assert_eq!(v1["features"][0]["properties"]["housenumber"].as_str(), Some("872"), "{v1}");
+    assert_eq!(v1["features"][0]["properties"]["match"]["level"].as_str(), Some("house"), "{v1}");
+
+    // 2. Without postcode, exact house still beats closer higher-importance houseless segment
+    let q2 = Query {
+        q: "872 Broadway, New York".into(),
+        lon: Some(-74.0060),
+        lat: Some(40.7128),
+        zoom: Some(11.0),
+        limit: 3,
+        typos: true,
+        ..Default::default()
+    };
+    let h2 = w.search(&q2);
+    let v2: serde_json::Value = serde_json::from_str(&w.photon_json_match(&h2, "en", &q2, true)).unwrap();
+    assert_eq!(v2["features"][0]["properties"]["housenumber"].as_str(), Some("872"), "{v2}");
+
+    // 3. When both segments have house 500, exact postcode 10010 still beats 10003 even though 10003 is closer & higher imp
+    let q3 = Query {
+        q: "500 Broadway, New York, NY 10010".into(),
+        lon: Some(-74.0060),
+        lat: Some(40.7128),
+        zoom: Some(11.0),
+        limit: 3,
+        typos: true,
+        ..Default::default()
+    };
+    let h3 = w.search(&q3);
+    let v3: serde_json::Value = serde_json::from_str(&w.photon_json_match(&h3, "en", &q3, true)).unwrap();
+    assert_eq!(v3["features"][0]["properties"]["housenumber"].as_str(), Some("500"), "{v3}");
+    assert_eq!(v3["features"][0]["properties"]["postcode"].as_str(), Some("10010"), "{v3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
