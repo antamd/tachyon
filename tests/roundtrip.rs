@@ -4717,6 +4717,17 @@ fn house_number_interpolation_end_to_end() {
     assert!((coords[0].as_f64().unwrap() - 16.3720).abs() < 1e-5, "coords={coords:?}");
     assert!((coords[1].as_f64().unwrap() - 48.2000).abs() < 1e-5, "coords={coords:?}");
 
+    // 2b. Same with the house number as the last token ("city, street, number", #72): the opt-in means the
+    // query is complete, so the trailing number is not treated as still being typed
+    let hits_tail = w.search(&Query { q: "Wien, Musterstraße 47".into(), limit: 3, typos: true, interpolate: true, ..Default::default() });
+    let v_tail: serde_json::Value = serde_json::from_str(&w.photon_json(&hits_tail, "")).unwrap();
+    let p = &v_tail["features"][0]["properties"];
+    let coords = v_tail["features"][0]["geometry"]["coordinates"].as_array().unwrap();
+    assert_eq!(p["housenumber"].as_str(), Some("47"));
+    assert_eq!(p["interpolated"].as_bool(), Some(true));
+    assert!((coords[0].as_f64().unwrap() - 16.3720).abs() < 1e-5, "coords={coords:?}");
+    assert!((coords[1].as_f64().unwrap() - 48.2000).abs() < 1e-5, "coords={coords:?}");
+
     // 3. Exact house 45 still wins with NO interpolated flag even when interpolate=true
     let hits_exact = w.search(&Query { q: "Musterstraße 45 Wien".into(), limit: 3, typos: true, interpolate: true, ..Default::default() });
     let v_exact: serde_json::Value = serde_json::from_str(&w.photon_json(&hits_exact, "")).unwrap();

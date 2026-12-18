@@ -2453,7 +2453,9 @@ fn run(
                 && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
-            let typing = !last_text && k == nums.len() - 1;
+            // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
+            // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
+            let typing = !last_text && !p.interpolate && k == nums.len() - 1;
             if digits == 0 && !is_evidence_query(q) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits):
                 // UK (`EC3R 7LP`, 3-char inward), NL (`3521 CB`, 2-char letter tail), CA (`K1A 0B1`, 3-char LDU),
