@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.12 (2026-12-18)
+
+Fixes `?interpolate=1` for standard address queries ending with the house number (`#72`, PR `#73`, thanks @KozinV and @lumpenop). 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.
+
+### Fixed
+- **House-number interpolation on trailing house numbers (`#72`, `#73`, `src/search.rs`):** When `interpolate=1` is explicitly requested, a trailing house number (e.g. `Новосибирск, ул. Ленина, 14` or `Wien, Musterstraße 47`) is no longer treated as still being typed (`typing = false` in both scoring and `explain_hit` debug output), allowing linear interpolation between bracketing house numbers to fire while leaving default (`interpolate=0`) autocomplete prefix matching unchanged.
+
 ## 0.2.11 (2026-12-18)
 
 Closes the two matching gaps identified in the 50,000-address Europe benchmark (`#70`, thanks @bator), adds Overture Maps open-licensed address registers for `PT`, `IT`, `ES`, and `FI` to the weekly prebuilt shard workflow (`#71`, thanks @bator), and makes register ingestion resilient to stray non-UTF-8 bytes in upstream government CSV files. 100% compatible with existing `v3` and `v4` shards; all search fixes take effect immediately without rebuilding.

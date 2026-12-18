@@ -3077,7 +3077,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let mut unmatched_num = false;
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
-        let typing = !last_text && k + 1 == nums.len();
+        let typing = !last_text && !p.interpolate && k + 1 == nums.len();
         if digits == 0 && !is_evidence_query(q) {
             if !postcode.is_empty() {
                 let qb = q.as_bytes();
