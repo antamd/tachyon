@@ -33,7 +33,7 @@ env:
   AT_URL: "https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst"
   NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
   UA: "tachyon-shards-builder/1.0 (+https://github.com/marselnenaj/tachyon)"
-  REGISTER_COUNTRIES: "at be ch cz fr lu"
+  REGISTER_COUNTRIES: "at be ch cz fr hr lu"
   OVERTURE_COUNTRIES: "pt it es fi"
 
 jobs:
@@ -233,6 +233,7 @@ jobs:
           - Switzerland (ch.idx) additionally incorporates: Amtliches Gebaeudeadressverzeichnis, swisstopo (https://www.swisstopo.admin.ch), Open Data.
           - Czechia (cz.idx) additionally incorporates: RUIAN Address Register, CUZK (https://vdp.cuzk.cz), Open Data.
           - France (fr.idx) additionally incorporates: Base Adresse Nationale (BAN), IGN / Etalab (https://adresse.data.gouv.fr), Licence Ouverte / Etalab 2.0.
+          - Croatia (hr.idx) additionally incorporates: Adrese INSPIRE (Registar prostornih jedinica), Drzavna geodetska uprava (https://data.gov.hr), Otvorena dozvola RH.
           - Luxembourg (lu.idx) additionally incorporates: BD-Adresses (CACLR), ACT Luxembourg (https://data.public.lu), CC0.
           - Portugal (pt.idx), Italy (it.idx), Spain (es.idx), and Finland (fi.idx) additionally incorporate: Overture Maps Addresses open-licensed national sources (https://overturemaps.org), CC BY 4.0.
           EOF

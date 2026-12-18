@@ -76,8 +76,9 @@ Each requested country is written to `registers/<cc>.ndjson.zst` in a single Duc
 | **CZ** | CUZK RUIAN Adresni mista | 2.9M | CSV, S-JTSK `EPSG:5514` / WGS84 | Open Data | https://vdp.cuzk.cz |
 | **PL** | GUGiK PRG (Panstwowy Rejestr Granic) | 8.5M | CSV / GeoJSON, PUWG 1992 `EPSG:2180` / WGS84 | Open Data | https://www.geoportal.gov.pl |
 | **BE** | BeST Address (Flanders / Wallonia / Brussels) | 4.8M | Trilingual CSV (`streetname_nl/fr/de`, WGS84) | Open Data / CC0 | https://opendata.bosa.be |
+| **HR** | DGU Adrese INSPIRE (Registar prostornih jedinica) | 1.7M | GML 3.2.1 in an ATOM zip, ETRS89-LAEA `EPSG:3035` (converted to WGS84 CSV by `fetch-registers.sh hr`) | Otvorena dozvola RH | https://data.gov.hr/ckan/dataset/adrese-inspire |
 | **LU** | ACT BD-Adresses (CACLR) | 0.2M | CSV (`;`, WGS84 `lon_wgs84`/`lat_wgs84`) | CC0 | https://data.public.lu |
 | **EE / LV / LT / FI / SE** | National Cadastral Address Registers (Maa-amet ADS, VZD, RC, MML, Lantmateriet) | 12M+ | CSV / GeoJSON via national portals or Overture Maps | CC0 / CC BY 4.0 | National Open Data Portals |
 | **ES / IT / BR / PT** | CartoCiudad (IGN), ANNCSU, IBGE CNEFE, DGT | 120M+ | CSV / GeoJSON via national portals or Overture Maps | CC BY 4.0 / Open Data | National Open Data Portals |
 
-See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `lu`, `all`) and an optional `overture:NL,DK,NO` helper for self-hosted DuckDB exports. The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches `at`, `be`, `ch`, `cz`, `fr`, and `lu` shards with these six official registers alongside OpenStreetMap.
+See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `all`) and an optional `overture:NL,DK,NO` helper for self-hosted DuckDB exports. The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches `at`, `be`, `ch`, `cz`, `fr`, and `lu` shards with these six official registers alongside OpenStreetMap.

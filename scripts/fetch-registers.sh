@@ -8,7 +8,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|lu|all|overture:CC[,CC...]> [...]" >&2
+  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|hr|lu|all|overture:CC[,CC...]> [...]" >&2
   echo "See docs/registers.md for additional national portals and Overture Maps export instructions." >&2
   exit 2
 fi
@@ -187,6 +187,130 @@ fetch_fr() {
   echo "Saved $OUT/fr.csv.gz"
 }
 
+fetch_hr() {
+  echo "Downloading Croatia DGU Adrese INSPIRE (Registar prostornih jedinica, Otvorena dozvola RH, ETRS89-LAEA)..."
+  local tmpzip="$OUT/hr_dgu.zip"
+  rm -f "$tmpzip" "$OUT/hr.csv.gz.tmp"
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
+    "https://geoportal.dgu.hr/services/atom/INSPIRE_Addresses_(AD).zip" \
+    -o "$tmpzip"
+  python3 - "$tmpzip" "$OUT/hr.csv.gz.tmp" <<'PY'
+import csv, gzip, math, stat, sys, zipfile
+import xml.etree.ElementTree as ET
+
+zip_path, out_path = sys.argv[1], sys.argv[2]
+MAX_ENTRY = 4 * 1024 * 1024 * 1024
+NS = {
+    "wfs": "http://www.opengis.net/wfs/2.0",
+    "gml": "http://www.opengis.net/gml/3.2",
+    "ad": "http://inspire.ec.europa.eu/schemas/ad/4.0",
+    "gn": "http://inspire.ec.europa.eu/schemas/gn/4.0",
+}
+XLINK = "{http://www.w3.org/1999/xlink}"
+def q(prefix, name):
+    return "{%s}%s" % (NS[prefix], name)
+
+# EPSG:3035 (ETRS89-extended / LAEA Europe) inverse, ellipsoidal Lambert azimuthal equal-area (Snyder 1987)
+A, E2 = 6378137.0, 0.0066943800229007876
+E = math.sqrt(E2)
+PHI1, LAM0, FE, FN = math.radians(52.0), math.radians(10.0), 4321000.0, 3210000.0
+def qf(phi):
+    s = math.sin(phi)
+    return (1 - E2) * (s / (1 - E2 * s * s) - math.log((1 - E * s) / (1 + E * s)) / (2 * E))
+QP, Q1 = qf(math.pi / 2), qf(PHI1)
+M1 = math.cos(PHI1) / math.sqrt(1 - E2 * math.sin(PHI1) ** 2)
+RQ = A * math.sqrt(QP / 2)
+B1 = math.asin(Q1 / QP)
+D = A * M1 / (RQ * math.cos(B1))
+def laea_to_wgs84(x, y):
+    x, y = (x - FE) / D, (y - FN) * D
+    rho = math.hypot(x, y)
+    if rho == 0:
+        return math.degrees(LAM0), math.degrees(PHI1)
+    ce = 2 * math.asin(rho / (2 * RQ))
+    beta = math.asin(math.cos(ce) * math.sin(B1) + y * math.sin(ce) * math.cos(B1) / rho)
+    lam = LAM0 + math.atan2(x * math.sin(ce), rho * math.cos(B1) * math.cos(ce) - y * math.sin(B1) * math.sin(ce))
+    phi = (beta + (E2 / 3 + 31 * E2 ** 2 / 180 + 517 * E2 ** 3 / 5040) * math.sin(2 * beta)
+           + (23 * E2 ** 2 / 360 + 251 * E2 ** 3 / 3780) * math.sin(4 * beta)
+           + (761 * E2 ** 3 / 45360) * math.sin(6 * beta))
+    return math.degrees(lam), math.degrees(phi)
+
+def first_text(el):
+    for t in el.iter(q("gn", "text")):
+        return (t.text or "").strip()
+    return ""
+
+def stream(zf, name, member_tag):
+    info = zf.getinfo(name)
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode == stat.S_IFLNK:
+        sys.exit("Refusing symlink inside archive: " + name)
+    if info.file_size > MAX_ENTRY:
+        sys.exit("HR DGU entry too large: " + name)
+    with zf.open(info) as fp:
+        root = None
+        for ev, el in ET.iterparse(fp, events=("start", "end")):
+            if root is None:
+                root = el
+            if ev == "end" and el.tag == member_tag:
+                yield el[0] if len(el) else el
+                root.clear()
+
+with zipfile.ZipFile(zip_path) as zf:
+    names = {n.rsplit("/", 1)[-1]: n for n in zf.namelist()}
+    for need in ("Address.gml", "ThoroughfareName.gml", "PostalDescriptor.gml", "AdminUnitName.gml"):
+        if need not in names:
+            sys.exit("HR DGU zip is missing " + need)
+    member = q("wfs", "member")
+    gid = q("gml", "id")
+    street_of = {e.get(gid): first_text(e) for e in stream(zf, names["ThoroughfareName.gml"], member)}
+    post_of = {}
+    for e in stream(zf, names["PostalDescriptor.gml"], member):
+        pc = e.find(q("ad", "postCode"))
+        post_of[e.get(gid)] = (first_text(e.find(q("ad", "postName"))) if e.find(q("ad", "postName")) is not None else "",
+                               (pc.text or "").strip() if pc is not None else "")
+    place_of = {e.get(gid): first_text(e.find(q("ad", "name"))) if e.find(q("ad", "name")) is not None else ""
+                for e in stream(zf, names["AdminUnitName.gml"], member)}
+    written = 0
+    with gzip.open(out_path, "wt", encoding="utf-8", newline="", compresslevel=1) as raw:
+        out = csv.writer(raw)
+        out.writerow(["street", "number", "postcode", "city", "district", "lon", "lat"])
+        for e in stream(zf, names["Address.gml"], member):
+            pos = e.find(".//" + q("gml", "pos"))
+            parts = {}
+            for ld in e.iter(q("ad", "LocatorDesignator")):
+                d, t = ld.find(q("ad", "designator")), ld.find(q("ad", "type"))
+                if d is not None and d.text and t is not None:
+                    parts.setdefault(t.get(XLINK + "title") or "", d.text.strip())
+            number = parts.get("address number", "") + parts.get("addressNumberExtension", "")
+            if parts.get("addressNumber2ndExtension"):
+                number += "/" + parts["addressNumber2ndExtension"]
+            street, city, postcode, places = "", "", "", []
+            for c in e.findall(q("ad", "component")):
+                ref = (c.get(XLINK + "href") or "").lstrip("#")
+                if ref in street_of:
+                    street = street_of[ref]
+                elif ref in post_of:
+                    city, postcode = post_of[ref]
+                elif ref in place_of:
+                    places.append(place_of[ref])
+            if pos is None or not pos.text or not number or not street:
+                continue
+            # EPSG:3035 axis order is northing, easting
+            y, x = (float(v) for v in pos.text.split()[:2])
+            lon, lat = laea_to_wgs84(x, y)
+            district = next((p for p in places if p and p != city), "")
+            out.writerow([street, number, postcode, city, district, "%.6f" % lon, "%.6f" % lat])
+            written += 1
+if written == 0:
+    sys.exit("HR DGU zip produced 0 addresses")
+print("HR DGU: %d addresses" % written)
+PY
+  mv "$OUT/hr.csv.gz.tmp" "$OUT/hr.csv.gz"
+  rm -f "$tmpzip"
+  echo "Saved $OUT/hr.csv.gz"
+}
+
 fetch_lu() {
   echo "Downloading Luxembourg ACT BD-Adresses (CACLR, CC0)..."
   rm -f "$OUT/lu.csv.gz.tmp"
@@ -339,6 +463,7 @@ for target in "$@"; do
     ch) fetch_ch ;;
     cz) fetch_cz ;;
     fr) fetch_fr ;;
+    hr) fetch_hr ;;
     lu) fetch_lu ;;
     overture:*) fetch_overture "${target#overture:}" ;;
     all)
@@ -347,10 +472,11 @@ for target in "$@"; do
       fetch_ch
       fetch_cz
       fetch_fr
+      fetch_hr
       fetch_lu
       ;;
     *)
-      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, lu, all, overture:CC[,CC...]; see docs/registers.md)" >&2
+      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, hr, lu, all, overture:CC[,CC...]; see docs/registers.md)" >&2
       exit 2
       ;;
   esac

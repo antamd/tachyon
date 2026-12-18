@@ -8,7 +8,7 @@ Tachyon compiles one read-only `.idx` shard per country (plus an optional `world
 | --- | --- | --- | --- | --- |
 | **Photon JSON dump** (`--dump`) | Planet or country builds with Wikipedia importance | Planet: ~7 min on 32 threads (multi-frame input), ~31 GB RAM | Best (includes Nominatim address hierarchy + Wikipedia importance) | Weekly GraphHopper dump |
 | **Raw `.osm.pbf`** (`--pbf`) | Independent builds straight from OSM extracts | Country: seconds to minutes | Good (tag-based importance; no Wikipedia link counts) | Geofabrik or OSM planet `.pbf` |
-| **Address registers** (`--register`, `--register-dir`, `--register-at`) | Maximum house-number completeness (`at`, `be`, `ch`, `cz`, `fr`, `lu`, plus custom CSV/NDJSON/Overture) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open national portals (`scripts/fetch-registers.sh`) |
+| **Address registers** (`--register`, `--register-dir`, `--register-at`) | Maximum house-number completeness (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, plus custom CSV/NDJSON/Overture) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open national portals (`scripts/fetch-registers.sh`) |
 | **CSV/TSV table** (`--txt`) | Your own place or address table, or any register already exported as delimited text | 1M rows: ~4 s, ~0.5 GB RAM (release) | As good as the table (importance from a column) | None |
 
 ## OpenStreetMap through a Photon dump
