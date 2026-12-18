@@ -786,7 +786,7 @@ impl World {
                         && crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
-                    || crate::text::directional_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
+                    || crate::text::directional_alts(w, langs).iter().any(|&alt| s.may_have_word(alt))
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
                             let st = crate::text::synonym_of(w, syn);
@@ -845,7 +845,7 @@ impl World {
                         }
                     }
                 }
-                if let Some(alt_id) = crate::text::directional_alt(w, langs).and_then(|alt| dict.find(alt)) {
+                if let Some(alt_id) = crate::text::directional_alts(w, langs).iter().find_map(|&alt| dict.find(alt)) {
                     score_range(alt_id, alt_id + 1);
                     continue;
                 }
@@ -953,7 +953,7 @@ impl World {
             let word_bloom = |k: usize, w: &str| {
                 (if k + 1 == n && preserve_last { s.may_have_prefix(w) } else { s.may_have_word(w) })
                     || crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| s.may_have_word(st) && s.may_have_word(sf))
-                    || crate::text::directional_alt(w, langs).is_some_and(|alt| s.may_have_word(alt))
+                    || crate::text::directional_alts(w, langs).iter().any(|&alt| s.may_have_word(alt))
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
                             let st = crate::text::synonym_of(w, syn);
@@ -1032,7 +1032,7 @@ impl World {
                         b > a
                     })
                     || crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| dict.find(st).is_some() && dict.find(sf).is_some())
-                    || crate::text::directional_alt(w, langs).is_some_and(|alt| dict.find(alt).is_some())
+                    || crate::text::directional_alts(w, langs).iter().any(|&alt| dict.find(alt).is_some())
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| dict.find(&alt).is_some()) || {
                             let st = crate::text::synonym_of(w, syn);

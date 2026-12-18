@@ -291,116 +291,171 @@ pub const DIR_EN: &[(&str, &str)] = &[
 ];
 
 pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
+    directional_alts(w, langs).first().copied()
+}
+
+pub fn directional_alts(w: &str, langs: u64) -> &'static [&'static str] {
     if langs == 0 || w.len() > 14 {
-        return None;
+        return &[];
     }
     if langs & EN != 0 && w.len() <= 9 {
-        for &(short, long) in DIR_EN {
-            if w == short {
-                return Some(long);
-            }
-            if w == long {
-                return Some(short);
-            }
+        match w {
+            "n" => return &["north"],
+            "north" => return &["n"],
+            "s" => return &["south"],
+            "south" => return &["s"],
+            "e" => return &["east"],
+            "east" => return &["e"],
+            "w" => return &["west"],
+            "west" => return &["w"],
+            "ne" => return &["northeast"],
+            "northeast" => return &["ne"],
+            "nw" => return &["northwest"],
+            "northwest" => return &["nw"],
+            "se" => return &["southeast"],
+            "southeast" => return &["se"],
+            "sw" => return &["southwest"],
+            "southwest" => return &["sw"],
+            _ => {}
         }
     }
     // Countries where OSM itself mixes abbreviated ("Jl.", "g.") and full ("Jalan", "gatvė") street types:
     // expand bidirectionally at query time so both forms match on existing shards without rebuilding.
     if langs & ID != 0 {
-        for &(short, long) in &[("jl", "jalan"), ("jln", "jalan"), ("gg", "gang"), ("lrg", "lorong")] {
-            if w == short {
-                return Some(long);
-            }
-            if w == long && short == "jl" {
-                return Some("jl");
-            }
-            if w == long && short != "jln" {
-                return Some(short);
-            }
+        match w {
+            "jl" | "jln" => return &["jalan"],
+            "jalan" => return &["jl"],
+            "gg" => return &["gang"],
+            "gang" => return &["gg"],
+            "lrg" => return &["lorong"],
+            "lorong" => return &["lrg"],
+            _ => {}
         }
     }
     if langs & LT != 0 {
-        for &(short, long) in &[("g", "gatve"), ("pr", "prospektas"), ("al", "aleja"), ("pl", "plentas")] {
-            if w == short {
-                return Some(long);
-            }
-            if w == long {
-                return Some(short);
-            }
+        match w {
+            "g" => return &["gatve"],
+            "gatve" => return &["g"],
+            "pr" => return &["prospektas"],
+            "prospektas" => return &["pr"],
+            "al" => return &["aleja"],
+            "aleja" => return &["al"],
+            "pl" => return &["plentas"],
+            "plentas" => return &["pl"],
+            _ => {}
+        }
+    }
+    // Danish street-name prefix abbreviations (DAWA / OSM / Dansk Sprognævn): expand bidirectionally at
+    // query time alongside the literal token so existing shards work without rebuilding (#70).
+    if langs & DA != 0 {
+        let alts: &'static [&'static str] = match w {
+            "gl" | "gml" => &["gammel", "gamle"],
+            "gammel" | "gamle" => &["gl"],
+            "hf" => &["haveforeningen", "haveforening"],
+            "haveforeningen" | "haveforening" => &["hf"],
+            "sct" | "skt" => &["sankt"],
+            "sankt" => &["skt", "sct"],
+            "chr" => &["christian", "christians"],
+            "christian" | "christians" => &["chr"],
+            "dr" => &["doktor", "dronning", "dronningens"],
+            "doktor" | "dronning" | "dronningens" => &["dr"],
+            "nr" => &["norre"],
+            "norre" => &["nr"],
+            "sdr" => &["sonder", "sondre"],
+            "sonder" | "sondre" => &["sdr"],
+            "kgs" => &["kongens"],
+            "kongens" => &["kgs"],
+            "ll" => &["lille"],
+            "lille" => &["ll"],
+            "st" => &["store", "sankt"],
+            "store" => &["st"],
+            "bgm" | "borgm" => &["borgmester"],
+            "borgmester" => &["borgm"],
+            "prof" => &["professor"],
+            "professor" => &["prof"],
+            "kgl" => &["kongelig", "kongelige"],
+            "kongelig" | "kongelige" => &["kgl"],
+            "kapt" => &["kaptajn"],
+            "kaptajn" => &["kapt"],
+            "fr" => &["frederik", "frederiks"],
+            _ => &[],
+        };
+        if !alts.is_empty() {
+            return alts;
         }
     }
     // French postal/AFNOR NF Z 10-011 street abbreviations that can also appear as ordinary words (e.g.
     // English "all"/"pass"/"lot"/"car" on bilingual CA shards or English-named POIs in FR/BE): expand at
     // query time alongside the literal token so existing shards work without rebuilding and literal words stay intact.
     if langs & FR != 0 && w.len() <= 4 {
-        let alt = match w {
-            "r" => Some("rue"),
-            "che" => Some("chemin"),
-            "all" => Some("allee"),
-            "sq" => Some("square"),
-            "res" => Some("residence"),
-            "pas" | "pass" => Some("passage"),
-            "crs" => Some("cours"),
-            "prom" => Some("promenade"),
-            "esp" => Some("esplanade"),
-            "rle" => Some("ruelle"),
-            "sen" | "sent" => Some("sentier"),
-            "lot" => Some("lotissement"),
-            "ham" => Some("hameau"),
-            "mte" => Some("montee"),
-            "tra" => Some("traverse"),
-            "qua" | "quar" => Some("quartier"),
-            "dom" => Some("domaine"),
-            "ven" => Some("venelle"),
-            "fbg" => Some("faubourg"),
-            "vla" => Some("villa"),
-            "vge" => Some("village"),
-            "car" => Some("carrefour"),
-            _ => None,
+        let alts: &'static [&'static str] = match w {
+            "r" => &["rue"],
+            "che" => &["chemin"],
+            "all" => &["allee"],
+            "sq" => &["square"],
+            "res" => &["residence"],
+            "pas" | "pass" => &["passage"],
+            "crs" => &["cours"],
+            "prom" => &["promenade"],
+            "esp" => &["esplanade"],
+            "rle" => &["ruelle"],
+            "sen" | "sent" => &["sentier"],
+            "lot" => &["lotissement"],
+            "ham" => &["hameau"],
+            "mte" => &["montee"],
+            "tra" => &["traverse"],
+            "qua" | "quar" => &["quartier"],
+            "dom" => &["domaine"],
+            "ven" => &["venelle"],
+            "fbg" => &["faubourg"],
+            "vla" => &["villa"],
+            "vge" => &["village"],
+            "car" => &["carrefour"],
+            _ => &[],
         };
-        if alt.is_some() {
-            return alt;
+        if !alts.is_empty() {
+            return alts;
         }
     }
     // Multilingual shards (CH, LU, BE, CA) where two enabled language tables canonicalize the same abbreviation
     // in opposite directions (e.g. FR "place"->"pl" vs NL "pl"->"plein" / DE "pl"->"platz", EN "boulevard"->"blvd"
     // vs FR "boul"->"bd"): bridge both forms at query time so existing shards match without rebuilding.
     if langs & (DE | FR) == (DE | FR) {
-        let alt = match w {
-            "platz" => Some("pl"),
-            "pl" => Some("platz"),
-            "sankt" => Some("st"),
-            "st" => Some("sankt"),
-            "doktor" => Some("dr"),
-            "dr" => Some("doktor"),
-            _ => None,
+        let alts: &'static [&'static str] = match w {
+            "platz" => &["pl"],
+            "pl" => &["platz"],
+            "sankt" => &["st"],
+            "st" => &["sankt"],
+            "doktor" => &["dr"],
+            "dr" => &["doktor"],
+            _ => &[],
         };
-        if alt.is_some() {
-            return alt;
+        if !alts.is_empty() {
+            return alts;
         }
     }
     if langs & (NL | FR) == (NL | FR) {
-        let alt = match w {
-            "plein" => Some("pl"),
-            "pl" => Some("plein"),
-            "sint" => Some("st"),
-            "st" => Some("sint"),
-            "dokter" => Some("dr"),
-            "dr" => Some("dokter"),
-            _ => None,
+        let alts: &'static [&'static str] = match w {
+            "plein" => &["pl"],
+            "pl" => &["plein"],
+            "sint" => &["st"],
+            "st" => &["sint"],
+            "dokter" => &["dr"],
+            "dr" => &["dokter"],
+            _ => &[],
         };
-        if alt.is_some() {
-            return alt;
+        if !alts.is_empty() {
+            return alts;
         }
     }
     if langs & (EN | FR) == (EN | FR) {
         match w {
-            "blvd" => return Some("bd"),
-            "bd" => return Some("blvd"),
+            "blvd" => return &["bd"],
+            "bd" => return &["blvd"],
             _ => {}
         }
     }
-    None
+    &[]
 }
 const ABBR_FR: &[(&str, &str)] = &[
     ("avenue", "av"),
@@ -1344,6 +1399,28 @@ fn is_unit_label(t: &str) -> bool {
 
 /// Like `parse`, with country-specific postcode merging enabled according to `mode`
 /// (e.g. NL `3521 CB`, IE `D02 X285`, PL `31-019`, CZ/SK/SE `110 00`).
+/// Recognises a block/building suffix attached after a house number with a space, such as Latvian
+/// `k-56`, `k-8`, `k-34`, `k-2a` (korpuss) or Cyrillic `к-2`: one alphabetic letter, `-` or `/`,
+/// 1..=3 ASCII digits, and an optional trailing ASCII letter. Capped at 3 digits so it can never
+/// match a 4- or 5-digit country-prefixed postcode (e.g. `A-1010`, `D-10117`).
+fn is_block_suffix(t: &str) -> bool {
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else { return false };
+    if !first.is_alphabetic() {
+        return false;
+    }
+    if !matches!(chars.next(), Some('-' | '/')) {
+        return false;
+    }
+    let rest = chars.as_str().as_bytes();
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=3).contains(&digits) {
+        return false;
+    }
+    let tail = &rest[digits..];
+    tail.is_empty() || (tail.len() == 1 && tail[0].is_ascii_alphabetic())
+}
+
 pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     let owned;
     let q = if q.is_ascii() {
@@ -1359,6 +1436,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         let seg = raw_seg.trim_end_matches([',', ';']);
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         let mut attach_letter = false;
+        let mut attach_block = false;
         let mut seg_has_text = false;
         let mut skip_next = false;
         for (idx, &raw) in tokens.iter().enumerate() {
@@ -1369,6 +1447,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             let t = raw.trim_matches(|c: char| !c.is_alphanumeric());
             if t.is_empty() {
                 attach_letter = false;
+                attach_block = false;
                 continue;
             }
             // A UK postcode ("G2 2ND", "SW1A 2AA", "G22ND") is a postcode, not a word: its outward code starts
@@ -1379,11 +1458,13 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 skip_next = pc.1;
                 out.nums.push((pc.0, 0));
                 attach_letter = false;
+                attach_block = false;
                 continue;
             }
             if let Some(pc) = hyphen_postcode(t, mode == PostcodeMode::Pl) {
                 out.nums.push((pc, 0));
                 attach_letter = false;
+                attach_block = false;
                 continue;
             }
             if let Some((_, tail)) = strip_postal_country_prefix(t) {
@@ -1391,6 +1472,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 let lead = if tail.contains('-') { 0 } else { norm.len() };
                 out.nums.push((norm, lead));
                 attach_letter = false;
+                attach_block = false;
                 continue;
             }
             match mode {
@@ -1399,6 +1481,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         skip_next = pc.1;
                         out.nums.push((pc.0, 0));
                         attach_letter = false;
+                        attach_block = false;
                         continue;
                     }
                 }
@@ -1407,6 +1490,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         skip_next = pc.1;
                         out.nums.push((pc.0, 0));
                         attach_letter = false;
+                        attach_block = false;
                         continue;
                     }
                 }
@@ -1415,10 +1499,38 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         skip_next = pc.1;
                         out.nums.push((pc.0, 0));
                         attach_letter = false;
+                        attach_block = false;
                         continue;
                     }
                 }
                 PostcodeMode::Default | PostcodeMode::Pl => {}
+            }
+            // Building / block suffixes immediately after a house number ("11 k-56", "20 k-8", "8 k-34",
+            // "11A k-2", or spaced "11 k 56" / "11 k. 56") attach onto the house number so they match the
+            // shard's normalized house number ("11k56") instead of becoming stray text words (#70).
+            if attach_block && is_block_suffix(t) {
+                if let Some((num, _)) = out.nums.last_mut() {
+                    num.push_str(&crate::build::norm_num(t));
+                }
+                attach_letter = false;
+                attach_block = false;
+                continue;
+            }
+            if attach_block && (t.eq_ignore_ascii_case("k") || t == "к" || t == "К") {
+                if let Some(n) = next.filter(|n| {
+                    let b = n.as_bytes();
+                    let d = b.iter().take_while(|c| c.is_ascii_digit()).count();
+                    (1..=3).contains(&d) && (d == b.len() || (d + 1 == b.len() && b[d].is_ascii_alphabetic()))
+                }) {
+                    if let Some((num, _)) = out.nums.last_mut() {
+                        num.push_str(&crate::build::norm_num(t));
+                        num.push_str(&crate::build::norm_num(n));
+                    }
+                    skip_next = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
             }
             if attach_letter && raw.len() == 1 && raw.as_bytes()[0].is_ascii_alphabetic() {
                 let is_dir = matches!(raw.as_bytes()[0].to_ascii_lowercase(), b'n' | b's' | b'e' | b'w');
@@ -1444,6 +1556,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 }
             }
             attach_letter = false;
+            attach_block = false;
             // Standalone house-number prefix before a digit token ("N° 681", "Nr. 12", "No. 12")
             if is_standalone_num_prefix(raw, seg_has_text) && next.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
                 continue;
@@ -1498,6 +1611,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 let trailing_digit = norm.bytes().last().is_some_and(|b| b.is_ascii_digit());
                 let postcode_like = lead >= 5 || (lead == 4 && out.text.is_empty());
                 attach_letter = trailing_digit && !postcode_like;
+                attach_block = !postcode_like;
                 out.nums.push((norm, lead));
                 // (a word after a dash stays text: "3-chome")
                 for part in ntok.split(['-', '/', '.']).skip(1) {
@@ -1506,6 +1620,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         out.text.push(' ');
                         seg_has_text = true;
                         attach_letter = false;
+                        attach_block = false;
                     }
                 }
                 continue;

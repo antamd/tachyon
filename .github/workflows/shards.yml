@@ -12,7 +12,7 @@ on:
         default: ""
         type: string
       include_registers:
-        description: "Enrich AT, BE, CH, CZ, FR, LU shards with official open national address registers"
+        description: "Enrich AT, BE, CH, CZ, ES, FI, FR, IT, LU, PT shards with official open national & Overture address registers"
         required: false
         default: true
         type: boolean
@@ -27,11 +27,14 @@ concurrency:
 env:
   ORAS_VERSION: "1.4.0"
   ORAS_SHA256: "d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1"
+  DUCKDB_VERSION: "2.0.1"
+  DUCKDB_SHA256: "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
   PLANET_URL: "https://download1.graphhopper.com/public/photon-dump-planet-1.0-latest.jsonl.zst"
   AT_URL: "https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst"
   NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
   UA: "tachyon-shards-builder/1.0 (+https://github.com/marselnenaj/tachyon)"
   REGISTER_COUNTRIES: "at be ch cz fr lu"
+  OVERTURE_COUNTRIES: "pt it es fi"
 
 jobs:
   build-and-publish:
@@ -53,7 +56,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
           df -h
 
-      - name: Install tools (zstd, oras)
+      - name: Install tools (zstd, oras, duckdb)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq zstd unzip python3
@@ -63,6 +66,12 @@ jobs:
           sudo install -m 0755 oras /usr/local/bin/oras
           rm -f oras oras.tar.gz
           oras version
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-cli-linux-amd64.tar.gz" -o duckdb.tar.gz
+          printf '%s  duckdb.tar.gz\n' "$DUCKDB_SHA256" | sha256sum -c -
+          tar -xzf duckdb.tar.gz duckdb
+          sudo install -m 0755 duckdb /usr/local/bin/duckdb
+          rm -f duckdb duckdb.tar.gz
+          duckdb --version
 
       - name: Download latest Tachyon release binary
         env:
@@ -104,7 +113,7 @@ jobs:
           fi
           mkdir -p shards registers
 
-          # Fetch official open national address registers for matching countries (best-effort per country)
+          # Fetch official open national & Overture address registers for matching countries (best-effort)
           LOADED_REGS=""
           if [ "${INCLUDE_REGISTERS:-true}" != "false" ]; then
             for reg in $REGISTER_COUNTRIES; do
@@ -116,6 +125,23 @@ jobs:
                 fi
               fi
             done
+            OV_REQ=""
+            for reg in $OVERTURE_COUNTRIES; do
+              if [ -z "$COUNTRIES" ] || printf ',%s,' "$COUNTRIES" | grep -q ",${reg},"; then
+                OV_REQ="${OV_REQ:+${OV_REQ},}${reg}"
+              fi
+            done
+            if [ -n "$OV_REQ" ]; then
+              if bash scripts/fetch-registers.sh registers "overture:${OV_REQ}"; then
+                for reg in $(printf '%s' "$OV_REQ" | tr ',' ' '); do
+                  if [ -f "registers/${reg}.ndjson.zst" ]; then
+                    LOADED_REGS="${LOADED_REGS} ${reg}"
+                  fi
+                done
+              else
+                echo "Warning: Overture export (${OV_REQ}) failed, continuing with OSM only" >&2
+              fi
+            fi
           fi
           echo "Loaded registers:${LOADED_REGS:- none}"
           REG_ARGS=()
@@ -208,6 +234,7 @@ jobs:
           - Czechia (cz.idx) additionally incorporates: RUIAN Address Register, CUZK (https://vdp.cuzk.cz), Open Data.
           - France (fr.idx) additionally incorporates: Base Adresse Nationale (BAN), IGN / Etalab (https://adresse.data.gouv.fr), Licence Ouverte / Etalab 2.0.
           - Luxembourg (lu.idx) additionally incorporates: BD-Adresses (CACLR), ACT Luxembourg (https://data.public.lu), CC0.
+          - Portugal (pt.idx), Italy (it.idx), Spain (es.idx), and Finland (fi.idx) additionally incorporate: Overture Maps Addresses open-licensed national sources (https://overturemaps.org), CC BY 4.0.
           EOF
 
           # Collect unique shard groups (e.g. at, de, us, world)

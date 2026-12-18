@@ -50,29 +50,13 @@ Tachyon converts national projected coordinates straight to WGS 84 in pure Rust:
 | **Overture Maps Addresses** | 475M+ addresses across 50+ countries (AT, AU, BE, BR, CA, CH, CZ, DE, DK, EE, ES, FI, FR, IT, NL, NO, NZ, PL, US, ...) | GeoJSONSeq / NDJSON (`.ndjson.zst` via `duckdb` or `overturemaps` CLI from public S3 GeoParquet) | Upstream per-country open licenses (`CC0`, `CC BY 4.0`, `OGL`, `Etalab 2.0`), preserved in `sources` | https://overturemaps.org |
 | **OpenAddresses** | 50+ countries (national + municipal open registers) | CSV / GeoJSON (`.csv.gz`, `.geojson.gz`) | Upstream per-source open licenses | https://batch.openaddresses.io |
 
-Exporting one or all countries from Overture Maps public S3 into Tachyon-ready `.ndjson.zst` with DuckDB:
+Exporting one or more countries from Overture Maps public S3 into per-country Tachyon-ready `.ndjson.zst` files (excluding any proprietary-licensed sources):
 
 ```sh
-duckdb -c "
-  INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';
-  COPY (
-    SELECT json_object(
-      'type', 'Feature',
-      'geometry', json_object('type', 'Point', 'coordinates', [ST_X(geometry), ST_Y(geometry)]),
-      'properties', json_object(
-        'country', country,
-        'street', street,
-        'number', number,
-        'postcode', postcode,
-        'address_levels', address_levels,
-        'sources', sources
-      )
-    ) AS line
-    FROM read_parquet('s3://overturemaps-us-west-2/release/<RELEASE>/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
-    WHERE country IN ('FR','CH','NL','DK','NO','CA','AU','NZ','BE','ES','IT','PL','CZ','BR')
-  ) TO '/dev/stdout' (FORMAT CSV, HEADER false, QUOTE '')
-" | zstd -T4 -3 -o registers/overture.ndjson.zst
+bash scripts/fetch-registers.sh registers overture:PT,IT,ES,FI
 ```
+
+Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard.
 
 ### 2. Direct Official National Registers (auto-detected)
 

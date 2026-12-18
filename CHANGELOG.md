@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.11 (2026-12-18)
+
+Closes the two matching gaps identified in the 50,000-address Europe benchmark (`#70`, thanks @bator), adds Overture Maps open-licensed address registers for `PT`, `IT`, `ES`, and `FI` to the weekly prebuilt shard workflow (`#71`, thanks @bator), and makes register ingestion resilient to stray non-UTF-8 bytes in upstream government CSV files. 100% compatible with existing `v3` and `v4` shards; all search fixes take effect immediately without rebuilding.
+
+### Fixed
+- **Latvian house numbers with block suffixes (`#70`, `src/text.rs`):** `parse_for` now attaches block/building suffixes immediately following a house number (`11 k-56`, `20 k-8`, `8 k-34`, `11A k-2`, Cyrillic `к-2`, and spaced `11 k 56` / `11 k. 56`) onto the normalized house number (`11k56`), capped at 1-3 digits so 4- and 5-digit country-prefixed postcodes (`A-1010`, `D-10117`) are never consumed. Prevents POIs such as `Circle K` or shorter `k-` blocks from beating the exact address.
+- **Danish street-name prefix abbreviations (`#70`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** Expanded `directional_alts` at query time for Danish (`DA`) street prefixes (`Gl.`/`Gml.` <-> `Gammel`/`Gamle`, `Hf.` <-> `Haveforeningen`/`Haveforening`, `Sct.`/`Skt.` <-> `Sankt`, `Chr.` <-> `Christian`/`Christians`, `Dr.` <-> `Doktor`/`Dronning`/`Dronningens`, `Nr.` <-> `Nørre`, `Sdr.` <-> `Sønder`/`Søndre`, `Kgs.` <-> `Kongens`, `Ll.` <-> `Lille`, `St.` <-> `Store`/`Sankt`, `Bgm.`/`Borgm.` <-> `Borgmester`, `Prof.` <-> `Professor`, `Kgl.` <-> `Kongelig`/`Kongelige`, `Kapt.` <-> `Kaptajn`, `Fr.` -> `Frederik`/`Frederiks`) alongside the literal token so existing shards work without rebuilding.
+- **Resilient register line decoding (`src/register.rs`, `src/register_at.rs`, `scripts/fetch-registers.sh`):** Register CSV/NDJSON/BEV readers now decode lines via a zero-allocation UTF-8 fast path with Windows-1252/Latin-1 fallback for stray non-UTF-8 bytes (such as occasional upstream bytes in France BAN `adresses-france.csv.gz`), and `fetch-registers.sh` verifies FR gzip integrity with `gzip -t`.
+
+### Changed
+- **Overture Maps open registers in weekly prebuilt shards (`#71`, `scripts/fetch-registers.sh`, `.github/workflows/shards.yml`, `docs/registers.md`):** `fetch_overture` now filters out proprietary-licensed sources (`LicenseRef-Proprietary`) in DuckDB SQL, uses DuckDB 2.x compatible `CREATE SECRET` and `lambda` syntax, and demultiplexes into per-country `<cc>.ndjson.zst` files in a single S3 scan so `--register-dir` reads each file once. The weekly `Prebuilt Shards` workflow now enriches `PT`, `IT`, `ES`, and `FI` with Overture Maps open-licensed (`CC BY 4.0`) addresses using a SHA256-pinned DuckDB CLI.
+
 ## 0.2.10 (2026-12-17)
 
 Fixes candidate crowding and multi-shard routing for cityless street queries (such as `Bahnhofstraße 1` or `Kirchstraße 1`), preventing high-importance POIs, tiny hamlets, or numeric tokens from crowding out real numbered streets. 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.

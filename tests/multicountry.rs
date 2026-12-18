@@ -2097,3 +2097,191 @@ fn cityless_street_with_number_not_starved_by_hamlet_or_top40_pois() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue70_latvian_block_suffix_and_danish_street_abbreviations() {
+    let dir = temp_dir("issue70_lv_dk");
+
+    // 1. Latvian korpuss house numbers ("11 k-56", "8 k-34" vs "8 k-3") must not be hijacked by "Circle K"
+    // or a shorter block number.
+    let mut b_lv = Builder::new("lv", text::LV);
+    b_lv.add(&Place {
+        osm_type: b'W',
+        osm_id: 1,
+        kind: Kind::Street,
+        names: vec!["Valmieras iela".into()],
+        postcode: "LV-4729".into(),
+        city: "Smiltene".into(),
+        cc: "lv".into(),
+        lon: 25.903,
+        lat: 57.424,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b_lv.add(&Place {
+        osm_type: b'N',
+        osm_id: 2,
+        kind: Kind::House,
+        street: "Valmieras iela".into(),
+        housenumber: "11 k-56".into(),
+        postcode: "LV-4729".into(),
+        city: "Smiltene".into(),
+        cc: "lv".into(),
+        lon: 25.9031,
+        lat: 57.4241,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_lv.add(&Place {
+        osm_type: b'N',
+        osm_id: 3,
+        kind: Kind::Poi,
+        names: vec!["Circle K".into()],
+        street: "Dārza iela".into(),
+        housenumber: "36".into(),
+        postcode: "LV-4729".into(),
+        city: "Smiltene".into(),
+        cc: "lv".into(),
+        lon: 25.915,
+        lat: 57.420,
+        importance: 0.05,
+        key: "shop".into(),
+        value: "convenience".into(),
+        ..Default::default()
+    });
+    b_lv.add(&Place {
+        osm_type: b'W',
+        osm_id: 4,
+        kind: Kind::Street,
+        names: vec!["Gardenes iela".into()],
+        postcode: "LV-1002".into(),
+        city: "Rīga".into(),
+        cc: "lv".into(),
+        lon: 24.075,
+        lat: 56.938,
+        importance: 0.06,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    for (oid, hnr, lon) in [(5, "8 k-3", 24.074), (6, "8 k-34", 24.076)] {
+        b_lv.add(&Place {
+            osm_type: b'N',
+            osm_id: oid,
+            kind: Kind::House,
+            street: "Gardenes iela".into(),
+            housenumber: hnr.into(),
+            postcode: "LV-1002".into(),
+            city: "Rīga".into(),
+            cc: "lv".into(),
+            lon,
+            lat: 56.938,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    b_lv.finish(&dir.join("lv.idx"), "test").unwrap();
+
+    // 2. Danish street prefix abbreviations ("Gl.", "Hf.", "Sct.", "Dr.", "Chr.") expand at query time
+    // without rebuilding existing shards.
+    let mut b_dk = Builder::new("dk", text::DA);
+    for (oid, name, hnr, pc, city, lon, lat) in [
+        (10, "Gammel Skivevej", "2A", "8800", "Viborg", 9.402, 56.453),
+        (11, "Skivevej", "2A", "8800", "Viborg", 9.380, 56.470),
+        (12, "Haveforeningen Sano", "94", "2770", "Kastrup", 12.631, 55.631),
+        (13, "Hf. Vestgrænsen", "94", "2770", "Kastrup", 12.590, 55.620),
+        (14, "Gammel Rådhusvej", "19", "2750", "Ballerup", 12.362, 55.731),
+        (15, "Gl Østerhøjvej", "19", "2750", "Ballerup", 12.340, 55.740),
+        (16, "Sankt Hans Gade", "5", "2200", "København", 12.561, 55.691),
+        (17, "Dronningens Tværgade", "7", "1302", "København", 12.585, 55.684),
+        (18, "Doktor Holsts Vej", "12", "8230", "Åbyhøj", 10.155, 56.161),
+    ] {
+        b_dk.add(&Place {
+            osm_type: b'W',
+            osm_id: oid,
+            kind: Kind::Street,
+            names: vec![name.into()],
+            postcode: pc.into(),
+            city: city.into(),
+            cc: "dk".into(),
+            lon,
+            lat,
+            importance: 0.06,
+            key: "highway".into(),
+            value: "residential".into(),
+            ..Default::default()
+        });
+        b_dk.add(&Place {
+            osm_type: b'N',
+            osm_id: oid + 100,
+            kind: Kind::House,
+            street: name.into(),
+            housenumber: hnr.into(),
+            postcode: pc.into(),
+            city: city.into(),
+            cc: "dk".into(),
+            lon: lon + 0.0001,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    b_dk.finish(&dir.join("dk.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        serde_json::from_str(&w.photon_json(&hits, "")).unwrap()
+    };
+
+    // Gap 1: LV block suffixes across spellings
+    for q in
+        ["Valmieras iela 11 k-56, LV-4729 Smiltene", "LV-4729 Smiltene, Valmieras iela 11 k-56", "Valmieras iela 11 k 56, LV-4729 Smiltene"]
+    {
+        let v = ask(q);
+        assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Valmieras iela"), "{q} -> {v}");
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("11 k-56"), "{q} -> {v}");
+    }
+    let g34 = ask("Gardenes iela 8 k-34, LV-1002 Rīga");
+    assert_eq!(g34["features"][0]["properties"]["housenumber"].as_str(), Some("8 k-34"), "{g34}");
+    let g3 = ask("Gardenes iela 8 k-3, LV-1002 Rīga");
+    assert_eq!(g3["features"][0]["properties"]["housenumber"].as_str(), Some("8 k-3"), "{g3}");
+
+    // Ensure 4-digit country-prefixed postcodes after a house number are never eaten as block suffixes
+    let parsed_at = text::parse_for("Hauptstraße 12 A-1010 Wien", text::PostcodeMode::Default);
+    assert_eq!(parsed_at.nums, vec![("12".into(), 2), ("1010".into(), 4)]);
+
+    // Gap 2: DK street prefix abbreviations
+    let d1 = ask("Gl. Skivevej 2A, 8800 Viborg");
+    assert_eq!(d1["features"][0]["properties"]["street"].as_str(), Some("Gammel Skivevej"), "{d1}");
+    assert_eq!(d1["features"][0]["properties"]["housenumber"].as_str(), Some("2A"), "{d1}");
+
+    let d2 = ask("Hf. Sano 94, 2770 Kastrup");
+    assert_eq!(d2["features"][0]["properties"]["street"].as_str(), Some("Haveforeningen Sano"), "{d2}");
+    assert_eq!(d2["features"][0]["properties"]["housenumber"].as_str(), Some("94"), "{d2}");
+
+    let d3 = ask("Gl Rådhusvej 19, 2750 Ballerup");
+    assert_eq!(d3["features"][0]["properties"]["street"].as_str(), Some("Gammel Rådhusvej"), "{d3}");
+
+    let d4 = ask("Sct. Hans Gade 5, 2200 København");
+    assert_eq!(d4["features"][0]["properties"]["street"].as_str(), Some("Sankt Hans Gade"), "{d4}");
+
+    let d5 = ask("Dr. Tværgade 7, 1302 København");
+    assert_eq!(d5["features"][0]["properties"]["street"].as_str(), Some("Dronningens Tværgade"), "{d5}");
+
+    let d6 = ask("Dr. Holsts Vej 12, 8230 Åbyhøj");
+    assert_eq!(d6["features"][0]["properties"]["street"].as_str(), Some("Doktor Holsts Vej"), "{d6}");
+
+    // Literal abbreviated OSM streets still match cleanly too
+    let d7 = ask("Hf. Vestgrænsen 94, 2770 Kastrup");
+    assert_eq!(d7["features"][0]["properties"]["street"].as_str(), Some("Hf. Vestgrænsen"), "{d7}");
+    let d8 = ask("Gl Østerhøjvej 19, 2750 Ballerup");
+    assert_eq!(d8["features"][0]["properties"]["street"].as_str(), Some("Gl Østerhøjvej"), "{d8}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -376,7 +376,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
         x.ids.push((i, 1.0));
     }
     let langs = s.effective_langs();
-    if let Some(alt) = text::directional_alt(w, langs) {
+    for &alt in text::directional_alts(w, langs) {
         if let Some(i) = dict.find(alt) {
             x.ids.push((i, 0.999));
         }
@@ -1157,7 +1157,7 @@ fn without_words(
     let is_known = |i: usize| {
         let w = words[i];
         word_in_dict(dict, w, prefix_at(i))
-            || text::directional_alt(w, langs).is_some_and(|a| word_in_dict(dict, a, false))
+            || text::directional_alts(w, langs).iter().any(|&a| word_in_dict(dict, a, false))
             || text::short_abbr_expansion(w, langs).is_some_and(|a| word_in_dict(dict, &a, false))
             || {
                 let st = text::synonym_of(w, syn);
@@ -2953,11 +2953,11 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         };
         let qk = (is_de && nchars >= 4 && qw.bytes().all(|b| b.is_ascii_lowercase())).then(|| text::koeln(qw));
         let qtr = text::translit(qw);
-        let dir_alt = text::directional_alt(qw, langs);
+        let dir_alts = text::directional_alts(qw, langs);
         let short_alt = allow_prefix.then(|| text::short_abbr_expansion(qw, langs)).flatten();
         let pfx_alts = if allow_prefix { text::prefix_alts(qw, langs) } else { Vec::new() };
         for (prio, field, tw) in &field_words {
-            let cand = if tw == qw || dir_alt == Some(tw.as_str()) || short_alt.as_deref() == Some(tw.as_str()) {
+            let cand = if tw == qw || dir_alts.contains(&tw.as_str()) || short_alt.as_deref() == Some(tw.as_str()) {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
             } else if allow_prefix && ((tw.len() > qw.len() && tw.starts_with(qw)) || pfx_alts.contains(&tw.as_str())) {
                 Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })

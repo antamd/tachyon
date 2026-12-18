@@ -245,32 +245,91 @@ fetch_overture() {
     echo "Error: set OVERTURE_RELEASE (e.g. 2026-11-18.0) or check network access to stac.overturemaps.org" >&2
     return 1
   fi
-  local sql_list slug
+  local sql_list
   sql_list=$(printf '%s' "$ccs" | sed "s/,/','/g")
-  slug=$(printf '%s' "$ccs" | tr '[:upper:],' '[:lower:]_')
-  local out_file="$OUT/overture_${slug}.ndjson.zst"
-  echo "Exporting Overture Maps Addresses ($release) for $ccs to $out_file..."
+  echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."
   duckdb -c "
-    INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';
+    INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;
+    CREATE SECRET (TYPE s3, REGION 'us-west-2');
     COPY (
-      SELECT json_object(
-        'type', 'Feature',
-        'geometry', json_object('type', 'Point', 'coordinates', [ST_X(geometry), ST_Y(geometry)]),
-        'properties', json_object(
-          'country', country,
-          'street', street,
-          'number', number,
-          'postcode', postcode,
-          'address_levels', address_levels,
-          'sources', sources
-        )
-      ) AS line
+      SELECT
+        lower(country) AS cc,
+        json_object(
+          'type', 'Feature',
+          'geometry', json_object('type', 'Point', 'coordinates', [ST_X(geometry), ST_Y(geometry)]),
+          'properties', json_object(
+            'country', country,
+            'street', street,
+            'number', number,
+            'postcode', postcode,
+            'address_levels', address_levels,
+            'sources', sources
+          )
+        ) AS line
       FROM read_parquet('s3://overturemaps-us-west-2/release/${release}/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
       WHERE country IN ('${sql_list}')
-    ) TO '/dev/stdout' (FORMAT CSV, HEADER false, QUOTE '')
-  " | zstd -T4 -3 -o "${out_file}.tmp"
-  mv "${out_file}.tmp" "$out_file"
-  echo "Saved $out_file"
+        AND NOT list_contains(list_transform(sources, lambda s: contains(lower(coalesce(s.license, '')), 'proprietary')), true)
+    ) TO '/dev/stdout' (FORMAT CSV, HEADER false, DELIMITER E'\t', QUOTE '')
+  " | python3 - "$OUT" "$ccs" <<'PY'
+import os, subprocess, sys
+
+out_dir = sys.argv[1]
+allowed = {c.lower() for c in sys.argv[2].split(",") if c}
+procs = {}
+paths = {}
+counts = {}
+
+def get_proc(cc):
+    p = procs.get(cc)
+    if p is None:
+        tmp = os.path.join(out_dir, f"{cc}.ndjson.zst.tmp")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        p = subprocess.Popen(["zstd", "-T2", "-3", "-q", "-o", tmp], stdin=subprocess.PIPE)
+        procs[cc] = p
+        paths[cc] = (tmp, os.path.join(out_dir, f"{cc}.ndjson.zst"))
+        counts[cc] = 0
+    return p
+
+try:
+    for raw in sys.stdin.buffer:
+        tab = raw.find(b"\t")
+        if tab != 2:
+            continue
+        cc = raw[:2].decode("ascii", errors="ignore")
+        if cc not in allowed:
+            continue
+        p = get_proc(cc)
+        p.stdin.write(raw[3:])
+        counts[cc] += 1
+    for cc, p in procs.items():
+        p.stdin.close()
+        rc = p.wait()
+        if rc != 0:
+            raise RuntimeError(f"zstd failed for {cc} (exit {rc})")
+        tmp, final = paths[cc]
+        subprocess.check_call(["zstd", "-t", "-q", tmp])
+        os.replace(tmp, final)
+        print(f"Saved {final} ({counts[cc]} records)")
+except Exception:
+    for p in procs.values():
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except Exception:
+            pass
+        p.kill()
+        p.wait()
+    for tmp, _ in paths.values():
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+    raise
+if not procs:
+    sys.exit("Overture export produced 0 open-licensed records for requested countries")
+PY
 }
 
 for target in "$@"; do
