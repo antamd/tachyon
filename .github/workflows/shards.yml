@@ -12,7 +12,7 @@ on:
         default: ""
         type: string
       include_registers:
-        description: "Enrich AT, BE, CH, CZ, ES, FI, FR, IT, LU, PT shards with official open national & Overture address registers"
+        description: "Enrich AT, BE, CH, CZ, ES, FI, FR, HR, IT, LU, PT shards with official open national & Overture address registers"
         required: false
         default: true
         type: boolean
@@ -233,7 +233,7 @@ jobs:
           - Switzerland (ch.idx) additionally incorporates: Amtliches Gebaeudeadressverzeichnis, swisstopo (https://www.swisstopo.admin.ch), Open Data.
           - Czechia (cz.idx) additionally incorporates: RUIAN Address Register, CUZK (https://vdp.cuzk.cz), Open Data.
           - France (fr.idx) additionally incorporates: Base Adresse Nationale (BAN), IGN / Etalab (https://adresse.data.gouv.fr), Licence Ouverte / Etalab 2.0.
-          - Croatia (hr.idx) additionally incorporates: Adrese INSPIRE (Registar prostornih jedinica), Drzavna geodetska uprava (https://data.gov.hr), Otvorena dozvola RH.
+          - Croatia (hr.idx) additionally incorporates: Adrese INSPIRE (Registar prostornih jedinica), Drzavna geodetska uprava (https://data.gov.hr/ckan/dataset/adrese-inspire), Otvorena dozvola RH (https://data.gov.hr/id/licence/otvorena-dozvola-rh).
           - Luxembourg (lu.idx) additionally incorporates: BD-Adresses (CACLR), ACT Luxembourg (https://data.public.lu), CC0.
           - Portugal (pt.idx), Italy (it.idx), Spain (es.idx), and Finland (fi.idx) additionally incorporate: Overture Maps Addresses open-licensed national sources (https://overturemaps.org), CC BY 4.0.
           EOF

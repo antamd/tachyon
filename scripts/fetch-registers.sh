@@ -191,10 +191,13 @@ fetch_hr() {
   echo "Downloading Croatia DGU Adrese INSPIRE (Registar prostornih jedinica, Otvorena dozvola RH, ETRS89-LAEA)..."
   local tmpzip="$OUT/hr_dgu.zip"
   rm -f "$tmpzip" "$OUT/hr.csv.gz.tmp"
-  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
+  if ! curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --max-time 900 \
     "https://geoportal.dgu.hr/services/atom/INSPIRE_Addresses_(AD).zip" \
-    -o "$tmpzip"
-  python3 - "$tmpzip" "$OUT/hr.csv.gz.tmp" <<'PY'
+    -o "$tmpzip"; then
+    rm -f "$tmpzip"
+    return 1
+  fi
+  if ! python3 - "$tmpzip" "$OUT/hr.csv.gz.tmp" <<'PY'
 import csv, gzip, math, stat, sys, zipfile
 import xml.etree.ElementTree as ET
 
@@ -209,6 +212,20 @@ NS = {
 XLINK = "{http://www.w3.org/1999/xlink}"
 def q(prefix, name):
     return "{%s}%s" % (NS[prefix], name)
+
+class BoundedReader:
+    def __init__(self, fp, limit, name):
+        self.fp = fp
+        self.limit = limit
+        self.name = name
+        self.total = 0
+
+    def read(self, n=-1):
+        chunk = self.fp.read(n)
+        self.total += len(chunk)
+        if self.total > self.limit:
+            sys.exit("HR DGU entry exceeded decompressed limit: " + self.name)
+        return chunk
 
 # EPSG:3035 (ETRS89-extended / LAEA Europe) inverse, ellipsoidal Lambert azimuthal equal-area (Snyder 1987)
 A, E2 = 6378137.0, 0.0066943800229007876
@@ -227,8 +244,14 @@ def laea_to_wgs84(x, y):
     rho = math.hypot(x, y)
     if rho == 0:
         return math.degrees(LAM0), math.degrees(PHI1)
-    ce = 2 * math.asin(rho / (2 * RQ))
-    beta = math.asin(math.cos(ce) * math.sin(B1) + y * math.sin(ce) * math.cos(B1) / rho)
+    ratio = rho / (2 * RQ)
+    if not math.isfinite(ratio) or ratio > 1.0:
+        raise ValueError("LAEA coordinate outside domain")
+    ce = 2 * math.asin(ratio)
+    sin_beta = math.cos(ce) * math.sin(B1) + y * math.sin(ce) * math.cos(B1) / rho
+    if not math.isfinite(sin_beta) or abs(sin_beta) > 1.0:
+        raise ValueError("LAEA latitude outside domain")
+    beta = math.asin(sin_beta)
     lam = LAM0 + math.atan2(x * math.sin(ce), rho * math.cos(B1) * math.cos(ce) - y * math.sin(B1) * math.sin(ce))
     phi = (beta + (E2 / 3 + 31 * E2 ** 2 / 180 + 517 * E2 ** 3 / 5040) * math.sin(2 * beta)
            + (23 * E2 ** 2 / 360 + 251 * E2 ** 3 / 3780) * math.sin(4 * beta)
@@ -248,8 +271,9 @@ def stream(zf, name, member_tag):
     if info.file_size > MAX_ENTRY:
         sys.exit("HR DGU entry too large: " + name)
     with zf.open(info) as fp:
+        bounded = BoundedReader(fp, MAX_ENTRY, name)
         root = None
-        for ev, el in ET.iterparse(fp, events=("start", "end")):
+        for ev, el in ET.iterparse(bounded, events=("start", "end")):
             if root is None:
                 root = el
             if ev == "end" and el.tag == member_tag:
@@ -297,8 +321,16 @@ with zipfile.ZipFile(zip_path) as zf:
             if pos is None or not pos.text or not number or not street:
                 continue
             # EPSG:3035 axis order is northing, easting
-            y, x = (float(v) for v in pos.text.split()[:2])
-            lon, lat = laea_to_wgs84(x, y)
+            coords = pos.text.split()
+            if len(coords) < 2:
+                continue
+            try:
+                y, x = float(coords[0]), float(coords[1])
+                lon, lat = laea_to_wgs84(x, y)
+            except ValueError:
+                continue
+            if not (math.isfinite(lon) and math.isfinite(lat) and -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+                continue
             district = next((p for p in places if p and p != city), "")
             out.writerow([street, number, postcode, city, district, "%.6f" % lon, "%.6f" % lat])
             written += 1
@@ -306,6 +338,11 @@ if written == 0:
     sys.exit("HR DGU zip produced 0 addresses")
 print("HR DGU: %d addresses" % written)
 PY
+  then
+    rm -f "$tmpzip" "$OUT/hr.csv.gz.tmp"
+    return 1
+  fi
+  gzip -t "$OUT/hr.csv.gz.tmp"
   mv "$OUT/hr.csv.gz.tmp" "$OUT/hr.csv.gz"
   rm -f "$tmpzip"
   echo "Saved $OUT/hr.csv.gz"
@@ -394,7 +431,7 @@ fetch_overture() {
       WHERE country IN ('${sql_list}')
         AND NOT list_contains(list_transform(sources, lambda s: contains(lower(coalesce(s.license, '')), 'proprietary')), true)
     ) TO '/dev/stdout' (FORMAT CSV, HEADER false, DELIMITER E'\t', QUOTE '')
-  " | python3 - "$OUT" "$ccs" <<'PY'
+  " | python3 -c '
 import os, subprocess, sys
 
 out_dir = sys.argv[1]
@@ -453,7 +490,7 @@ except Exception:
     raise
 if not procs:
     sys.exit("Overture export produced 0 open-licensed records for requested countries")
-PY
+' "$OUT" "$ccs"
 }
 
 for target in "$@"; do
