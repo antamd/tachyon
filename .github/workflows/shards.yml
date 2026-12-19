@@ -28,7 +28,7 @@ env:
   ORAS_VERSION: "1.4.0"
   ORAS_SHA256: "d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1"
   DUCKDB_VERSION: "2.0.1"
-  DUCKDB_SHA256: "b676268be4d39e4e41a904442c99796c9914e645cc085c7505f048f2c992b5eca"
+  DUCKDB_SHA256: "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
   PLANET_URL: "https://download1.graphhopper.com/public/photon-dump-planet-1.0-latest.jsonl.zst"
   AT_URL: "https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst"
   NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
