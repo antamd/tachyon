@@ -1171,6 +1171,9 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
                 }
             }
         }
+        if hits.is_empty() && !nums.is_empty() && p.q.contains(',') {
+            hits = without_comma_segments(s, shard, p, &nums, sc, memo);
+        }
         (hits, full, full && !p.typos && words.len() >= 2)
     })
 }
@@ -1276,6 +1279,232 @@ fn without_words(
             }
         }
         if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Messy/corporate multi-clause address fallback: only called when normal passes and `without_words` all
+/// returned zero hits on a comma-separated address (`3..=10` segments, e.g. leading company/building/suite
+/// names or middle `z.Hd.` / legal-entity / floor clauses that exceed `MAX_LEFT_OUT = 3` words).
+/// Runs at most 8 exact (`typos = false`) probes and accepts only street or house-number hits while
+/// preserving any postcode from the original query so nonexistent streets never degrade into bogus city hits.
+#[cold]
+#[inline(never)]
+fn without_comma_segments(
+    s: &Shard,
+    shard: u16,
+    p: &Query,
+    orig_nums: &[(String, usize)],
+    sc: &mut Scratch,
+    memo: Option<&Memo>,
+) -> Vec<Hit> {
+    let segs: Vec<&str> = p.q.split(',').map(str::trim).filter(|seg| !seg.is_empty()).collect();
+    let n = segs.len();
+    if !(3..=10).contains(&n) {
+        return Vec::new();
+    }
+    let langs = s.effective_langs();
+    let syn = &s.meta.synonyms;
+    let mode = text::PostcodeMode::from_cc(&s.meta.cc);
+    let has_orig_pc = orig_nums.iter().any(|(_, d)| *d == 0 || *d >= 4);
+
+    let is_noise_seg = |seg: &str| -> bool {
+        let low = seg.to_lowercase();
+        if [
+            "z.hd",
+            "z. hd",
+            "z hd",
+            "c/o",
+            "e.v.",
+            "s.a.",
+            "s.r.l",
+            "s.n.c",
+            "s/n",
+            "sp. z o.o",
+            "b.v.",
+            "centre commercial",
+            "business park",
+            "industrial estate",
+            "bl:",
+            "pt:",
+            "es:",
+        ]
+        .iter()
+        .any(|pat| low.contains(pat))
+        {
+            return true;
+        }
+        let toks = text::words(seg, langs);
+        if toks.is_empty() {
+            return false;
+        }
+        if toks.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "gmbh"
+                    | "mbh"
+                    | "ag"
+                    | "kg"
+                    | "ohg"
+                    | "ltd"
+                    | "llc"
+                    | "inc"
+                    | "corp"
+                    | "plc"
+                    | "llp"
+                    | "sarl"
+                    | "sas"
+                    | "srl"
+                    | "bv"
+                    | "nv"
+                    | "sl"
+                    | "holding"
+                    | "group"
+                    | "realty"
+                    | "avocats"
+                    | "partners"
+                    | "associates"
+                    | "consulting"
+                    | "management"
+                    | "herrn"
+                    | "frau"
+                    | "monsieur"
+                    | "mme"
+                    | "mr"
+                    | "mrs"
+                    | "attn"
+                    | "fao"
+                    | "deputy"
+                    | "counsel"
+                    | "snc"
+            )
+        }) {
+            return true;
+        }
+        let has_street_kind = toks.iter().any(|w| text::is_street_kind(w, langs));
+        !has_street_kind
+            && toks.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "suite"
+                        | "ste"
+                        | "unit"
+                        | "apt"
+                        | "floor"
+                        | "level"
+                        | "lvl"
+                        | "bldg"
+                        | "building"
+                        | "block"
+                        | "bajo"
+                        | "planta"
+                        | "edificio"
+                        | "shop"
+                        | "подв"
+                        | "помещ"
+                        | "пом"
+                        | "ком"
+                        | "офис"
+                        | "оф"
+                        | "эт"
+                        | "этаж"
+                        | "башня"
+                )
+            })
+    };
+
+    let full_mask: u16 = (1u16 << n) - 1;
+    let mut plan: [u16; 8] = [0; 8];
+    let mut n_plan = 0usize;
+    let mut push_mask = |m: u16| {
+        if m == 0 || m == full_mask || m.count_ones() < 2 || n_plan >= plan.len() {
+            return;
+        }
+        if !plan[..n_plan].contains(&m) {
+            plan[n_plan] = m;
+            n_plan += 1;
+        }
+    };
+
+    // 1. Drop explicitly noisy segments (company, attention, floor/unit/building clauses)
+    let mut noise_drop = 0u16;
+    for (i, seg) in segs.iter().enumerate() {
+        if is_noise_seg(seg) {
+            noise_drop |= 1u16 << i;
+        }
+    }
+    if noise_drop != 0 {
+        push_mask(full_mask & !noise_drop);
+    }
+    // 2. Drop leading company/building/unit segment(s)
+    push_mask(full_mask & !1u16);
+    if n >= 4 {
+        push_mask(full_mask & !3u16);
+    }
+    // 3. Drop one middle segment (skipping segments that hold a 4+ digit postcode or a street-kind word)
+    let is_street_seg = |seg: &str| text::words(seg, langs).iter().any(|w| text::is_street_kind(w, langs));
+    for (k, seg) in segs.iter().enumerate().take(n - 1).skip(1) {
+        let has_pc_digits = seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t.len() >= 4 && t.bytes().all(|b| b.is_ascii_digit()));
+        if !has_pc_digits && !is_street_seg(seg) {
+            push_mask(full_mask & !(1u16 << k));
+        }
+    }
+    // 4. Keep first segment + trailing locality/postcode segment(s) when no middle segment is a street
+    if n >= 4 && !segs[1..n - 1].iter().any(|seg| is_street_seg(seg)) {
+        push_mask(1u16 | (1u16 << (n - 2)) | (1u16 << (n - 1)));
+        push_mask(1u16 | (1u16 << (n - 1)));
+    }
+
+    let mut sub_q = String::with_capacity(p.q.len());
+    for &mask in &plan[..n_plan] {
+        sub_q.clear();
+        for (i, seg) in segs.iter().enumerate() {
+            if mask & (1u16 << i) != 0 {
+                if !sub_q.is_empty() {
+                    sub_q.push_str(", ");
+                }
+                sub_q.push_str(seg);
+            }
+        }
+        let parsed = text::parse_for(&sub_q, mode);
+        if parsed.nums.is_empty() {
+            continue;
+        }
+        if has_orig_pc && !parsed.nums.iter().any(|(_, d)| *d == 0 || *d >= 4) {
+            continue;
+        }
+        let (sub_text, comma_word) = split_words_at(&parsed.text, parsed.comma_at, langs, false);
+        let n_text = sub_text.len().min(MAX_WORDS);
+        if n_text == 0 || n_text + parsed.nums.len() < 3 {
+            continue;
+        }
+        let mut sw: Vec<&str> = sub_text.iter().take(n_text).map(|w| text::synonym_of(w.as_str(), syn)).collect();
+        let mut smask = 0u32;
+        if let Some(cw) = comma_word {
+            for i in cw..sw.len().min(32) {
+                smask |= 1 << i;
+            }
+        }
+        if langs & text::DE != 0 && sw.len() >= 3 {
+            strip_de_place_qualifiers(&mut sw, &mut smask);
+        }
+        let sub_nums: Vec<(String, usize)> = parsed.nums.into_iter().take(32).collect();
+        let (mut found, _, _) = run(s, shard, p, &sw, &sub_nums, smask, true, false, false, Some(0), sc, memo);
+        found.retain(|h| {
+            if h.is_street_house() {
+                return true;
+            }
+            let e = s.ent(h.ent);
+            e.kind == 1 || (e.kind == 2 && e.hnr != NONE)
+        });
+        if !found.is_empty() {
+            let dropped = (n as u32).saturating_sub(mask.count_ones());
+            let pen = (0.5 * dropped as f32).min(1.5);
+            for h in &mut found {
+                h.score -= pen;
+            }
             return found;
         }
     }

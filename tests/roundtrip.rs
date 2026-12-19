@@ -6494,3 +6494,118 @@ fn swedish_abbr_postort_rescue_ru_prefixes_and_au_unit_slash() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn messy_corporate_comma_segment_fallback() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-messy-segs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b_de = Builder::new("de", tachyon::text::DE);
+    b_de.add(&Place {
+        osm_type: b'R',
+        osm_id: 1,
+        kind: Kind::Place,
+        names: vec!["Bergkamen".into()],
+        postcode: "59192".into(),
+        lon: 7.640,
+        lat: 51.621,
+        importance: 0.5,
+        key: "place".into(),
+        value: "town".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["Am Alten Sägewerk".into()],
+        city: "Bergkamen".into(),
+        postcode: "59192".into(),
+        lon: 7.641,
+        lat: 51.622,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 3,
+        kind: Kind::House,
+        street: "Am Alten Sägewerk".into(),
+        housenumber: "48".into(),
+        city: "Bergkamen".into(),
+        postcode: "59192".into(),
+        lon: 7.641,
+        lat: 51.622,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'W',
+        osm_id: 4,
+        kind: Kind::Street,
+        names: vec!["Hopfenstraße".into()],
+        city: "Geisenfeld".into(),
+        postcode: "85290".into(),
+        lon: 11.613,
+        lat: 48.684,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5,
+        kind: Kind::House,
+        street: "Hopfenstraße".into(),
+        housenumber: "22".into(),
+        city: "Geisenfeld".into(),
+        postcode: "85290".into(),
+        lon: 11.613,
+        lat: 48.684,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    let p_de = dir.join("de.idx");
+    b_de.finish(&p_de, "test").unwrap();
+    let w_de = World::open(&p_de).unwrap();
+
+    // Leading 5-word association clause exceeds MAX_LEFT_OUT=3 -> segment fallback resolves exact house
+    let h = w_de.search(&Query {
+        q: "Kameradschaftsnothilfe Haus Aden e.V., Am Alten Sägewerk 48, Bergkamen, 59192".into(),
+        limit: 1,
+        typos: true,
+        ..Default::default()
+    });
+    let v: serde_json::Value = serde_json::from_str(&w_de.photon_json(&h, "de")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Am Alten Sägewerk"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("48"), "{v}");
+
+    // Middle 5-word z.Hd. attention clause -> segment fallback resolves exact house
+    let h = w_de.search(&Query {
+        q: "Hopfenstraße 22, z.Hd. Herrn Wolfgang Schlierf, Geisenfeld, 85290".into(),
+        limit: 1,
+        typos: true,
+        ..Default::default()
+    });
+    let v: serde_json::Value = serde_json::from_str(&w_de.photon_json(&h, "de")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Hopfenstraße"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("22"), "{v}");
+
+    // Safety guard: nonexistent street must NOT fall back to the bare town Bergkamen
+    let h = w_de.search(&Query { q: "Nonexistent Fake Road 99, Bergkamen, 59192".into(), limit: 1, typos: true, ..Default::default() });
+    assert!(h.is_empty(), "must not degrade nonexistent street to city hit: {h:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

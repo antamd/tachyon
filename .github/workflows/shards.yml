@@ -12,7 +12,7 @@ on:
         default: ""
         type: string
       include_registers:
-        description: "Enrich AT, BE, CH, CZ, ES, FI, FR, HR, IT, LU, PT shards with official open national & Overture address registers"
+        description: "Enrich 39 country shards with official open national & Overture Maps address registers"
         required: false
         default: true
         type: boolean
@@ -34,7 +34,7 @@ env:
   NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
   UA: "tachyon-shards-builder/1.0 (+https://github.com/marselnenaj/tachyon)"
   REGISTER_COUNTRIES: "at be ch cz fr hr lu"
-  OVERTURE_COUNTRIES: "pt it es fi"
+  OVERTURE_COUNTRIES: "au br ca cl co de dk ee es fi hk is it jp li lt lv mx nc nl no nz pf pl pt rs sg si sk tw us uy"
 
 jobs:
   build-and-publish:
@@ -54,7 +54,11 @@ jobs:
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          if [ ! -f /swapfile_build ]; then
+            sudo fallocate -l 8G /swapfile_build && sudo chmod 600 /swapfile_build && sudo mkswap /swapfile_build && sudo swapon /swapfile_build || true
+          fi
           df -h
+          free -h
 
       - name: Install tools (zstd, oras, duckdb)
         run: |
@@ -206,6 +210,15 @@ jobs:
           if [ -f shards/be.idx ]; then
             tachyon query --data shards/be.idx --limit 1 --json "Avenue des Tilleuls 22 4802 Verviers" | grep -q "22"
           fi
+          if [ -f shards/us.idx ]; then
+            tachyon query --data shards/us.idx --limit 1 --json "350 5th Ave, New York, NY 10118" | grep -q "350"
+          fi
+          if [ -f shards/au.idx ]; then
+            tachyon query --data shards/au.idx --limit 1 --json "3/246 Swanston St, Melbourne, VIC 3000" | grep -q "246"
+          fi
+          if [ -f shards/nl.idx ]; then
+            tachyon query --data shards/nl.idx --limit 1 --json "Damrak 1, 1012 LG Amsterdam" | grep -q "Damrak"
+          fi
 
       - name: Push shards to GHCR via ORAS
         env:
@@ -235,7 +248,18 @@ jobs:
           - France (fr.idx) additionally incorporates: Base Adresse Nationale (BAN), IGN / Etalab (https://adresse.data.gouv.fr), Licence Ouverte / Etalab 2.0.
           - Croatia (hr.idx) additionally incorporates: Adrese INSPIRE (Registar prostornih jedinica), Drzavna geodetska uprava (https://data.gov.hr/ckan/dataset/adrese-inspire), Otvorena dozvola RH (https://data.gov.hr/id/licence/otvorena-dozvola-rh).
           - Luxembourg (lu.idx) additionally incorporates: BD-Adresses (CACLR), ACT Luxembourg (https://data.public.lu), CC0.
-          - Portugal (pt.idx), Italy (it.idx), Spain (es.idx), and Finland (fi.idx) additionally incorporate: Overture Maps Addresses open-licensed national sources (https://overturemaps.org), CC BY 4.0.
+          - Overture Maps Addresses (au, br, ca, cl, co, de, dk, ee, es, fi, hk, is, it, jp, li, lt, lv, mx, nc, nl, no, nz, pf, pl, pt, rs, sg, si, sk, tw, us, uy) additionally incorporate permissive open-licensed national and subnational registers via Overture Maps Foundation (https://overturemaps.org, full per-source attribution and licenses at https://docs.overturemaps.org/attribution/), including:
+            * AU: G-NAF (c) Geoscape Australia (Open G-NAF EULA via OpenAddresses)
+            * BR: IBGE CNEFE (CC0 via AddressForAll)
+            * CA: Statistics Canada National Address Register (OGL Canada) and provincial open registers
+            * DE: German state surveying agencies (DL-DE-BY-2.0 / DL-DE-Zero-2.0 / CC BY 4.0)
+            * DK / NO / FI / IS: SDFI DAR, Kartverket (CC BY 4.0), Syke (CC BY 4.0), HMS Stadfangaskra
+            * EE / LV / LT: Maa-amet (CC0), VZD (CC BY 4.0), State Enterprise Centre of Registers (CC BY 4.0)
+            * ES / IT / PT: IGN CartoCiudad (CC BY 4.0), ANNCSU (CC BY 4.0), INE Portugal
+            * JP / TW / HK / SG: MLIT Japan (CC BY 4.0), Taiwan local civil affairs (CC BY 4.0), HK Digital Policy Office, SLA Singapore
+            * MX / CL / CO / UY: INEGI Libre Uso, INE Chile (CC BY 4.0), DANE (CC BY 4.0), IDE Uruguay
+            * NL / NZ / PL / SK / SI / RS / LI / NC / PF: Kadaster BAG (CC0), LINZ (CC BY 4.0), GUGiK PRG, Ministry of Interior SK (CC0), GURS (CC BY 4.0), RGZ, LLV (OGD v2), New Caledonia & French Polynesia (Etalab 2.0)
+            * US: USDOT National Address Database, NYC Open Data, and permissive state/county open registers (Public Domain / CC0 / CC BY 4.0 / PDDL; proprietary, non-commercial, and revocable sources excluded)
           EOF
 
           # Collect unique shard groups (e.g. at, de, us, world)

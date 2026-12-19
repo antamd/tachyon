@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.16 (2026-12-19)
+
+Adds a zero-fast-path-cost comma-segment fallback for messy multi-clause corporate addresses and expands the weekly prebuilt shard pipeline to all 39 permissively open-licensed national and Overture Maps address registers (~475M official addresses). 100% compatible with existing `v3` and `v4` shards; search improvements take effect immediately without rebuilding.
+
+### Added
+- **Messy/corporate comma-segment fallback (`src/search.rs`):** When normal search passes and `without_words` all return zero hits on a comma-separated address (`3..=10` segments carrying numbers), Tachyon now runs up to 8 exact (`typos = false`, `spare = 0`) segment-pruned probes dropping leading company/building/suite clauses or middle attention/legal-entity/floor clauses (`z.Hd.`, `c/o`, `e.V.`, `GmbH`, `AG`, `Ltd`, `LLC`, `SA`, `Holding`, `Building`, `Level`, `Suite`, `Centre Commercial`, Cyrillic `подв.`/`помещ.`/`офис`, etc.). Strictly preserves any original postcode, never drops a middle street-kind segment, and accepts only street or house-number hits so nonexistent streets never degrade into bogus locality hits.
+- **Global permissive open address registers in `Prebuilt Shards` (`.github/workflows/shards.yml`, `scripts/fetch-registers.sh`, `docs/registers.md`):** Added `overture:all` preset and expanded the weekly shard workflow from 11 to 39 open-licensed countries (7 direct national registers: `at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu` plus 32 permissive Overture Maps countries: `au`, `br`, `ca`, `cl`, `co`, `de`, `dk`, `ee`, `es`, `fi`, `hk`, `is`, `it`, `jp`, `li`, `lt`, `lv`, `mx`, `nc`, `nl`, `no`, `nz`, `pf`, `pl`, `pt`, `rs`, `sg`, `si`, `sk`, `tw`, `us`, `uy`), excluding proprietary, non-commercial, and revocable sources per record, switching the multi-country zstd demuxer to single-threaded `-T1 -1` pipes for bounded RAM, and updating `ATTRIBUTION.txt` with all upstream credits.
+
 ## 0.2.15 (2026-12-19)
 
 Improves international address parsing, state/province code matching, and unmapped house-number fallback accuracy across US, SE, AU, CA, BR, and RU. 100% compatible with existing `v3` and `v4` shards; all changes take effect immediately at query time without rebuilding.

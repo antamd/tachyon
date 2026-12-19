@@ -50,10 +50,12 @@ Tachyon converts national projected coordinates straight to WGS 84 in pure Rust:
 | **Overture Maps Addresses** | 475M+ addresses across 50+ countries (AT, AU, BE, BR, CA, CH, CZ, DE, DK, EE, ES, FI, FR, IT, NL, NO, NZ, PL, US, ...) | GeoJSONSeq / NDJSON (`.ndjson.zst` via `duckdb` or `overturemaps` CLI from public S3 GeoParquet) | Upstream per-country open licenses (`CC0`, `CC BY 4.0`, `OGL`, `Etalab 2.0`), preserved in `sources` | https://overturemaps.org |
 | **OpenAddresses** | 50+ countries (national + municipal open registers) | CSV / GeoJSON (`.csv.gz`, `.geojson.gz`) | Upstream per-source open licenses | https://batch.openaddresses.io |
 
-Exporting one or more countries from Overture Maps public S3 into per-country Tachyon-ready `.ndjson.zst` files (excluding any proprietary-licensed sources):
+Exporting one or more countries (or all 32 open-licensed Overture countries not covered by direct presets) from Overture Maps public S3 into per-country Tachyon-ready `.ndjson.zst` files (automatically excluding proprietary, non-commercial, and revocable licenses):
 
 ```sh
 bash scripts/fetch-registers.sh registers overture:PT,IT,ES,FI
+# or all 32 open-licensed Overture countries at once:
+bash scripts/fetch-registers.sh registers overture:all
 ```
 
 Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard.
@@ -81,4 +83,4 @@ Each requested country is written to `registers/<cc>.ndjson.zst` in a single Duc
 | **EE / LV / LT / FI / SE** | National Cadastral Address Registers (Maa-amet ADS, VZD, RC, MML, Lantmateriet) | 12M+ | CSV / GeoJSON via national portals or Overture Maps | CC0 / CC BY 4.0 | National Open Data Portals |
 | **ES / IT / BR / PT** | CartoCiudad (IGN), ANNCSU, IBGE CNEFE, DGT | 120M+ | CSV / GeoJSON via national portals or Overture Maps | CC BY 4.0 / Open Data | National Open Data Portals |
 
-See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `all`) and an optional `overture:NL,DK,NO` helper for self-hosted DuckDB exports. The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches `at`, `be`, `ch`, `cz`, `fr`, `hr`, and `lu` with national registers plus `es`, `fi`, `it`, and `pt` with open-licensed Overture Maps addresses alongside OpenStreetMap.
+See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `all`) and the DuckDB Overture helper (`overture:all` or `overture:NL,DK,NO`). The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches 39 countries (7 direct national registers: `at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu` plus 32 open-licensed Overture Maps countries: `au`, `br`, `ca`, `cl`, `co`, `de`, `dk`, `ee`, `es`, `fi`, `hk`, `is`, `it`, `jp`, `li`, `lt`, `lv`, `mx`, `nc`, `nl`, `no`, `nz`, `pf`, `pl`, `pt`, `rs`, `sg`, `si`, `sk`, `tw`, `us`, `uy`) alongside OpenStreetMap.

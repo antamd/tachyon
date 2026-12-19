@@ -8,7 +8,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|hr|lu|all|overture:CC[,CC...]> [...]" >&2
+  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|hr|lu|all|overture:all|overture:CC[,CC...]> [...]" >&2
   echo "See docs/registers.md for additional national portals and Overture Maps export instructions." >&2
   exit 2
 fi
@@ -385,11 +385,14 @@ sys.exit("No CSV resource found in Luxembourg BD-Adresses metadata")
 
 fetch_overture() {
   local raw_ccs="$1"
+  if [ "$(printf '%s' "$raw_ccs" | tr '[:upper:]' '[:lower:]')" = "all" ]; then
+    raw_ccs="AU,BR,CA,CL,CO,DE,DK,EE,ES,FI,HK,IS,IT,JP,LI,LT,LV,MX,NC,NL,NO,NZ,PF,PL,PT,RS,SG,SI,SK,TW,US,UY"
+  fi
   local ccs
   ccs=$(printf '%s' "$raw_ccs" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
   local ccs_re='^[A-Z]{2}(,[A-Z]{2})*$'
   if [[ "$ccs" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$ccs" =~ $ccs_re ]] ); then
-    echo "Error: overture target expects comma-separated 2-letter ISO codes (e.g. overture:NL,DK,NO)" >&2
+    echo "Error: overture target expects 'all' or comma-separated 2-letter ISO codes (e.g. overture:NL,DK,NO)" >&2
     return 2
   fi
   if ! command -v duckdb >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1; then
@@ -429,7 +432,19 @@ fetch_overture() {
         ) AS line
       FROM read_parquet('s3://overturemaps-us-west-2/release/${release}/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
       WHERE country IN ('${sql_list}')
-        AND NOT list_contains(list_transform(sources, lambda s: contains(lower(coalesce(s.license, '')), 'proprietary')), true)
+        AND NOT list_contains(list_transform(sources, lambda s:
+          contains(lower(coalesce(s.license, '')), 'proprietary')
+          OR contains(lower(coalesce(s.license, '')), 'noncommercial')
+          OR contains(lower(coalesce(s.license, '')), 'non-commercial')
+          OR contains(lower(coalesce(s.license, '')), 'by-nc')
+          OR contains(lower(coalesce(s.license, '')), 'revocable')
+          OR contains(lower(coalesce(s.license, '')), 'allegan')
+          OR contains(lower(coalesce(s.license, '')), 'kent county')
+          OR contains(lower(coalesce(s.license, '')), 'muskegon')
+          OR contains(lower(coalesce(s.dataset, '')), 'allegan')
+          OR contains(lower(coalesce(s.dataset, '')), 'kent_county')
+          OR contains(lower(coalesce(s.dataset, '')), 'muskegon')
+        ), true)
     ) TO '/dev/stdout' (FORMAT CSV, HEADER false, DELIMITER E'\t', QUOTE '')
   " | python3 -c '
 import os, subprocess, sys
@@ -446,7 +461,7 @@ def get_proc(cc):
         tmp = os.path.join(out_dir, f"{cc}.ndjson.zst.tmp")
         if os.path.exists(tmp):
             os.remove(tmp)
-        p = subprocess.Popen(["zstd", "-T2", "-3", "-q", "-o", tmp], stdin=subprocess.PIPE)
+        p = subprocess.Popen(["zstd", "-T1", "-1", "-q", "-o", tmp], stdin=subprocess.PIPE)
         procs[cc] = p
         paths[cc] = (tmp, os.path.join(out_dir, f"{cc}.ndjson.zst"))
         counts[cc] = 0
@@ -513,7 +528,7 @@ for target in "$@"; do
       fetch_lu
       ;;
     *)
-      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, hr, lu, all, overture:CC[,CC...]; see docs/registers.md)" >&2
+      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, hr, lu, all, overture:all, overture:CC[,CC...]; see docs/registers.md)" >&2
       exit 2
       ;;
   esac
