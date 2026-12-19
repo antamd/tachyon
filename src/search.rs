@@ -367,6 +367,11 @@ fn expand(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> Expans
     x
 }
 
+fn is_subseq(short: &str, long: &str) -> bool {
+    let mut it = long.chars();
+    short.chars().all(|c| it.any(|lc| lc == c))
+}
+
 fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> Expansion {
     let dict = s.dict();
     let mut x = Expansion { chars: w.chars().count() as f32, ..Default::default() };
@@ -421,6 +426,23 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
     // costs the most of all; a rarer word, even one that exists, "Stefansplatz", still gets them)
     let common = exact.is_some_and(|i| s.post_bytes(i, i + 1) > if strict { 300 } else { 4000 });
     let Some(first) = w.chars().next() else { return x };
+    if typos && (4..64).contains(&nchars) && !first.is_numeric() {
+        // O(1) bridges for misspelled canonicalized street kinds ("boulvard" -> "bd", "avenu" -> "av",
+        // "stret" -> "st") and French `-ic` -> `-ique` ("republic" -> "republique"), allowed up to 2 KB
+        // exact postings so rare foreign/typo words in large national shards still resolve (#76).
+        if exact.is_none_or(|i| s.post_bytes(i, i + 1) <= 2000) {
+            for canon in text::typo_abbr_canons(w, langs, exact.is_none()) {
+                if let Some(i) = dict.find(canon) {
+                    x.ids.push((i, 0.70));
+                }
+            }
+            if let Some(alt) = text::fr_ic_ique_alt(w, langs) {
+                if let Some(i) = dict.find(&alt) {
+                    x.ids.push((i, 0.70));
+                }
+            }
+        }
+    }
     if typos && (4..64).contains(&nchars) && !first.is_numeric() && !common {
         let maxd = if nchars <= 7 { 1 } else { 2 };
         let qm = text::mask(w);
@@ -445,6 +467,35 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
                 }
             }
         });
+        // For 7-char words (`belcour` -> `bellecour`, `catrine` -> `catherine`), also match pure 2-letter
+        // deletions onto 9-char words: every character of `w` must appear in order in `word`, so `(m & qm) == qm`
+        // rejects >99.9% of candidates in one bitwise check without opening noisy 2-edit substitutions (#76).
+        if nchars == 7 {
+            passed.clear();
+            let (l_idx, h_idx) = (lo as usize, (hi as usize).min(lens.len()));
+            match masks {
+                Masks::Wide(m) => {
+                    for i in l_idx..h_idx.min(m.len()) {
+                        if lens[i] == 9 && (m[i] & qm) == qm {
+                            passed.push(i as u32);
+                        }
+                    }
+                }
+                Masks::Folded(m) => {
+                    let qmf = qm_folded as u32;
+                    for i in l_idx..h_idx.min(m.len()) {
+                        if lens[i] == 9 && (m[i] & qmf) == qmf {
+                            passed.push(i as u32);
+                        }
+                    }
+                }
+            }
+            dict.walk(&passed, &mut buf, |i, word| {
+                if is_subseq(w, word) {
+                    x.ids.push((i, 0.55));
+                }
+            });
+        }
         stage::add(Stage::Typo, t_scan);
         // a typo in what is still being typed: a word whose beginning is one typo away
         let t_scan = std::time::Instant::now();
@@ -1618,6 +1669,7 @@ fn run(
     let langs = s.effective_langs();
     let nt = words.len();
     let mut kind_mask = 0u32;
+    let mut connector_mask = 0u32;
     let mut admin_qual_mask = 0u32;
     let mut state_abbr_mask = 0u32;
     let check_state_abbr = nt >= 2 && matches!(s.meta.cc.as_str(), "us" | "au" | "ca" | "br");
@@ -1627,6 +1679,9 @@ fn run(
             || s.is_custom_synonym_target(w)
         {
             kind_mask |= 1 << i;
+        }
+        if text::is_street_connector(w) {
+            connector_mask |= 1 << i;
         }
         // Trailing administrative settlement qualifiers appended after a town name (`Rakvere linn`,
         // `Schöppenstedt, Stadt`, `Gelvonų mstl.`) in multi-word addresses (#63).
@@ -2564,17 +2619,20 @@ fn run(
                 }
             }
         }
-        // A candidate whose name matched ONLY generic street-kind word(s) (e.g. "weg" in "Hainbuchenweg" for
-        // "Wildgartenweg 7, Wien", or "gasse" in "Neubaugasse" for "Mariahilfer Gasse 12, Wien") unless that
-        // word is its entire exact display name: never hand out its house numbers, never treat it as a full
-        // match, and penalize when every non-kind word only matched `adm` so it cannot beat a real name match.
+        // A candidate whose name matched ONLY generic street-kind word(s) and/or short street connectors
+        // (e.g. "weg" in "Hainbuchenweg" for "Wildgartenweg 7, Wien", or "pl" + "du" in "Place du Parlement"
+        // for "1 place du capitol toulouse") unless those words are its entire exact display name: never hand
+        // out its house numbers, never treat it as a full match, and penalize when every distinctive word only
+        // matched `adm` so it cannot beat a real name match (#76).
+        let nwc = (nw as u32).clamp(1, 32);
+        let all_words = if nwc >= 32 { u32::MAX } else { (1u32 << nwc) - 1 };
         let only_street_kind = nt >= 2
             && kind_mask != 0
             && by_name
             && !any_cls
             && num_named == 0
-            && (name_mask & !kind_mask) == 0
-            && !(nw == 1 && (exact & 1) != 0);
+            && (name_mask & !(kind_mask | connector_mask)) == 0
+            && !((covered & all_words) == all_words && (exact & all_words) == all_words);
         // Soft street-kind equivalence (#34): when a street matched at least one distinctive (non-kind) word
         // in its own name, treat an unmatched generic street-kind word ("Gasse" vs "Straße", "Weg" vs "Allee")
         // as a low-weight kind mismatch rather than a missing street word.
@@ -2603,8 +2661,6 @@ fn run(
         }
         let unmatched = best[..nt].iter().filter(|&&b| b <= 0.0).count();
         let max_unmatched = partial.map_or(allowed, |spare| spare.min(allowed));
-        let nwc = (nw as u32).clamp(1, 32);
-        let all_words = if nwc >= 32 { u32::MAX } else { (1u32 << nwc) - 1 };
         // Issue #61: a `place=postcode` feature matching the sole queried postcode (`<postcode> <town>`) whose
         // admin area matches the queried town (either every word or a town word plus 1-letter initials like
         // "67434 NEUSTADT A. D. W"). Only inspected for the ~1 entity per postcode whose entire name is the postcode.
@@ -3366,6 +3422,8 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         let dir_alts = text::directional_alts(qw, langs);
         let ord_alt = text::ordinal_alt(qw, langs);
         let sv_alts = text::sv_street_suffix_alts(qw, langs);
+        let typo_canons = text::typo_abbr_canons(qw, langs, true);
+        let fr_ic_alt = text::fr_ic_ique_alt(qw, langs);
         let short_alt = allow_prefix.then(|| text::short_abbr_expansion(qw, langs)).flatten();
         let pfx_alts = if allow_prefix { text::prefix_alts(qw, langs) } else { Vec::new() };
         for (prio, field, tw) in &field_words {
@@ -3378,15 +3436,19 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
             } else if allow_prefix && ((tw.len() > qw.len() && tw.starts_with(qw)) || pfx_alts.contains(&tw.as_str())) {
                 Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })
+            } else if typo_canons.contains(&tw.as_str()) || fr_ic_alt.as_deref() == Some(tw.as_str()) {
+                Some(WordCand { rank: 2, prio: *prio, field, match_type: "typo", edit_distance: Some(1), matched: tw.as_str() })
             } else if maxd > 0 && tw.chars().next() == first_ch {
-                text::word_distance(qw, tw, maxd).map(|d| WordCand {
-                    rank: 1 + d as u8,
-                    prio: *prio,
-                    field,
-                    match_type: "typo",
-                    edit_distance: Some(d as u8),
-                    matched: tw.as_str(),
-                })
+                text::word_distance(qw, tw, maxd)
+                    .or_else(|| (nchars == 7 && tw.chars().count() == 9 && is_subseq(qw, tw)).then_some(2))
+                    .map(|d| WordCand {
+                        rank: 1 + d as u8,
+                        prio: *prio,
+                        field,
+                        match_type: "typo",
+                        edit_distance: Some(d as u8),
+                        matched: tw.as_str(),
+                    })
             } else if let Some(ref tr) = qtr {
                 if tw == tr {
                     Some(WordCand { rank: 1, prio: *prio, field, match_type: "phonetic", edit_distance: Some(0), matched: tw.as_str() })

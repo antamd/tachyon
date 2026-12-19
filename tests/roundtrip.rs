@@ -6609,3 +6609,289 @@ fn messy_corporate_comma_segment_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn french_street_deletion_typos_and_connectors() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-fr-typos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("fr", tachyon::text::FR);
+    // 1. Place du Capitole vs Place du Parlement in district "Capitole" (Toulouse)
+    for (id, name, imp) in [(1u64, "Place du Capitole", 0.3), (2, "Place du Parlement", 0.5)] {
+        b.add(&Place {
+            osm_type: b'W',
+            osm_id: id,
+            kind: Kind::Street,
+            names: vec![name.into()],
+            city: "Toulouse".into(),
+            district: "Capitole".into(),
+            postcode: "31000".into(),
+            lon: 1.444,
+            lat: 43.604,
+            importance: imp,
+            key: "highway".into(),
+            value: "pedestrian".into(),
+            cc: "fr".into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id + 100,
+            kind: Kind::House,
+            street: name.into(),
+            housenumber: "1".into(),
+            city: "Toulouse".into(),
+            district: "Capitole".into(),
+            postcode: "31000".into(),
+            lon: 1.444,
+            lat: 43.604,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "fr".into(),
+            ..Default::default()
+        });
+    }
+    // 2. Rue de la République (Marseille) vs Rue de Marseille (Paris) + POI with "Republic"
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 3,
+        kind: Kind::Street,
+        names: vec!["Rue de la République".into()],
+        city: "Marseille".into(),
+        postcode: "13001".into(),
+        lon: 5.374,
+        lat: 43.297,
+        importance: 0.4,
+        key: "highway".into(),
+        value: "primary".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 103,
+        kind: Kind::House,
+        street: "Rue de la République".into(),
+        housenumber: "12".into(),
+        city: "Marseille".into(),
+        postcode: "13001".into(),
+        lon: 5.374,
+        lat: 43.297,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 4,
+        kind: Kind::Street,
+        names: vec!["Rue de Marseille".into()],
+        city: "Paris".into(),
+        district: "La Villette".into(),
+        postcode: "75010".into(),
+        lon: 2.362,
+        lat: 48.871,
+        importance: 0.4,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 104,
+        kind: Kind::House,
+        street: "Rue de Marseille".into(),
+        housenumber: "12".into(),
+        city: "Paris".into(),
+        district: "La Villette".into(),
+        postcode: "75010".into(),
+        lon: 2.362,
+        lat: 48.871,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 105,
+        kind: Kind::Poi,
+        names: vec!["Republic Cafe".into()],
+        city: "Paris".into(),
+        postcode: "75011".into(),
+        lon: 2.364,
+        lat: 48.867,
+        importance: 0.5,
+        key: "amenity".into(),
+        value: "cafe".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    // 3. Place Bellecour (Lyon) vs Lyon Part-Dieu POI
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 5,
+        kind: Kind::Street,
+        names: vec!["Place Bellecour".into()],
+        city: "Lyon".into(),
+        postcode: "69002".into(),
+        lon: 4.832,
+        lat: 45.758,
+        importance: 0.5,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 106,
+        kind: Kind::House,
+        street: "Place Bellecour".into(),
+        housenumber: "20".into(),
+        city: "Lyon".into(),
+        postcode: "69002".into(),
+        lon: 4.832,
+        lat: 45.758,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 107,
+        kind: Kind::Poi,
+        names: vec!["Lyon Part-Dieu".into()],
+        street: "Place Charles Béraudier".into(),
+        city: "Lyon".into(),
+        postcode: "69003".into(),
+        lon: 4.859,
+        lat: 45.760,
+        importance: 0.7,
+        key: "railway".into(),
+        value: "station".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    // 4. Boulevard Jean Jaurès (Nice) vs POI "Jean Jaurès" + stray "Boulvard" typo elsewhere
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 6,
+        kind: Kind::Street,
+        names: vec!["Boulevard Jean Jaurès".into()],
+        city: "Nice".into(),
+        postcode: "06000".into(),
+        lon: 7.274,
+        lat: 43.699,
+        importance: 0.4,
+        key: "highway".into(),
+        value: "primary".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 108,
+        kind: Kind::House,
+        street: "Boulevard Jean Jaurès".into(),
+        housenumber: "16".into(),
+        city: "Nice".into(),
+        postcode: "06000".into(),
+        lon: 7.274,
+        lat: 43.699,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 109,
+        kind: Kind::Poi,
+        names: vec!["Jean Jaurès".into()],
+        city: "Nice".into(),
+        postcode: "06000".into(),
+        lon: 7.275,
+        lat: 43.700,
+        importance: 0.6,
+        key: "amenity".into(),
+        value: "bus_station".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 7,
+        kind: Kind::Street,
+        names: vec!["Boulvard Autre".into()],
+        city: "Vannes".into(),
+        postcode: "56000".into(),
+        lon: -2.757,
+        lat: 47.658,
+        importance: 0.1,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    // 5. Rue Sainte-Catherine (Bordeaux) vs Carine Tarin Céramique
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 8,
+        kind: Kind::Street,
+        names: vec!["Rue Sainte-Catherine".into()],
+        city: "Bordeaux".into(),
+        postcode: "33000".into(),
+        lon: -0.573,
+        lat: 44.838,
+        importance: 0.5,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 110,
+        kind: Kind::Poi,
+        names: vec!["Carine Tarin Céramique".into()],
+        street: "Rue Autre".into(),
+        housenumber: "28".into(),
+        city: "Bordeaux".into(),
+        postcode: "33000".into(),
+        lon: -0.575,
+        lat: 44.840,
+        importance: 0.3,
+        key: "shop".into(),
+        value: "craft".into(),
+        cc: "fr".into(),
+        ..Default::default()
+    });
+
+    let p = dir.join("fr.idx");
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+
+    for (q, want_street, want_hnr) in [
+        ("1 place du capitol toulouse", "Place du Capitole", Some("1")),
+        ("12 rue de la republic marseille", "Rue de la République", Some("12")),
+        ("12 rue de la republic marseile", "Rue de la République", Some("12")),
+        ("20 place belcour lyon", "Place Bellecour", Some("20")),
+        ("16 boulvard jean jaurès nice", "Boulevard Jean Jaurès", Some("16")),
+        ("rue sainte catrine bordeaux", "Rue Sainte-Catherine", None),
+    ] {
+        let h = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&h, "fr")).unwrap();
+        let props = &v["features"][0]["properties"];
+        let got_st = props["street"].as_str().or_else(|| props["name"].as_str());
+        assert_eq!(got_st, Some(want_street), "query={q:?} resp={v}");
+        assert_eq!(props["housenumber"].as_str(), want_hnr, "query={q:?} resp={v}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

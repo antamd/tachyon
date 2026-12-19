@@ -2334,6 +2334,100 @@ pub fn sv_street_suffix_alts(w: &str, langs: u64) -> Vec<String> {
     out
 }
 
+/// When a misspelled street-type word (`boulvard`, `avenu`, `stret`, `piaza`, `avenda`) is within 1 edit
+/// of a long form that `words()` canonicalizes to a short token (`boulevard -> bd`, `street -> st`,
+/// `piazza -> pza`, `avenida -> av`), return the short canonical token(s) so typo expansion still reaches it
+/// even though the long form is not stored in the shard dictionary (#76).
+/// Short long-forms (`<= 5` bytes like `place`, `road`, `drive`) only trigger when `w` is absent from the
+/// dictionary (`exact_missing`) so real words like French `plage` or English `plate` never turn into `pl`.
+pub fn typo_abbr_canons(w: &str, langs: u64, exact_missing: bool) -> Vec<&'static str> {
+    if langs == 0 || w.chars().count() < 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rem = langs;
+    while rem != 0 {
+        let bit = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        if let Some(&table) = ABBR_TABLES.get(bit) {
+            for &(from, to) in table {
+                if from.len() >= 4
+                    && to.len() < from.len()
+                    && (from.len() >= 6 || exact_missing)
+                    && word_distance(w, from, 1) == Some(1)
+                    && !out.contains(&to)
+                {
+                    out.push(to);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// French `-ic` -> `-ique` spelling bridge (`republic -> republique`, `atlantic -> atlantique`,
+/// `olympic -> olympique`, `public -> publique`, `clinic -> clinique`) for Pass-2 typo expansion (#76).
+pub fn fr_ic_ique_alt(w: &str, langs: u64) -> Option<String> {
+    if langs & FR != 0 && w.len() >= 5 && w.is_ascii() && w.ends_with("ic") {
+        let mut out = String::with_capacity(w.len() + 2);
+        out.push_str(&w[..w.len() - 1]);
+        out.push_str("que");
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Short articles and prepositions inside street names (`Place du Capitole`, `Rue de la République`,
+/// `Avenue des Champs-Élysées`, `Straße des 17. Juni`, `Via della Pace`) that do not identify a street
+/// on their own when combined only with a generic street-kind word (#76).
+pub fn is_street_connector(w: &str) -> bool {
+    matches!(
+        w,
+        "de" | "du"
+            | "des"
+            | "la"
+            | "le"
+            | "les"
+            | "d"
+            | "l"
+            | "au"
+            | "aux"
+            | "et"
+            | "of"
+            | "the"
+            | "and"
+            | "der"
+            | "die"
+            | "das"
+            | "dem"
+            | "den"
+            | "am"
+            | "an"
+            | "im"
+            | "in"
+            | "zu"
+            | "zum"
+            | "zur"
+            | "von"
+            | "vom"
+            | "di"
+            | "del"
+            | "della"
+            | "delle"
+            | "dei"
+            | "degli"
+            | "da"
+            | "do"
+            | "dos"
+            | "el"
+            | "los"
+            | "las"
+            | "van"
+            | "het"
+    )
+}
+
 /// Full folded state/province names for standard postal abbreviations in US, AU, CA, and BR.
 /// Matched against `adm.state` at query time so addresses using 2-3 letter postal codes (`CA`,
 /// `NSW`, `QLD`, `ON`, `SP`) match OSM streets whose admin boundaries store full state names
@@ -3057,6 +3151,17 @@ mod tests {
         assert!(state_abbr_matches("ca", "pe", "Île-du-Prince-Édouard"));
         assert!(state_abbr_matches("br", "sp", "São Paulo"));
         assert!(!state_abbr_matches("de", "ca", "California"));
+
+        // Misspelled canonicalized street kinds & French -ic/-ique bridge (#76)
+        assert_eq!(typo_abbr_canons("boulvard", FR, false), vec!["bd"]);
+        assert_eq!(typo_abbr_canons("avenu", FR, false), vec!["av"]);
+        assert!(typo_abbr_canons("plage", FR, false).is_empty());
+        assert_eq!(typo_abbr_canons("plce", FR, true), vec!["pl"]);
+        assert_eq!(typo_abbr_canons("stret", EN, false), vec!["st"]);
+        assert_eq!(fr_ic_ique_alt("republic", FR).as_deref(), Some("republique"));
+        assert!(fr_ic_ique_alt("republic", EN).is_none());
+        assert!(is_street_connector("du"));
+        assert!(!is_street_connector("capitole"));
 
         // Russian г. city prefix, д. house prefix, оф./пом./стр. units
         let p = parse("г. Пермь, ул. Ленина, д. 59");

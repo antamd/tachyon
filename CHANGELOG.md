@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.17 (2026-12-19)
+
+Fixes deletion typos in street names and canonicalized street types reported on the French shard (`1 place du capitol toulouse`, `12 rue de la republic marseille`, `12 rue de la republic marseile`, `20 place belcour lyon`, `16 boulvard jean jaurès nice`, `rue sainte catrine bordeaux`, `#76`, thanks @cslimani), and splits the weekly `Prebuilt Shards` workflow into 4 parallel matrix slices with `--jobs 1` so all 39 open-licensed national and Overture Maps registers fit comfortably within standard GitHub Actions runner memory. 100% compatible with existing `v3` and `v4` shards; all search fixes take effect immediately without rebuilding.
+
+### Fixed
+- **Street connectors in `only_street_kind` (`#76`, `src/text.rs`, `src/search.rs`):** Treated short street-name articles and prepositions (`du`, `de`, `la`, `le`, `les`, `des`, `der`, `of`, `di`, ...) as non-distinctive alongside generic street kinds unless they are the street's entire exact display name, preventing streets that match only `place` + `du` in their name plus a namesake district (`Place du Parlement` in Toulouse's `Capitole` quarter) from outranking `Place du Capitole`.
+- **Typos in canonicalized street types and French `-ic` -> `-ique` (`#76`, `src/text.rs`, `src/search.rs`):** Added O(1) Pass-2 bridges for 1-edit typos of canonicalized street-kind words (`boulvard -> bd`, `avenu -> av`, `stret -> st`, `piaza -> pza`, ...) and French `-ic` -> `-ique` (`republic -> republique`, `atlantic -> atlantique`, `olympic -> olympique`, ...) across `expand_inner` and `explain_hit` (`debug=1`).
+- **Two-letter deletions on 7-character street names (`#76`, `src/search.rs`):** Added a targeted bitmask-filtered 2-letter subsequence deletion pass for 7-character query words onto 9-character dictionary words (`belcour -> bellecour`, `catrine -> catherine`) without opening noisy general 2-edit substitutions or regressing sealed AT/DE accuracy and latency.
+
+### Added
+- **Parallel matrix builds and `--jobs` / `--skip` build flags (`src/main.rs`, `.github/workflows/shards.yml`):** Added `--jobs <1..=8>` (cap concurrent country shard builders in RAM) and `--skip <cc,...>` (skip specific country shards while still feeding worldwide places into `world.idx`) to `tachyon build`, and split the full-planet `Prebuilt Shards` run into 4 parallel slices (`us`, `br/mx/ca/au`, `de/it/es/fr/jp/tw/nl/pl`, and `rest + world.idx`) with a single atomic `publish-index` job.
+
 ## 0.2.16 (2026-12-19)
 
 Adds a zero-fast-path-cost comma-segment fallback for messy multi-clause corporate addresses and expands the weekly prebuilt shard pipeline to all 39 permissively open-licensed national and Overture Maps address registers (~475M official addresses). 100% compatible with existing `v3` and `v4` shards; search improvements take effect immediately without rebuilding.

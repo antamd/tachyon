@@ -28,7 +28,7 @@ env:
   ORAS_VERSION: "1.4.0"
   ORAS_SHA256: "d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1"
   DUCKDB_VERSION: "2.0.1"
-  DUCKDB_SHA256: "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
+  DUCKDB_SHA256: "b676268be4d39e4e41a904442c99796c9914e645cc085c7505f048f2c992b5eca"
   PLANET_URL: "https://download1.graphhopper.com/public/photon-dump-planet-1.0-latest.jsonl.zst"
   AT_URL: "https://download1.graphhopper.com/public/europe/austria/photon-dump-austria-1.0-latest.jsonl.zst"
   NAME_LANGS: "es,pt,nl,pl,ru,cs,tr,sv,ar,zh,ja"
@@ -37,10 +37,63 @@ env:
   OVERTURE_COUNTRIES: "au br ca cl co de dk ee es fi hk is it jp li lt lv mx nc nl no nz pf pl pt rs sg si sk tw us uy"
 
 jobs:
-  build-and-publish:
-    name: Build & publish OCI shards
+  plan:
+    name: Plan build slices
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tachyon_tag: ${{ steps.plan.outputs.tachyon_tag }}
+      created: ${{ steps.plan.outputs.created }}
+      is_partial: ${{ steps.plan.outputs.is_partial }}
+    steps:
+      - name: Validate inputs and compute build matrix
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COUNTRIES_RAW: ${{ inputs.countries }}
+        run: |
+          set -euo pipefail
+          COUNTRIES=$(printf '%s' "${COUNTRIES_RAW:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+          if [ -n "$COUNTRIES" ]; then
+            cc_re='^[a-z]{2}(,[a-z]{2})*$'
+            if [[ "$COUNTRIES" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$COUNTRIES" =~ $cc_re ]] ); then
+              echo "Invalid countries input: expected comma-separated 2-letter ISO codes" >&2
+              exit 1
+            fi
+          fi
+          TAG=$(gh release view --repo "$REPO" --json tagName --jq '.tagName')
+          CREATED=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          if [ -n "$COUNTRIES" ]; then
+            MATRIX=$(python3 -c 'import json, sys; print(json.dumps({"slice": [{"name": "custom", "mode": "only", "countries": sys.argv[1], "world": False}]}))' "$COUNTRIES")
+            IS_PARTIAL="1"
+          else
+            # Split the full planet across 4 parallel runners with --jobs 1 so huge register shards
+            # (US 126M, BR 90M, MX/DE/IT/FR/JP/CA/AU) never exceed 16 GB runner memory.
+            MATRIX=$(python3 -c 'import json; print(json.dumps({"slice": [
+              {"name": "us", "mode": "only", "countries": "us", "world": False},
+              {"name": "americas-oceania", "mode": "only", "countries": "br,mx,ca,au", "world": False},
+              {"name": "eurasia-major", "mode": "only", "countries": "de,it,es,fr,jp,tw,nl,pl", "world": False},
+              {"name": "rest-and-world", "mode": "skip", "countries": "us,br,mx,ca,au,de,it,es,fr,jp,tw,nl,pl", "world": True},
+            ]}))')
+            IS_PARTIAL="0"
+          fi
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "tachyon_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+          echo "is_partial=$IS_PARTIAL" >> "$GITHUB_OUTPUT"
+          echo "Planned tag=$TAG created=$CREATED is_partial=$IS_PARTIAL matrix=$MATRIX"
+
+  build-shards:
+    name: Build & push (${{ matrix.slice.name }})
+    needs: [plan]
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     permissions:
       contents: read
       packages: write
@@ -51,11 +104,11 @@ jobs:
           sparse-checkout: |
             scripts/fetch-registers.sh
 
-      - name: Free runner disk space
+      - name: Free runner disk space and configure swap
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
           if [ ! -f /swapfile_build ]; then
-            sudo fallocate -l 8G /swapfile_build && sudo chmod 600 /swapfile_build && sudo mkswap /swapfile_build && sudo swapon /swapfile_build || true
+            sudo fallocate -l 16G /swapfile_build && sudo chmod 600 /swapfile_build && sudo mkswap /swapfile_build && sudo swapon /swapfile_build || true
           fi
           df -h
           free -h
@@ -77,13 +130,13 @@ jobs:
           rm -f duckdb duckdb.tar.gz
           duckdb --version
 
-      - name: Download latest Tachyon release binary
+      - name: Download Tachyon release binary
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tachyon_tag }}
         run: |
-          TAG=$(gh release view --repo "$REPO" --json tagName --jq '.tagName')
-          echo "TACHYON_TAG=$TAG" >> "$GITHUB_ENV"
+          set -euo pipefail
           ASSET="tachyon-${TAG}-x86_64-unknown-linux-musl.tar.gz"
           gh release download "$TAG" --repo "$REPO" --pattern "$ASSET" --pattern "SHA256SUMS"
           EXPECTED=$(awk -v f="$ASSET" '$2 == f && $1 ~ /^[0-9a-f]{64}$/ { print $1; exit }' SHA256SUMS)
@@ -100,28 +153,39 @@ jobs:
           sudo install -m 0755 tachyon /usr/local/bin/tachyon
           rm -f tachyon "$ASSET" SHA256SUMS
 
-      - name: Validate inputs and build shards
+      - name: Fetch registers and build slice shards
         env:
-          COUNTRIES: ${{ inputs.countries }}
+          SLICE_NAME: ${{ matrix.slice.name }}
+          SLICE_MODE: ${{ matrix.slice.mode }}
+          SLICE_COUNTRIES: ${{ matrix.slice.countries }}
+          SLICE_WORLD: ${{ matrix.slice.world }}
           INCLUDE_REGISTERS: ${{ inputs.include_registers }}
           TACHYON_UA: ${{ env.UA }}
         run: |
           set -euo pipefail
-          COUNTRIES=$(printf '%s' "${COUNTRIES:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
-          if [ -n "$COUNTRIES" ]; then
-            cc_re='^[a-z]{2}(,[a-z]{2})*$'
-            if [[ "$COUNTRIES" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$COUNTRIES" =~ $cc_re ]] ); then
-              echo "Invalid countries input: expected comma-separated 2-letter ISO codes" >&2
+          cc_re='^[a-z]{2}(,[a-z]{2})*$'
+          if [ -n "$SLICE_COUNTRIES" ]; then
+            if [[ "$SLICE_COUNTRIES" == *$'\n'* ]] || ! ( LC_ALL=C; [[ "$SLICE_COUNTRIES" =~ $cc_re ]] ); then
+              echo "Invalid slice countries: $SLICE_COUNTRIES" >&2
               exit 1
             fi
           fi
           mkdir -p shards registers
 
-          # Fetch official open national & Overture address registers for matching countries (best-effort)
+          want_country() {
+            cc="$1"
+            if [ "$SLICE_MODE" = "only" ]; then
+              printf ',%s,' "$SLICE_COUNTRIES" | grep -q ",${cc},"
+            else
+              ! printf ',%s,' "$SLICE_COUNTRIES" | grep -q ",${cc},"
+            fi
+          }
+
+          # Fetch official open national & Overture address registers for this slice (best-effort)
           LOADED_REGS=""
           if [ "${INCLUDE_REGISTERS:-true}" != "false" ]; then
             for reg in $REGISTER_COUNTRIES; do
-              if [ -z "$COUNTRIES" ] || printf ',%s,' "$COUNTRIES" | grep -q ",${reg},"; then
+              if want_country "$reg"; then
                 if bash scripts/fetch-registers.sh registers "$reg"; then
                   LOADED_REGS="${LOADED_REGS} ${reg}"
                 else
@@ -131,7 +195,7 @@ jobs:
             done
             OV_REQ=""
             for reg in $OVERTURE_COUNTRIES; do
-              if [ -z "$COUNTRIES" ] || printf ',%s,' "$COUNTRIES" | grep -q ",${reg},"; then
+              if want_country "$reg"; then
                 OV_REQ="${OV_REQ:+${OV_REQ},}${reg}"
               fi
             done
@@ -147,7 +211,7 @@ jobs:
               fi
             fi
           fi
-          echo "Loaded registers:${LOADED_REGS:- none}"
+          echo "Slice ${SLICE_NAME} loaded registers:${LOADED_REGS:- none}"
           REG_ARGS=()
           if [ -n "$LOADED_REGS" ]; then
             REG_ARGS=(--register-dir registers)
@@ -167,31 +231,35 @@ jobs:
             return 1
           }
 
-          if [ "$COUNTRIES" = "at" ]; then
+          WORLD_ARGS=()
+          if [ "$SLICE_WORLD" = "true" ]; then
+            WORLD_ARGS=(--world)
+          fi
+
+          if [ "$SLICE_MODE" = "only" ] && [ "$SLICE_COUNTRIES" = "at" ]; then
             echo "Downloading Austria extract..."
             download_resumable "$AT_URL" at.jsonl.zst
-            tachyon build --dump at.jsonl.zst --only at --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards
+            tachyon build --dump at.jsonl.zst --only at --jobs 1 --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards
             rm -f at.jsonl.zst
-          elif [ -n "$COUNTRIES" ]; then
-            echo "Downloading planet dump for countries: $COUNTRIES..."
+          elif [ "$SLICE_MODE" = "only" ]; then
+            echo "Downloading planet dump for countries: $SLICE_COUNTRIES..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
-            tachyon build --dump planet.jsonl.zst --only "$COUNTRIES" --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards
+            tachyon build --dump planet.jsonl.zst --only "$SLICE_COUNTRIES" --jobs 1 --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" "${WORLD_ARGS[@]}" --out shards
             rm -f planet.jsonl.zst
           else
-            echo "Downloading full planet dump..."
+            echo "Downloading planet dump (skipping $SLICE_COUNTRIES, world=${SLICE_WORLD})..."
             download_resumable "$PLANET_URL" planet.jsonl.zst
-            echo "Building full planet shards + world.idx..."
-            tachyon build --dump planet.jsonl.zst --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" --out shards --world
+            tachyon build --dump planet.jsonl.zst --skip "$SLICE_COUNTRIES" --jobs 1 --name-langs "$NAME_LANGS" "${REG_ARGS[@]}" "${WORLD_ARGS[@]}" --out shards
             rm -f planet.jsonl.zst
           fi
           rm -rf registers
 
           # Smoke-check built shards before publishing
           COUNT=$(find shards -maxdepth 1 -name '*.idx' | wc -l)
-          echo "Built $COUNT shard files:"
+          echo "Built $COUNT shard files in slice ${SLICE_NAME}:"
           tachyon info --data shards | tail -n 10
-          if [ -z "$COUNTRIES" ] && [ "$COUNT" -lt 200 ]; then
-            echo "Expected >= 200 shards for full planet build, got $COUNT" >&2
+          if [ "$SLICE_WORLD" = "true" ] && [ "$COUNT" -lt 180 ]; then
+            echo "Expected >= 180 shards for rest-and-world slice, got $COUNT" >&2
             exit 1
           fi
           if [ "$COUNT" -lt 1 ]; then
@@ -220,17 +288,18 @@ jobs:
             tachyon query --data shards/nl.idx --limit 1 --json "Damrak 1, 1012 LG Amsterdam" | grep -q "Damrak"
           fi
 
-      - name: Push shards to GHCR via ORAS
+      - name: Push slice shards to GHCR and record manifest
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_ACTOR: ${{ github.actor }}
           REPO: ${{ github.repository }}
-          TACHYON_TAG: ${{ env.TACHYON_TAG }}
+          TACHYON_TAG: ${{ needs.plan.outputs.tachyon_tag }}
+          CREATED: ${{ needs.plan.outputs.created }}
+          SLICE_NAME: ${{ matrix.slice.name }}
         run: |
           set -euo pipefail
           REPO_LOWER=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
           REGISTRY="ghcr.io/${REPO_LOWER}/shards"
-          CREATED=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
           printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
@@ -262,7 +331,6 @@ jobs:
             * US: USDOT National Address Database, NYC Open Data, and permissive state/county open registers (Public Domain / CC0 / CC BY 4.0 / PDDL; proprietary, non-commercial, and revocable sources excluded)
           EOF
 
-          # Collect unique shard groups (e.g. at, de, us, world)
           SHARD_GROUPS=$(find shards -maxdepth 1 -name '*.idx' -printf '%f\n' | sed -E 's/(\.[0-9]+)?\.idx$//' | sort -u)
           echo "Publishing shard groups: $(printf '%s' "$SHARD_GROUPS" | tr '\n' ' ')"
 
@@ -321,34 +389,11 @@ jobs:
             exit 1
           fi
 
-          # Update catalog index (merging with previous v4 index when doing a partial build)
-          mkdir -p prev-index
-          IS_PARTIAL=0
-          if [ -n "${{ inputs.countries }}" ]; then
-            IS_PARTIAL=1
-          fi
-          if ! oras pull "${REGISTRY}:v4-index" -o prev-index >/dev/null 2>&1; then
-            if [ "$IS_PARTIAL" -eq 1 ]; then
-              echo "Error: partial rebuild could not pull existing v4-index; refusing to overwrite catalog" >&2
-              exit 1
-            fi
-          fi
-          python3 - "$PWD/shards" "$PWD/prev-index/shards.json" "$REGISTRY" "$TACHYON_TAG" "$CREATED" "$IS_PARTIAL" <<'PY'
+          mkdir -p manifests
+          python3 - "$PWD/shards" "$PWD/manifests/manifest-${SLICE_NAME}.json" "$CREATED" <<'PY'
           import hashlib, json, os, re, subprocess, sys
 
-          shards_dir, prev_path, registry, tachyon_tag, created, is_partial = sys.argv[1:7]
-          catalog = {"format": "v4", "registry": registry, "tachyon_version": tachyon_tag, "updated_at": created, "shards": {}}
-          if os.path.isfile(prev_path):
-              try:
-                  old = json.load(open(prev_path))
-                  if isinstance(old.get("shards"), dict):
-                      catalog["shards"].update(old["shards"])
-              except Exception as exc:
-                  if is_partial == "1":
-                      sys.exit(f"Failed to parse previous v4-index shards.json on partial rebuild: {exc}")
-          elif is_partial == "1":
-              sys.exit("Previous v4-index shards.json missing on partial rebuild")
-
+          shards_dir, out_path, created = sys.argv[1:4]
           groups = {}
           for fn in sorted(os.listdir(shards_dir)):
               if not fn.endswith(".idx"):
@@ -356,6 +401,7 @@ jobs:
               cc = re.sub(r"(\.[0-9]+)?\.idx$", "", fn)
               groups.setdefault(cc, []).append(fn)
 
+          out = {}
           for cc, files in sorted(groups.items()):
               total_bytes = 0
               file_entries = []
@@ -370,13 +416,13 @@ jobs:
                   file_entries.append({"name": fn, "bytes": sz, "sha256": h.hexdigest()})
               data_date = ""
               try:
-                  out = subprocess.check_output(["tachyon", "info", "--data", os.path.join(shards_dir, files[0])], text=True)
-                  m = re.search(r"data of ([0-9-]+)", out)
+                  res = subprocess.check_output(["tachyon", "info", "--data", os.path.join(shards_dir, files[0])], text=True)
+                  m = re.search(r"data of ([0-9-]+)", res)
                   if m:
                       data_date = m.group(1)
               except Exception:
                   pass
-              catalog["shards"][cc] = {
+              out[cc] = {
                   "tag": cc,
                   "format_tag": f"v4-{cc}",
                   "bytes": total_bytes,
@@ -385,14 +431,111 @@ jobs:
                   "files": file_entries,
               }
 
-          with open(os.path.join(shards_dir, "shards.json"), "w") as fp:
+          with open(out_path, "w") as fp:
+              json.dump(out, fp, indent=2, sort_keys=True)
+              fp.write("\n")
+          print(f"Recorded {len(out)} shard entries in {out_path}")
+          PY
+
+      - name: Upload slice manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-manifest-${{ matrix.slice.name }}
+          path: |
+            manifests/manifest-${{ matrix.slice.name }}.json
+            shards/ATTRIBUTION.txt
+          retention-days: 1
+
+  publish-index:
+    name: Publish catalog index & prune old versions
+    needs: [plan, build-shards]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download slice manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: shard-manifest-*
+          path: manifests
+
+      - name: Install ORAS
+        run: |
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz" -o oras.tar.gz
+          printf '%s  oras.tar.gz\n' "$ORAS_SHA256" | sha256sum -c -
+          tar -xzf oras.tar.gz oras
+          sudo install -m 0755 oras /usr/local/bin/oras
+          rm -f oras oras.tar.gz
+
+      - name: Merge manifests and push catalog index
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          TACHYON_TAG: ${{ needs.plan.outputs.tachyon_tag }}
+          CREATED: ${{ needs.plan.outputs.created }}
+          IS_PARTIAL: ${{ needs.plan.outputs.is_partial }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+          REGISTRY="ghcr.io/${REPO_LOWER}/shards"
+          printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          mkdir -p prev-index out-index
+          if ! oras pull "${REGISTRY}:v4-index" -o prev-index >/dev/null 2>&1; then
+            if [ "$IS_PARTIAL" = "1" ]; then
+              echo "Error: partial rebuild could not pull existing v4-index; refusing to overwrite catalog" >&2
+              exit 1
+            fi
+          fi
+
+          python3 - "$PWD/manifests" "$PWD/prev-index/shards.json" "$PWD/out-index" "$REGISTRY" "$TACHYON_TAG" "$CREATED" "$IS_PARTIAL" <<'PY'
+          import json, os, shutil, sys
+
+          manifests_dir, prev_path, out_dir, registry, tachyon_tag, created, is_partial = sys.argv[1:8]
+          catalog = {"format": "v4", "registry": registry, "tachyon_version": tachyon_tag, "updated_at": created, "shards": {}}
+          if is_partial == "1":
+              if not os.path.isfile(prev_path):
+                  sys.exit("Previous v4-index shards.json missing on partial rebuild")
+              old = json.load(open(prev_path))
+              if not isinstance(old.get("shards"), dict):
+                  sys.exit("Previous v4-index shards.json has invalid shards field")
+              catalog["shards"].update(old["shards"])
+
+          manifest_files = []
+          attr_src = None
+          for root, _, files in os.walk(manifests_dir):
+              for fn in sorted(files):
+                  full = os.path.join(root, fn)
+                  if fn.startswith("manifest-") and fn.endswith(".json"):
+                      manifest_files.append(full)
+                  elif fn == "ATTRIBUTION.txt" and attr_src is None:
+                      attr_src = full
+
+          if not manifest_files:
+              sys.exit("No slice manifest JSON files found")
+          if attr_src is None:
+              sys.exit("ATTRIBUTION.txt missing from slice artifacts")
+
+          for mf in sorted(manifest_files):
+              part = json.load(open(mf))
+              if not isinstance(part, dict):
+                  sys.exit(f"Invalid manifest format: {mf}")
+              catalog["shards"].update(part)
+
+          if is_partial == "0" and len(catalog["shards"]) < 200:
+              sys.exit(f"Expected >= 200 shards for full planet catalog, got {len(catalog['shards'])}")
+
+          with open(os.path.join(out_dir, "shards.json"), "w") as fp:
               json.dump(catalog, fp, indent=2, sort_keys=True)
               fp.write("\n")
-          print(f"Catalog contains {len(catalog['shards'])} shard entries")
+          shutil.copyfile(attr_src, os.path.join(out_dir, "ATTRIBUTION.txt"))
+          print(f"Merged {len(manifest_files)} slice manifest(s) -> catalog contains {len(catalog['shards'])} shard entries")
           PY
 
           (
-            cd shards
+            cd out-index
             oras push \
               --artifact-type "application/vnd.tachyon.index.v4" \
               --annotation "org.opencontainers.image.source=https://github.com/${REPO}" \

@@ -423,6 +423,26 @@ fn build(args: &[String]) {
         die(1, format!("cannot create output directory {}: {e}", out.display()));
     }
     let only: Option<Vec<String>> = arg(args, "--only").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).collect());
+    let skip: Option<Vec<String>> =
+        arg(args, "--skip").map(|s| s.split(',').map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty()).collect());
+    if skip.is_none() && flag(args, "--skip") {
+        eprintln!("--skip needs a comma-separated list of country codes");
+        std::process::exit(2)
+    }
+    let jobs_override: Option<usize> = match arg(args, "--jobs") {
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=8).contains(&n) => Some(n),
+            _ => {
+                eprintln!("--jobs must be an integer between 1 and 8");
+                std::process::exit(2)
+            }
+        },
+        None if flag(args, "--jobs") => {
+            eprintln!("--jobs needs a number between 1 and 8");
+            std::process::exit(2)
+        }
+        None => None,
+    };
     let mut registers: Vec<register::RegisterSpec> = Vec::new();
     if let Some(dir) = arg(args, "--register-at") {
         registers.push(register::RegisterSpec { cc: Some("at".into()), path: PathBuf::from(dir) });
@@ -665,8 +685,8 @@ fn build(args: &[String]) {
         }
     };
     let t = Instant::now();
-    // one builder thread per shard, so a country finishes while the next is read
-    let jobs = (threads / 2).clamp(2, 8);
+    // one builder thread per shard, so a country finishes while the next is read (`--jobs 1` caps peak RAM on small hosts)
+    let jobs = jobs_override.unwrap_or_else(|| (threads / 2).clamp(2, 8));
     let with_world = flag(args, "--world");
     let world = with_world.then(|| {
         let mut wb = Builder::new("world", 0);
@@ -676,6 +696,7 @@ fn build(args: &[String]) {
     // On the reading threads (DuckDB's morsels): everything about a place that needs no other place, numbering
     // included. Here, in the dump's order: the batches go to their shard's builder.
     let only = &only;
+    let skip = &skip;
     let map = |events: Vec<dump::Event>| -> Mapped {
         let mut m = Mapped { pieces: Vec::new(), world: None, places: 0 };
         let (mut shard_cc, mut shard, mut world_places) = (String::new(), Vec::new(), Vec::new());
@@ -713,6 +734,9 @@ fn build(args: &[String]) {
                 q.street.clear();
                 q.keys = None;
                 world_places.push(q);
+            }
+            if skip.as_ref().is_some_and(|sk| sk.contains(&p.cc)) {
+                continue;
             }
             if p.cc != shard_cc {
                 flush(&mut m, &shard_cc, &mut shard);
