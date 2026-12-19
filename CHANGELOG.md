@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.15 (2026-12-19)
+
+Improves international address parsing, state/province code matching, and unmapped house-number fallback accuracy across US, SE, AU, CA, BR, and RU. 100% compatible with existing `v3` and `v4` shards; all changes take effect immediately at query time without rebuilding.
+
+### Fixed
+- **US, AU, CA, and BR postal state/province abbreviations (`src/text.rs`, `src/search.rs`):** Matched 2-3 letter postal state and province codes (`CA`, `NY`, `ND`, `WA`, `NSW`, `QLD`, `VIC`, `ON`, `QC`, `SP`, ...) in state position against full OSM admin state names (`California`, `New South Wales`, `North Dakota`, `Québec`, `São Paulo`, ...) inside `adm_cache` and `explain_hit` (`debug=1`), and prevented state abbreviations from being chosen as the `Gather` pivot or pre-intersection filter. Eliminates Pass-1 failures and slow Pass-2/3 fallbacks on OSM streets that carry full state names instead of `addr:state` abbreviations.
+- **Unmapped house-number POI fallback honesty (`src/search.rs`):** Penalized POIs carrying a contradicting `housenumber` (especially POIs whose name matched only city/state/street-kind words) when an address query asks for a specific house number that does not match the POI, so unmapped or made-up house numbers fall back honestly to the street (`type: "street"`) rather than a higher-importance POI with a different house number.
+- **Swedish street abbreviations, spaced country-prefixed postcodes, and PostNord postort rescue (`src/text.rs`, `src/search.rs`, `src/world.rs`):** Added query-time Swedish compound street-suffix expansions (`...g.` -> `...gatan`, `...v.` -> `...vagen`, `...gr.` -> `...grand`/`...granden`, `...pl.` -> `...platsen`/`...plan`), parsing and multi-shard routing for spaced country-prefixed postcodes (`S-431 36`, `SE-221 85`, `CZ-110 00`, `SK-811 01`), and `exact_pc_name` rescue when a postal town differs from the OSM municipality.
+- **US ZIP+4, trailing country codes, and unit/suite stripping (`src/text.rs`, `src/world.rs`):** Normalized USPS ZIP+4 (`59301-3110` -> `59301`) with direct `us` shard routing, stripped trailing country qualifiers `, Us`, `, Gb`, `, Au`, and `, Nz` (preventing false matches on `US Bank` / `USPS`), and stripped suite/unit qualifiers (`Ste 400`, `Ste G`, `Ste.400`, trailing `#29`, `Lgh`, `Loja`, `Sala`).
+- **Australian/NZ unit-slash house numbers (`src/text.rs`):** Added `PostcodeMode::UnitSlash` for `au` and `nz` shards to strip `<unit>/` prefixes (`3/246 Swanston St` -> house `246` instead of matching range `1-7`).
+- **Russian address prefixes and units (`src/text.rs`):** Stripped city prefix `г.`, house-number prefix `д.`/`д.59`, and unit qualifiers (`оф.`, `пом.`, `кв.`, `стр.`).
+
 ## 0.2.14 (2026-12-18)
 
 Fixes neighbouring-postcode house ranking and mega-word street candidate gathering reported in the `#75` follow-up (`872 Broadway, New York, NY 10003`, `606 W 116th St, New York, NY 10027`, `140 Church St, New York, NY 10007`, `10 River Rd, Manhattan, 10044`, thanks @mariogiampieri). 100% compatible with existing `v3` and `v4` shards; takes effect immediately without rebuilding.

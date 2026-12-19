@@ -386,6 +386,13 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
             x.ids.push((i, 0.999));
         }
     }
+    if exact.is_none() {
+        for alt in text::sv_street_suffix_alts(w, langs) {
+            if let Some(i) = dict.find(&alt) {
+                x.ids.push((i, 0.99));
+            }
+        }
+    }
     if prefix {
         x.range = dict.prefix_range(w);
         for alt in text::prefix_alts(w, langs) {
@@ -1383,6 +1390,8 @@ fn run(
     let nt = words.len();
     let mut kind_mask = 0u32;
     let mut admin_qual_mask = 0u32;
+    let mut state_abbr_mask = 0u32;
+    let check_state_abbr = nt >= 2 && matches!(s.meta.cc.as_str(), "us" | "au" | "ca" | "br");
     for (i, &w) in words.iter().enumerate().take(32) {
         if text::is_street_kind(w, langs)
             || text::short_abbr_expansion(w, langs).is_some_and(|e| text::is_street_kind(&e, langs))
@@ -1394,6 +1403,16 @@ fn run(
         // `Schöppenstedt, Stadt`, `Gelvonų mstl.`) in multi-word addresses (#63).
         if nt >= 3 && i >= 2 && (i == nt - 1 || (after_comma_mask & (1 << i)) != 0) && text::is_admin_qualifier(w, langs) {
             admin_qual_mask |= 1 << i;
+        }
+        // Postal state/province abbreviations (`CA`, `NY`, `NSW`, `QLD`, `ON`, `SP`) in state position:
+        // matched against `adm.state` full names so OSM streets without `addr:state` abbreviations pass Pass 1.
+        if check_state_abbr
+            && i > 0
+            && i < 16
+            && ((after_comma_mask != 0 && (after_comma_mask & (1 << i)) != 0) || (after_comma_mask == 0 && i >= nt.saturating_sub(2)))
+            && text::state_abbr_names(&s.meta.cc, w).is_some()
+        {
+            state_abbr_mask |= 1 << i;
         }
     }
     let lens = s.lens();
@@ -1503,7 +1522,7 @@ fn run(
     // be the word an answer may lack.
     let cost = |i: usize| if nt == 1 { exp[i].bytes } else { exp[i].bytes.saturating_add(exp[i].place_bytes) };
     let mut order: Vec<usize> = (0..nt).collect();
-    order.sort_by_key(|&i| cost(i));
+    order.sort_by_key(|&i| ((i < 32 && state_abbr_mask & (1 << i) != 0) as u8, cost(i)));
     // From three words on an answer may lack one. Where words are pairs of characters (Chinese, Japanese, Thai),
     // one wrong character breaks two pairs, and a pair across the border of a town and a street ("市岩" in
     // "佐久市岩村田") is in no name: one in three may be missing.
@@ -1600,7 +1619,7 @@ fn run(
             let max_walk = (cands.len() * 12).min(64_000);
             if let Some(&k) = order[1..].iter().find(|&&k| {
                 let is_last_pfx = last_text && k == nt - 1;
-                let is_skip = k < 32 && (kind_mask | admin_qual_mask) & (1 << k) != 0;
+                let is_skip = k < 32 && (kind_mask | admin_qual_mask | state_abbr_mask) & (1 << k) != 0;
                 !is_last_pfx && !is_skip && exp[k].bytes.saturating_add(exp[k].place_bytes) <= max_walk
             }) {
                 set.clear();
@@ -1621,7 +1640,7 @@ fn run(
         // other names. When the rarest word is a post-comma place word or a huge city/state whose `adm` list
         // exceeds `2 * COMMON_WALK` (e.g. "1911 3rd Ave, New York, 10029" or "1911 3rd Ave New York"), pivot
         // on the rarest non-kind street word so `around`/`in_bbox` and name scans actually gather streets (#75).
-        order.sort_by_key(|&i| exp[i].bytes);
+        order.sort_by_key(|&i| ((i < 32 && state_abbr_mask & (1 << i) != 0) as u8, exp[i].bytes));
         let (mut a, mut b) = (order[0], order[1]);
         if after_comma_mask != 0 && a < 32 && after_comma_mask & (1 << a) != 0 {
             if let Some(&pre) =
@@ -1633,7 +1652,7 @@ fn run(
         } else if exp[a].place_bytes > 2 * COMMON_WALK {
             if let Some(&st) = order.iter().find(|&&i| {
                 i != a
-                    && (i >= 32 || (kind_mask | admin_qual_mask) & (1 << i) == 0)
+                    && (i >= 32 || (kind_mask | admin_qual_mask | state_abbr_mask) & (1 << i) == 0)
                     && exp[i].place_bytes <= 2 * COMMON_WALK
                     && exp[i].bytes > 0
             }) {
@@ -1827,12 +1846,12 @@ fn run(
             if ex.bytes > 0 && ex.bytes <= 256 * 1024 {
                 by_name_bytes[n_by] = i;
                 n_by += 1;
-            } else if ex.bytes > 256 * 1024 && i < 16 && (kind_mask | admin_qual_mask) & (1 << i) == 0 {
+            } else if ex.bytes > 256 * 1024 && i < 16 && (kind_mask | admin_qual_mask | state_abbr_mask) & (1 << i) == 0 {
                 skipped_street_mask |= 1u16 << i;
             }
         }
         by_name_bytes[..n_by].sort_by_key(|&i| {
-            let is_skip = (i < 32 && (kind_mask | admin_qual_mask) & (1 << i) != 0) as u8;
+            let is_skip = (i < 32 && (kind_mask | admin_qual_mask | state_abbr_mask) & (1 << i) != 0) as u8;
             (is_skip, exp[i].bytes)
         });
         let pc_hot = (skipped_street_mask != 0).then(|| s.hot_view()).flatten();
@@ -2272,6 +2291,19 @@ fn run(
                         }
                     }
                 });
+                if state_abbr_mask != 0 && a.state != NONE {
+                    let st_name = strs.get(a.state, &mut buf);
+                    let mut sm = state_abbr_mask;
+                    while sm != 0 {
+                        let i = sm.trailing_zeros() as usize;
+                        sm &= sm - 1;
+                        if text::state_abbr_matches(&s.meta.cc, words[i], st_name) {
+                            fb_mask |= 1u16 << i;
+                            fb[i] = fb[i].max(1.0);
+                            fe |= 1u16 << i;
+                        }
+                    }
+                }
                 meta.stamp = adm_cache.epoch;
                 meta.adm = e.adm;
                 meta.nb_mask = nb_mask;
@@ -2385,10 +2417,10 @@ fn run(
             && !pc_abbrev_match
             && !(partial.is_none()
                 && !nums.is_empty()
-                && e.kind == 1
+                && (e.kind == 1 || e.kind == 0)
                 && e.has_pc
-                && e.nnum > 0
                 && unmatched <= 4
+                && (e.kind == 1 && e.nnum > 0 || unmatched <= 2)
                 && (covered & all_words) == all_words
                 && (exact_name_mask & !kind_mask) != 0
                 && (name_mask & !clean_name_mask) == 0
@@ -2514,6 +2546,8 @@ fn run(
         // ---- house numbers and postcodes
         let mut num = NONE;
         let mut exact_house = false;
+        let mut matched_poi_hnr = false;
+        let mut unmatched_hnr = 0u32;
         let mut interp = 0u32;
         let (mut hx, mut hy) = (e.x, e.y);
         let mut missing = 0;
@@ -2736,6 +2770,7 @@ fn run(
             if e.hnr != NONE {
                 let hnr = s.strs().get(e.hnr, &mut buf);
                 if eq_norm_num(hnr, q) || (has_orientation_numbers(&s.meta.cc) && eq_orientation_num(hnr, q)) {
+                    matched_poi_hnr = true;
                     score += 0.8;
                     continue;
                 }
@@ -2765,7 +2800,17 @@ fn run(
                     }
                 }
             }
+            if e.kind == 2 && e.hnr != NONE && digits > 0 && (digits <= 3 || !postcode.is_empty() || nums.len() >= 2) {
+                unmatched_hnr += 1;
+            }
             missing += 1;
+        }
+        // When an address query asks for a specific house number that does not match a POI's own house number,
+        // do not let a higher-importance POI on the street (especially one whose name only matched city/state/kind
+        // words, e.g. "Hilton Sydney" at 488 on "45 George St, Sydney") outrank the street itself.
+        if e.kind == 2 && e.hnr != NONE && !matched_poi_hnr && unmatched_hnr > 0 && cov < 0.99 {
+            let poi_only_adm_or_kind = !any_cls && (name_mask & !adm_any_mask & !kind_mask) == 0;
+            score -= if poi_only_adm_or_kind { 2.0 } else { 0.8 };
         }
         if partial.is_some() {
             if area_named && !in_area {
@@ -2792,7 +2837,20 @@ fn run(
             && cov >= 0.99
             && (exact_name_mask & !kind_mask) != 0
             && partial.is_none();
-        if pc_rescue && !exact_pc_house_street && !pc_abbrev_match {
+        // Exact full street or settlement name + exact postcode with 1-2 unmatched postal-town words
+        // (e.g. Swedish PostNord postort "Vällingby" / "Eksjö" vs OSM municipality "Stockholm" / "Nässjö"):
+        // keep it from being dropped to no-answer while staying below any full (`unmatched == 0`) match.
+        let exact_pc_name = (e.kind == 1 || e.kind == 0)
+            && exact_pc
+            && !street_typo
+            && !swapped_street
+            && !only_street_kind
+            && cov >= 0.99
+            && (exact_name_mask & !kind_mask) != 0
+            && (name_mask & !clean_name_mask) == 0
+            && partial.is_none()
+            && unmatched <= 2;
+        if pc_rescue && !exact_pc_house_street && !exact_pc_name && !pc_abbrev_match {
             continue;
         }
         if pc_ent_match {
@@ -3078,12 +3136,14 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         let qtr = text::translit(qw);
         let dir_alts = text::directional_alts(qw, langs);
         let ord_alt = text::ordinal_alt(qw, langs);
+        let sv_alts = text::sv_street_suffix_alts(qw, langs);
         let short_alt = allow_prefix.then(|| text::short_abbr_expansion(qw, langs)).flatten();
         let pfx_alts = if allow_prefix { text::prefix_alts(qw, langs) } else { Vec::new() };
         for (prio, field, tw) in &field_words {
             let cand = if tw == qw
                 || dir_alts.contains(&tw.as_str())
                 || ord_alt.as_deref() == Some(tw.as_str())
+                || sv_alts.iter().any(|a| a == tw)
                 || short_alt.as_deref() == Some(tw.as_str())
             {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
@@ -3135,7 +3195,22 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let mut word_dbg: Vec<WordDebug> = Vec::with_capacity(words.len());
     for (i, &qw) in words.iter().enumerate() {
         let allow_prefix = last_text && i + 1 == words.len();
-        let d = match_one(qw, allow_prefix);
+        let mut d = match_one(qw, allow_prefix);
+        if d.field == "none" && i > 0 && e.adm != NONE && text::state_abbr_names(&s.meta.cc, qw).is_some() {
+            let st_id = s.adm(e.adm).state;
+            if st_id != NONE {
+                let st_name = s.strs().get(st_id, &mut buf);
+                if text::state_abbr_matches(&s.meta.cc, qw, st_name) {
+                    d = WordDebug {
+                        word: qw.to_string(),
+                        field: "adm_far",
+                        match_type: "exact",
+                        edit_distance: Some(0),
+                        matched: Some(st_name.to_string()),
+                    };
+                }
+            }
+        }
         if d.field == "none" {
             if let Some((stem, suf)) = text::split_suffix(qw, langs) {
                 let ds = match_one(stem, false);

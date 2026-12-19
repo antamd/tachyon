@@ -6308,3 +6308,189 @@ fn neighbouring_postcode_exact_house_beats_higher_importance_houseless_segment()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn swedish_abbr_postort_rescue_ru_prefixes_and_au_unit_slash() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-addrbench-fixes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Sweden: Götabergsgatan, Sorterargatan (postort Vällingby != municipality Stockholm), Råskog hamlet
+    let mut b_se = Builder::new("se", tachyon::text::SV);
+    b_se.add(&Place {
+        osm_type: b'W',
+        osm_id: 1,
+        kind: Kind::Street,
+        names: vec!["Götabergsgatan".into()],
+        city: "Göteborg".into(),
+        postcode: "411 34".into(),
+        lon: 11.970,
+        lat: 57.700,
+        importance: 0.3,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "se".into(),
+        ..Default::default()
+    });
+    b_se.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::House,
+        street: "Götabergsgatan".into(),
+        housenumber: "2".into(),
+        city: "Göteborg".into(),
+        postcode: "411 34".into(),
+        lon: 11.970,
+        lat: 57.700,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "se".into(),
+        ..Default::default()
+    });
+    b_se.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["Sorterargatan".into()],
+        city: "Stockholm".into(),
+        district: "Vinsta".into(),
+        postcode: "162 50".into(),
+        lon: 17.865,
+        lat: 59.373,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "unclassified".into(),
+        cc: "se".into(),
+        ..Default::default()
+    });
+    b_se.add(&Place {
+        osm_type: b'N',
+        osm_id: 3,
+        kind: Kind::Place,
+        names: vec!["Råskog".into()],
+        city: "Nässjö kommun".into(),
+        postcode: "575 91".into(),
+        lon: 14.950,
+        lat: 57.650,
+        importance: 0.1,
+        key: "place".into(),
+        value: "hamlet".into(),
+        cc: "se".into(),
+        ..Default::default()
+    });
+    let p_se = dir.join("se.idx");
+    b_se.finish(&p_se, "test").unwrap();
+    let w_se = World::open(&p_se).unwrap();
+
+    let h = w_se.search(&Query { q: "Götabergsg. 2, Göteborg, 411 34".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_se.photon_json(&h, "sv")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Götabergsgatan"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("2"), "{v}");
+
+    let h = w_se.search(&Query { q: "Götabergsgatan 2, SE-411 34 Göteborg".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_se.photon_json(&h, "sv")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("2"), "{v}");
+
+    let h = w_se.search(&Query { q: "Sorterargatan 11, Vallingby, 16250".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_se.photon_json(&h, "sv")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some("Sorterargatan"), "{v}");
+
+    let h = w_se.search(&Query { q: "Råskog, EKSJÖ, 575 91".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_se.photon_json(&h, "sv")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some("Råskog"), "{v}");
+
+    // 2. Australia: unit/housenumber ("3/246 Swanston St" matches house 246, not range 1-7),
+    // state abbreviation matching against full OSM state names ("VIC" -> "Victoria", "NSW" -> "New South Wales"),
+    // and unmapped house numbers falling back to the street instead of a higher-importance POI with a different house number.
+    let mut b_au = Builder::new("au", tachyon::text::EN);
+    b_au.add(&Place {
+        osm_type: b'W',
+        osm_id: 1,
+        kind: Kind::Street,
+        names: vec!["Swanston Street".into()],
+        city: "Melbourne".into(),
+        state: "Victoria".into(),
+        postcode: "3000".into(),
+        lon: 144.965,
+        lat: -37.813,
+        importance: 0.4,
+        key: "highway".into(),
+        value: "unclassified".into(),
+        cc: "au".into(),
+        ..Default::default()
+    });
+    for (id, hn, lat) in [(11u64, "1-7", -37.818), (12, "246", -37.812)] {
+        b_au.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "Swanston Street".into(),
+            housenumber: hn.into(),
+            city: "Melbourne".into(),
+            state: "Victoria".into(),
+            postcode: "3000".into(),
+            lon: 144.965,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "au".into(),
+            ..Default::default()
+        });
+    }
+    b_au.add(&Place {
+        osm_type: b'W',
+        osm_id: 2,
+        kind: Kind::Street,
+        names: vec!["George Street".into()],
+        city: "Sydney".into(),
+        state: "New South Wales".into(),
+        postcode: "2000".into(),
+        lon: 151.207,
+        lat: -33.870,
+        importance: 0.1,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        cc: "au".into(),
+        ..Default::default()
+    });
+    b_au.add(&Place {
+        osm_type: b'N',
+        osm_id: 20,
+        kind: Kind::Poi,
+        names: vec!["Hilton Sydney".into()],
+        street: "George Street".into(),
+        housenumber: "488".into(),
+        city: "Sydney".into(),
+        state: "NSW".into(),
+        postcode: "2000".into(),
+        lon: 151.207,
+        lat: -33.871,
+        importance: 0.7,
+        key: "tourism".into(),
+        value: "hotel".into(),
+        cc: "au".into(),
+        ..Default::default()
+    });
+    let p_au = dir.join("au.idx");
+    b_au.finish(&p_au, "test").unwrap();
+    let w_au = World::open(&p_au).unwrap();
+    let h = w_au.search(&Query { q: "3/246 Swanston St, Melbourne, VIC 3000".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_au.photon_json(&h, "en")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("Swanston Street"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("246"), "{v}");
+
+    // Unmapped house number 45 must fall back to George Street (type=street), not Hilton Sydney at 488
+    let h = w_au.search(&Query { q: "12/45 George St, Sydney, NSW 2000".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_au.photon_json(&h, "en")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["type"].as_str(), Some("street"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["name"].as_str(), Some("George Street"), "{v}");
+
+    // Exact house number 488 still resolves to house 488 on George Street
+    let h = w_au.search(&Query { q: "488 George St, Sydney, NSW 2000".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w_au.photon_json(&h, "en")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("George Street"), "{v}");
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("488"), "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

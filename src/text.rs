@@ -1016,10 +1016,12 @@ pub enum PostcodeMode {
     Pl,
     /// Czechia, Slovakia, Sweden (`110 00`, `811 01`, `111 22`)
     Spaced5,
+    /// Australia, New Zealand (`3/246 Swanston St` -> unit `3`, house number `246`)
+    UnitSlash,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1028,6 +1030,7 @@ impl PostcodeMode {
             "ie" => Self::Ie,
             "pl" => Self::Pl,
             "cz" | "sk" | "se" => Self::Spaced5,
+            "au" | "nz" => Self::UnitSlash,
             _ => Self::Default,
         }
     }
@@ -1108,6 +1111,40 @@ fn hyphen_postcode(t: &str, pl: bool) -> Option<String> {
     let is_pt = b.len() == 8 && b[4] == b'-' && b[..4].iter().all(u8::is_ascii_digit) && b[5..].iter().all(u8::is_ascii_digit);
     let is_pl = pl && b.len() == 6 && b[2] == b'-' && b[..2].iter().all(u8::is_ascii_digit) && b[3..].iter().all(u8::is_ascii_digit);
     (is_br || is_pt || is_pl).then(|| crate::build::norm_num(t))
+}
+
+/// USPS ZIP+4 (`59301-3110` -> `59301`): 5 digits, hyphen, 4 digits. Unambiguous globally.
+pub fn us_zip4(t: &str) -> Option<&str> {
+    let b = t.as_bytes();
+    (b.len() == 10 && b[5] == b'-' && b[..5].iter().all(u8::is_ascii_digit) && b[6..].iter().all(u8::is_ascii_digit)).then(|| &t[..5])
+}
+
+/// Spaced European country-prefixed 5-digit postcodes (`S-431 36`, `SE-221 85`, `CZ-110 00`, `SK-811 01`).
+pub fn strip_spaced_postal_country_prefix(t: &str, raw_next: Option<&str>) -> Option<(&'static str, String)> {
+    if !t.is_ascii() {
+        return None;
+    }
+    let (prefix, head) = t.split_once('-')?;
+    let hb = head.as_bytes();
+    if hb.len() != 3 || !hb.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let cc = if prefix.eq_ignore_ascii_case("s") || prefix.eq_ignore_ascii_case("se") {
+        "se"
+    } else if prefix.eq_ignore_ascii_case("cz") {
+        "cz"
+    } else if prefix.eq_ignore_ascii_case("sk") {
+        "sk"
+    } else {
+        return None;
+    };
+    let tail = raw_next?.trim_end_matches([',', ';']);
+    let tb = tail.as_bytes();
+    if tail.is_ascii() && tb.len() == 2 && tb.iter().all(u8::is_ascii_digit) {
+        Some((cc, format!("{head}{tail}")))
+    } else {
+        None
+    }
 }
 
 /// Spaced 5-digit postcodes (`110 00`, `811 01`, `111 22`) used in CZ, SK and SE. Gated to those shards.
@@ -1312,8 +1349,12 @@ pub fn parse(q: &str) -> Parsed {
     parse_for(q, PostcodeMode::Default)
 }
 
-/// Strips an attached house-number prefix (`N°681`, `Nº681`, `Nr.12`, `No.12`) and returns the number tail.
+/// Strips an attached house-number prefix (`N°681`, `Nº681`, `Nr.12`, `No.12`, Russian `д.59`) and returns the number tail.
 fn strip_num_prefix(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix("д.").or_else(|| raw.strip_prefix("Д.")) {
+        let rest = rest.trim_matches(|c: char| !c.is_alphanumeric());
+        return rest.starts_with(|c: char| c.is_ascii_digit()).then_some(rest);
+    }
     let b = raw.as_bytes();
     if b.len() < 3 || !matches!(b[0], b'n' | b'N') {
         return None;
@@ -1329,9 +1370,10 @@ fn strip_num_prefix(raw: &str) -> Option<&str> {
     rest.starts_with(|c: char| c.is_ascii_digit()).then_some(rest)
 }
 
-/// Strips an unambiguous trailing comma-separated country abbreviation (`", UK"`, `", USA"`, `", UAE"` and dotted
-/// variants) and returns the remaining query text together with its ISO-3166-1 alpha-2 country code.
-/// Only matches when non-empty alphanumeric text precedes the comma, so bare queries (`"UK"`, `"HSBC UK"`) stay untouched.
+/// Strips an unambiguous trailing comma-separated country abbreviation (`", UK"`, `", US"`, `", USA"`, `", GB"`,
+/// `", AU"`, `", NZ"`, `", UAE"` and dotted variants) and returns the remaining query text together with its
+/// ISO-3166-1 alpha-2 country code. Only matches when non-empty alphanumeric text precedes the comma, so bare
+/// queries (`"UK"`, `"HSBC UK"`) stay untouched. None of these codes collide with US/CA/AU state abbreviations.
 pub fn strip_country_qualifier(q: &str) -> Option<(&str, &'static str)> {
     let comma = q.rfind(',')?;
     let before = q[..comma].trim();
@@ -1355,18 +1397,22 @@ pub fn strip_country_qualifier(q: &str) -> Option<(&str, &'static str)> {
         n += 1;
     }
     let cc = match &compact[..n] {
-        b"uk" => "gb",
-        b"usa" => "us",
+        b"uk" | b"gb" => "gb",
+        b"us" | b"usa" => "us",
+        b"au" => "au",
+        b"nz" => "nz",
         b"uae" => "ae",
         _ => return None,
     };
     Some((before, cc))
 }
 
-/// Standalone house-number prefix (`N° 681`, `Nº 681`, `Nr. 12`, `No. 12`) immediately before a number token.
+/// Standalone house-number prefix (`N° 681`, `Nº 681`, `Nr. 12`, `No. 12`, Russian `д. 59`) immediately before a number token.
 fn is_standalone_num_prefix(raw: &str, seg_has_text: bool) -> bool {
     let clean = raw.trim_end_matches([',', ';']);
-    clean.eq_ignore_ascii_case("n°")
+    clean == "д."
+        || clean == "Д."
+        || clean.eq_ignore_ascii_case("n°")
         || clean.eq_ignore_ascii_case("nº")
         || clean.eq_ignore_ascii_case("nr.")
         || clean.eq_ignore_ascii_case("nr")
@@ -1375,7 +1421,8 @@ fn is_standalone_num_prefix(raw: &str, seg_has_text: bool) -> bool {
 }
 
 /// Apartment / unit designator (`Depto 503`, `Apt 4`, `Top 5`, `Stiege 2`, `Tür 12`, `Whg 4`, `Suite 200`,
-/// `Unit 5`, `Piso 3`, `Of 204`) stripped only after a house number was already seen in the query.
+/// `Ste 400`, `Ste G`, `Unit 5`, `Piso 3`, `Of 204`, Swedish `Lgh 1302`, Russian `оф. 140`/`пом. 1008`/`кв. 5`/
+/// `стр. 20`, Brazilian `Loja A`/`Sala 204`) stripped only after a house number was already seen in the query.
 fn is_unit_label(t: &str) -> bool {
     t.eq_ignore_ascii_case("depto")
         || t.eq_ignore_ascii_case("dpto")
@@ -1383,7 +1430,11 @@ fn is_unit_label(t: &str) -> bool {
         || t.eq_ignore_ascii_case("apt")
         || t.eq_ignore_ascii_case("apto")
         || t.eq_ignore_ascii_case("suite")
+        || t.eq_ignore_ascii_case("ste")
         || t.eq_ignore_ascii_case("unit")
+        || t.eq_ignore_ascii_case("lgh")
+        || t.eq_ignore_ascii_case("loja")
+        || t.eq_ignore_ascii_case("sala")
         || t.eq_ignore_ascii_case("top")
         || t.eq_ignore_ascii_case("stiege")
         || t.eq_ignore_ascii_case("tuer")
@@ -1395,6 +1446,24 @@ fn is_unit_label(t: &str) -> bool {
         || t.eq_ignore_ascii_case("piso")
         || t.eq_ignore_ascii_case("of")
         || t.eq_ignore_ascii_case("oficina")
+        || matches!(t, "оф" | "Оф" | "ОФ" | "пом" | "Пом" | "ПОМ" | "кв" | "Кв" | "КВ" | "стр" | "Стр" | "СТР")
+}
+
+/// Whether `n` is a short unit/suite identifier (`400`, `1A`, `G`, `B2`, `F13`) rather than a street/saint name
+/// (e.g. `Ste Catherine` or `Ste Anne` in French stays untouched).
+fn is_unit_value(n: &str) -> bool {
+    let b = n.as_bytes();
+    if b.is_empty() || b.len() > 6 || !n.is_ascii() {
+        return false;
+    }
+    if b[0].is_ascii_digit() {
+        let d = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        return d <= 4 && b.len() - d <= 2;
+    }
+    if b.len() == 1 && b[0].is_ascii_alphabetic() {
+        return true;
+    }
+    b[0].is_ascii_alphabetic() && b.len() <= 4 && b[1..].iter().all(u8::is_ascii_digit)
 }
 
 /// Like `parse`, with country-specific postcode merging enabled according to `mode`
@@ -1468,10 +1537,23 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 attach_block = false;
                 continue;
             }
+            if let Some(zip5) = us_zip4(t) {
+                out.nums.push((zip5.to_string(), 5));
+                attach_letter = false;
+                attach_block = false;
+                continue;
+            }
             if let Some((_, tail)) = strip_postal_country_prefix(t) {
                 let norm = crate::build::norm_num(tail);
                 let lead = if tail.contains('-') { 0 } else { norm.len() };
                 out.nums.push((norm, lead));
+                attach_letter = false;
+                attach_block = false;
+                continue;
+            }
+            if let Some((_, pc)) = strip_spaced_postal_country_prefix(t, raw_next) {
+                out.nums.push((pc, 5));
+                skip_next = true;
                 attach_letter = false;
                 attach_block = false;
                 continue;
@@ -1504,7 +1586,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
-                PostcodeMode::Default | PostcodeMode::Pl => {}
+                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::UnitSlash => {}
             }
             // Building / block suffixes immediately after a house number ("11 k-56", "20 k-8", "8 k-34",
             // "11A k-2", or spaced "11 k 56" / "11 k. 56") attach onto the house number so they match the
@@ -1575,18 +1657,32 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             }
             attach_letter = false;
             attach_block = false;
-            // Standalone house-number prefix before a digit token ("N° 681", "Nr. 12", "No. 12")
+            // Standalone house-number prefix before a digit token ("N° 681", "Nr. 12", "No. 12", Russian "д. 59")
             if is_standalone_num_prefix(raw, seg_has_text) && next.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
                 continue;
             }
-            // Trailing apartment / unit designator + number after a house number ("DEPTO 503", "Top 5", "Apt 4")
-            if !out.nums.is_empty()
-                && is_unit_label(t)
-                && next
-                    .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().take_while(u8::is_ascii_digit).count() <= 4)
+            // Russian city prefix ("г. Пермь", "г. Москва") before a Cyrillic settlement word
+            if matches!(raw.trim_end_matches([',', ';']), "г." | "Г.")
+                && next.is_some_and(|n| n.chars().count() >= 2 && n.chars().next().is_some_and(|c| ('\u{0400}'..='\u{04FF}').contains(&c)))
             {
-                skip_next = true;
                 continue;
+            }
+            // Trailing apartment / unit designator + value after a house number ("DEPTO 503", "Top 5", "Apt 4",
+            // "Ste 400", "Ste G", "Unit 1A", "Lgh 1302", "оф. 140", "пом. 1008", "Loja A"), attached dotted
+            // forms ("оф.140", "стр.20", "Ste.400"), and trailing "#29" / "#4B" after street text.
+            if !out.nums.is_empty() {
+                if is_unit_label(t) && next.is_some_and(is_unit_value) {
+                    skip_next = true;
+                    continue;
+                }
+                if let Some((lbl, val)) = t.split_once('.') {
+                    if is_unit_label(lbl) && is_unit_value(val) {
+                        continue;
+                    }
+                }
+                if seg_has_text && raw.starts_with('#') && is_unit_value(t) {
+                    continue;
+                }
             }
             // A Czech evidence number written out ("ev.148", "ev. 148") stays one number with its letters,
             // as the shard stores it: the digits alone may be another house on the same street.
@@ -1661,6 +1757,28 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
+                // Australian / New Zealand unit/housenumber notation ("3/246 Swanston St", "4/227-229 Old Cleveland Rd"):
+                // strip the unit prefix before `/` so house lookup matches street number `246` instead of range `1-7`.
+                let ntok = if mode == PostcodeMode::UnitSlash {
+                    if let Some((unit, hnr)) = ntok.split_once('/') {
+                        let ub = unit.as_bytes();
+                        let hb = hnr.as_bytes();
+                        if (1..=4).contains(&ub.len())
+                            && ub.iter().all(u8::is_ascii_alphanumeric)
+                            && !hb.is_empty()
+                            && hb[0].is_ascii_digit()
+                        {
+                            hnr
+                        } else {
+                            ntok
+                        }
+                    } else {
+                        ntok
+                    }
+                } else {
+                    ntok
+                };
+                let lead = ntok.bytes().take_while(u8::is_ascii_digit).count();
                 let norm = crate::build::norm_num(ntok);
                 // Attach a following single ASCII letter ("12 a" -> "12a") when the token ends with a digit
                 // and is not a standalone postcode before any street or place text.
@@ -2193,6 +2311,163 @@ fn is_en_any_dir(s: &str) -> bool {
     is_en_cardinal_dir(s) || (s.len() <= 9 && INTER.iter().any(|d| s.eq_ignore_ascii_case(d)))
 }
 
+/// Query-time Swedish compound street-suffix abbreviation expansions (`Götabergsg.` -> `gotabergsgatan`,
+/// `Östersnäsv.` -> `ostersnasvagen`, `Centrumv.` -> `centrumvagen`, `...gr.` -> `...grand`/`...granden`,
+/// `...pl.` -> `...platsen`/`...plan`), gated to Swedish shards (`langs & SV != 0`) and called only when
+/// `w` is not itself an exact dictionary word so existing shards work without rebuilding.
+pub fn sv_street_suffix_alts(w: &str, langs: u64) -> Vec<String> {
+    if langs & SV == 0 || w.len() < 4 || !w.is_ascii() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if w.ends_with("gr") && w.len() >= 5 {
+        out.push(format!("{w}and"));
+        out.push(format!("{w}anden"));
+    } else if w.ends_with("pl") && w.len() >= 5 {
+        out.push(format!("{w}atsen"));
+        out.push(format!("{w}an"));
+    } else if w.ends_with('g') {
+        out.push(format!("{w}atan"));
+    } else if w.ends_with('v') {
+        out.push(format!("{w}agen"));
+    }
+    out
+}
+
+/// Full folded state/province names for standard postal abbreviations in US, AU, CA, and BR.
+/// Matched against `adm.state` at query time so addresses using 2-3 letter postal codes (`CA`,
+/// `NSW`, `QLD`, `ON`, `SP`) match OSM streets whose admin boundaries store full state names
+/// (`California`, `New South Wales`, `Queensland`, `Ontario`, `São Paulo`) without rebuilding shards.
+pub fn state_abbr_names(cc: &str, abbr: &str) -> Option<&'static [&'static str]> {
+    match cc {
+        "us" => match abbr {
+            "al" => Some(&["alabama"]),
+            "ak" => Some(&["alaska"]),
+            "az" => Some(&["arizona"]),
+            "ar" => Some(&["arkansas"]),
+            "ca" => Some(&["california"]),
+            "co" => Some(&["colorado"]),
+            "ct" => Some(&["connecticut"]),
+            "dc" => Some(&["district of columbia"]),
+            "de" => Some(&["delaware"]),
+            "fl" => Some(&["florida"]),
+            "ga" => Some(&["georgia"]),
+            "hi" => Some(&["hawaii"]),
+            "id" => Some(&["idaho"]),
+            "il" => Some(&["illinois"]),
+            "in" => Some(&["indiana"]),
+            "ia" => Some(&["iowa"]),
+            "ks" => Some(&["kansas"]),
+            "ky" => Some(&["kentucky"]),
+            "la" => Some(&["louisiana"]),
+            "me" => Some(&["maine"]),
+            "md" => Some(&["maryland"]),
+            "ma" => Some(&["massachusetts"]),
+            "mi" => Some(&["michigan"]),
+            "mn" => Some(&["minnesota"]),
+            "ms" => Some(&["mississippi"]),
+            "mo" => Some(&["missouri"]),
+            "mt" => Some(&["montana"]),
+            "ne" => Some(&["nebraska"]),
+            "nv" => Some(&["nevada"]),
+            "nh" => Some(&["new hampshire"]),
+            "nj" => Some(&["new jersey"]),
+            "nm" => Some(&["new mexico"]),
+            "ny" => Some(&["new york"]),
+            "nc" => Some(&["north carolina"]),
+            "nd" => Some(&["north dakota"]),
+            "oh" => Some(&["ohio"]),
+            "ok" => Some(&["oklahoma"]),
+            "or" => Some(&["oregon"]),
+            "pa" => Some(&["pennsylvania"]),
+            "pr" => Some(&["puerto rico"]),
+            "ri" => Some(&["rhode island"]),
+            "sc" => Some(&["south carolina"]),
+            "sd" => Some(&["south dakota"]),
+            "tn" => Some(&["tennessee"]),
+            "tx" => Some(&["texas"]),
+            "ut" => Some(&["utah"]),
+            "vt" => Some(&["vermont"]),
+            "va" => Some(&["virginia"]),
+            "wa" => Some(&["washington"]),
+            "wv" => Some(&["west virginia"]),
+            "wi" => Some(&["wisconsin"]),
+            "wy" => Some(&["wyoming"]),
+            _ => None,
+        },
+        "au" => match abbr {
+            "nsw" => Some(&["new south wales"]),
+            "vic" => Some(&["victoria"]),
+            "qld" => Some(&["queensland"]),
+            "wa" => Some(&["western australia"]),
+            "sa" => Some(&["south australia"]),
+            "tas" => Some(&["tasmania"]),
+            "act" => Some(&["australian capital territory"]),
+            "nt" => Some(&["northern territory"]),
+            _ => None,
+        },
+        "ca" => match abbr {
+            "ab" => Some(&["alberta"]),
+            "bc" => Some(&["british columbia", "colombie britannique"]),
+            "mb" => Some(&["manitoba"]),
+            "nb" => Some(&["new brunswick", "nouveau brunswick"]),
+            "nl" => Some(&["newfoundland and labrador", "terre neuve et labrador"]),
+            "ns" => Some(&["nova scotia", "nouvelle ecosse"]),
+            "nt" => Some(&["northwest territories", "territoires du nord ouest"]),
+            "nu" => Some(&["nunavut"]),
+            "on" => Some(&["ontario"]),
+            "pe" => Some(&["prince edward island", "ile du prince edouard"]),
+            "qc" => Some(&["quebec"]),
+            "sk" => Some(&["saskatchewan"]),
+            "yt" => Some(&["yukon"]),
+            _ => None,
+        },
+        "br" => match abbr {
+            "ac" => Some(&["acre"]),
+            "al" => Some(&["alagoas"]),
+            "ap" => Some(&["amapa"]),
+            "am" => Some(&["amazonas"]),
+            "ba" => Some(&["bahia"]),
+            "ce" => Some(&["ceara"]),
+            "df" => Some(&["distrito federal"]),
+            "es" => Some(&["espirito santo"]),
+            "go" => Some(&["goias"]),
+            "ma" => Some(&["maranhao"]),
+            "mt" => Some(&["mato grosso"]),
+            "ms" => Some(&["mato grosso do sul"]),
+            "mg" => Some(&["minas gerais"]),
+            "pa" => Some(&["para"]),
+            "pb" => Some(&["paraiba"]),
+            "pr" => Some(&["parana"]),
+            "pe" => Some(&["pernambuco"]),
+            "pi" => Some(&["piaui"]),
+            "rj" => Some(&["rio de janeiro"]),
+            "rn" => Some(&["rio grande do norte"]),
+            "rs" => Some(&["rio grande do sul"]),
+            "ro" => Some(&["rondonia"]),
+            "rr" => Some(&["roraima"]),
+            "sc" => Some(&["santa catarina"]),
+            "sp" => Some(&["sao paulo"]),
+            "se" => Some(&["sergipe"]),
+            "to" => Some(&["tocantins"]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn state_abbr_matches(cc: &str, abbr: &str, state_name: &str) -> bool {
+    let Some(targets) = state_abbr_names(cc, abbr) else {
+        return false;
+    };
+    if state_name.is_ascii() && !state_name.contains('-') {
+        targets.iter().any(|&t| state_name.eq_ignore_ascii_case(t))
+    } else {
+        let folded = fold(state_name);
+        targets.iter().any(|&t| folded == t)
+    }
+}
+
 /// Whether `suf` after `<digits>-` is an ordinal suffix used in numbered street names (Lithuanian `3-ioji`,
 /// `3-oji`, `1-asis`, `3-iasis`; English `1-st`, `2-nd`, `3-rd`, `4-th`; French `1-er`, `2-eme`; Cyrillic
 /// `3-я`, `2-й`, `3-ая`, `2-ой`). Excludes nouns like Japanese `3-chome` and numeric ranges like `12-14`.
@@ -2717,6 +2992,88 @@ mod tests {
         assert_eq!(ordinal_alt("3rd", EN), None);
         assert_eq!(ordinal_alt("0", EN), None);
         assert_eq!(ordinal_alt("1000", EN), None);
+    }
+
+    #[test]
+    fn parses_zip4_units_sv_ru_and_au_unit_slash() {
+        // US ZIP+4 normalizes to 5-digit ZIP
+        let p = parse("16 N 7TH ST, MILES CITY, MT 59301-3110");
+        assert_eq!(p.nums, vec![("16".to_string(), 2), ("59301".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["n", "7th", "st", "miles", "city", "mt"]);
+
+        // Trailing ", Us" / ", GB" / ", AU" / ", NZ" stripped, while US states stay untouched
+        assert_eq!(strip_country_qualifier("2201 18th St S, Fargo, Nd, Us"), Some(("2201 18th St S, Fargo, Nd", "us")));
+        assert_eq!(strip_country_qualifier("10 Downing St, London, GB"), Some(("10 Downing St, London", "gb")));
+        assert_eq!(strip_country_qualifier("10 George St, Sydney, AU"), Some(("10 George St, Sydney", "au")));
+        assert_eq!(strip_country_qualifier("10 Queen St, Auckland, NZ"), Some(("10 Queen St, Auckland", "nz")));
+        assert_eq!(strip_country_qualifier("100 Main St, Sacramento, CA"), None);
+        assert_eq!(strip_country_qualifier("100 Main St, Newark, DE"), None);
+
+        // US/CA/SE/RU/BR suite & unit labels (digits, single letters, alphanumeric, #unit, dotted)
+        let p = parse("1809 Canton Rd, Ste 400, Marietta, GA 30066");
+        assert_eq!(p.nums, vec![("1809".to_string(), 4), ("30066".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["canton", "rd", "marietta", "ga"]);
+
+        let p = parse("1119 S Milliken Ave Ste G, Ontario, CA 91761");
+        assert_eq!(p.nums, vec![("1119".to_string(), 4), ("91761".to_string(), 5)]);
+        assert_eq!(words(&p.text, EN), vec!["s", "milliken", "ave", "ontario", "ca"]);
+
+        let p = parse("3810 Taschereau Blvd #29, Greenfield Park, QC J4V 2H9");
+        assert_eq!(p.nums, vec![("3810".to_string(), 4), ("j4v2h9".to_string(), 0)]);
+        assert_eq!(words(&p.text, EN | FR), vec!["taschereau", "blvd", "greenfield", "park", "qc"]);
+
+        // French "Ste Catherine" / "Ste Anne" must NOT be stripped as a suite label
+        let p = parse("5 Rue Ste Catherine, Bordeaux");
+        assert_eq!(p.nums, vec![("5".to_string(), 1)]);
+        assert_eq!(words(&p.text, FR), vec!["rue", "ste", "catherine", "bordeaux"]);
+        let p = parse("5 Rue Ste Anne, Paris");
+        assert_eq!(words(&p.text, FR), vec!["rue", "ste", "anne", "paris"]);
+
+        // Spaced European country-prefixed postcodes (SE/S/CZ/SK) and Swedish Lgh
+        let p = parse_for("Tegelformsgatan 10, S-431 36 Mölndal, Sweden", PostcodeMode::Spaced5);
+        assert_eq!(p.nums, vec![("10".to_string(), 2), ("43136".to_string(), 5)]);
+        assert_eq!(words(&p.text, SV), vec!["tegelformsgatan", "molndal", "sweden"]);
+
+        let p = parse_for("Nedre Vagen 100 SE-975 92, Lulea", PostcodeMode::Spaced5);
+        assert_eq!(p.nums, vec![("100".to_string(), 3), ("97592".to_string(), 5)]);
+        assert_eq!(words(&p.text, SV), vec!["nedre", "vagen", "lulea"]);
+
+        let p = parse_for("Lerbrannarg 5 A Lgh 1302, Gothenburg, 43148", PostcodeMode::Spaced5);
+        assert_eq!(p.nums, vec![("5a".to_string(), 1), ("43148".to_string(), 5)]);
+        assert_eq!(words(&p.text, SV), vec!["lerbrannarg", "gothenburg"]);
+
+        assert_eq!(sv_street_suffix_alts("gotabergsg", SV), vec!["gotabergsgatan"]);
+        assert_eq!(sv_street_suffix_alts("ostersnasv", SV), vec!["ostersnasvagen"]);
+        assert!(sv_street_suffix_alts("gotabergsg", DE).is_empty());
+
+        // Postal state/province abbreviations (US, AU, CA, BR)
+        assert!(state_abbr_matches("us", "ca", "California"));
+        assert!(state_abbr_matches("us", "nd", "North Dakota"));
+        assert!(state_abbr_matches("us", "dc", "District of Columbia"));
+        assert!(!state_abbr_matches("us", "nc", "South Carolina"));
+        assert!(state_abbr_matches("au", "nsw", "New South Wales"));
+        assert!(state_abbr_matches("au", "qld", "Queensland"));
+        assert!(state_abbr_matches("ca", "qc", "Québec"));
+        assert!(state_abbr_matches("ca", "pe", "Île-du-Prince-Édouard"));
+        assert!(state_abbr_matches("br", "sp", "São Paulo"));
+        assert!(!state_abbr_matches("de", "ca", "California"));
+
+        // Russian г. city prefix, д. house prefix, оф./пом./стр. units
+        let p = parse("г. Пермь, ул. Ленина, д. 59");
+        assert_eq!(p.nums, vec![("59".to_string(), 2)]);
+        assert_eq!(words(&p.text, RU), vec!["пермь", "улица", "ленина"]);
+
+        let p = parse("Руставели ул., 13А, оф.140, Санкт-Петербург, 195253");
+        assert_eq!(p.nums, vec![("13а".to_string(), 2), ("195253".to_string(), 6)]);
+        assert_eq!(words(&p.text, RU), vec!["руставели", "улица", "санкт", "петербург"]);
+
+        // Australian/NZ unit/housenumber slash stripping (gated to PostcodeMode::UnitSlash)
+        let p = parse_for("3/246 Swanston St, Melbourne, VIC 3000", PostcodeMode::UnitSlash);
+        assert_eq!(p.nums, vec![("246".to_string(), 3), ("3000".to_string(), 4)]);
+        assert_eq!(words(&p.text, EN), vec!["swanston", "st", "melbourne", "vic"]);
+        // On non-AU/NZ shards, 3/246 remains untouched
+        let p_de = parse_for("Hauptstraße 3/246, Wien", PostcodeMode::Default);
+        assert_eq!(p_de.nums, vec![("3246".to_string(), 1)]);
     }
     #[test]
     fn folds() {

@@ -2364,11 +2364,19 @@ fn postcode_country(q: &str) -> Option<&'static str> {
             if let Some((cc, _)) = crate::text::strip_postal_country_prefix(t) {
                 return Some(cc);
             }
+            if crate::text::us_zip4(t).is_some() {
+                return Some("us");
+            }
             if tb.len() == 9 && tb[5] == b'-' && tb[..5].iter().all(u8::is_ascii_digit) && tb[6..].iter().all(u8::is_ascii_digit) {
                 return Some("br");
             }
             if tb.len() == 8 && tb[4] == b'-' && tb[..4].iter().all(u8::is_ascii_digit) && tb[5..].iter().all(u8::is_ascii_digit) {
                 return Some("pt");
+            }
+            if let Some(p) = prev {
+                if let Some((cc, _)) = crate::text::strip_spaced_postal_country_prefix(p, Some(t)) {
+                    return Some(cc);
+                }
             }
             if (5..=7).contains(&tb.len()) && tb.iter().all(u8::is_ascii_alphanumeric) {
                 let mut buf = [0u8; 7];
