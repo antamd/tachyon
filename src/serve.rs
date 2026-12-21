@@ -1022,10 +1022,14 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             }
         }
         "/status" | "/status/" => {
-            // as Photon answers it: whether it is up, and the date of its data
+            // as Photon answers it: whether it is up, the date of its data, and the running Tachyon version
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
             let date = w.shards.iter().map(|s| s.meta.data_date.as_str()).max().unwrap_or("").to_string();
-            answer(200, "application/json", serde_json::json!({ "status": "Ok", "import_date": date }).to_string())
+            answer(
+                200,
+                "application/json",
+                serde_json::json!({ "status": "Ok", "import_date": date, "version": env!("CARGO_PKG_VERSION") }).to_string(),
+            )
         }
         "/health" => {
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1040,7 +1044,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 .collect();
             let ready = sh.warm_done.load(Relaxed);
             let body = serde_json::json!({
-                "ok": true, "ready": ready, "warmedBytes": st.warmed.load(Relaxed), "uptime": sh.started.elapsed().as_secs(),
+                "ok": true, "ready": ready, "version": env!("CARGO_PKG_VERSION"), "warmedBytes": st.warmed.load(Relaxed), "uptime": sh.started.elapsed().as_secs(),
                 "index": { "source": w.source, "entries": w.entries(), "numbers": w.house_numbers(), "bytes": w.bytes(), "loadedSecondsAgo": age, "shards": shards },
                 "requests": st.requests.load(Relaxed), "answered": st.answered.load(Relaxed), "empty": st.empty.load(Relaxed),
                 "bad": st.bad.load(Relaxed), "errors": st.errors.load(Relaxed), "reloads": st.reloads.load(Relaxed),
@@ -1056,6 +1060,10 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             let c = |m: &mut String, name: &str, help: &str, kind: &str, v: String| {
                 m.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}\n"));
             };
+            m.push_str(&format!(
+                "# HELP tachyon_build_info Build version of the running Tachyon binary.\n# TYPE tachyon_build_info gauge\ntachyon_build_info{{version=\"{}\"}} 1\n",
+                env!("CARGO_PKG_VERSION")
+            ));
             c(&mut m, "tachyon_requests_total", "Searches asked.", "counter", st.requests.load(Relaxed).to_string());
             c(&mut m, "tachyon_empty_total", "Searches answered with nothing found.", "counter", st.empty.load(Relaxed).to_string());
             c(&mut m, "tachyon_errors_total", "Searches that failed.", "counter", st.errors.load(Relaxed).to_string());

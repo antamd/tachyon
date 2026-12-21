@@ -19,6 +19,7 @@
 //!                 the same in an open loop: each line of the schedule is "microseconds<TAB>path[<TAB>session]"
 //!   tachyon info  --data <dir or shard>                    what is in the shards and how large each part is
 //!   tachyon healthcheck [--addr 127.0.0.1:8789] [--path /health] [--timeout-ms 2000]  exit 0 when /health returns 200
+//!   tachyon --version | -V | version                        print the running Tachyon version
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -1175,8 +1176,11 @@ fn main() {
                 die(1, format!("healthcheck: {e}"));
             }
         }
+        "version" | "--version" | "-V" => {
+            println!("tachyon {}", env!("CARGO_PKG_VERSION"));
+        }
         _ => {
-            eprintln!("tachyon build | serve | query | reverse | batch | check | info | healthcheck   (see the README)");
+            eprintln!("tachyon build | serve | query | reverse | batch | check | info | healthcheck | version   (see the README)");
             std::process::exit(2);
         }
     }

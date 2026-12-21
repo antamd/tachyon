@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.18 (2026-12-21)
+
+Exposes the running Tachyon version on `/status`, `/health`, `/metrics`, and the CLI (`#78`, thanks @Danferno), and adds opt-in upfront download planning with global and per-shard progress bars + ETA for shard pulls (`#79`, thanks @Danferno and @heldchen). 100% compatible with existing `v3` and `v4` shards; no rebuild required.
+
+### Added
+- **Running version on HTTP diagnostic endpoints and CLI (`#78`, `src/serve.rs`, `src/main.rs`):** Added `"version"` (`CARGO_PKG_VERSION`) to `GET /status` (additive, 100% Photon-compatible) and `GET /health`, added `tachyon_build_info{version="..."} 1` to `GET /metrics`, and added `tachyon --version` / `-V` / `version`.
+- **Opt-in global and per-shard download progress bars with ETA (`#79`, `compose.yml`, `scripts/pull-shards.sh`):** Added `TACHYON_PROGRESS=1` in `compose.yml` (off by default so Ansible and automated runs keep clean logs) and `--progress` / `--no-progress` (plus automatic non-TTY quiet mode) in `scripts/pull-shards.sh`. When enabled, both fetch OCI manifests up front, skip unchanged local files and duplicate shared layers (`ATTRIBUTION.txt`), print the total download plan, and emit combined global and per-country progress bars with ETA while preserving strict SHA-256 verification, filename validation, atomic `0644` swaps, and temp-file cleanup.
+
 ## 0.2.17 (2026-12-19)
 
 Fixes deletion typos in street names and canonicalized street types reported on the French shard (`1 place du capitol toulouse`, `12 rue de la republic marseille`, `12 rue de la republic marseile`, `20 place belcour lyon`, `16 boulvard jean jaurès nice`, `rue sainte catrine bordeaux`, `#76`, thanks @cslimani), and splits the weekly `Prebuilt Shards` workflow into 4 parallel matrix slices with `--jobs 1` so all 39 open-licensed national and Overture Maps registers fit comfortably within standard GitHub Actions runner memory. 100% compatible with existing `v3` and `v4` shards; all search fixes take effect immediately without rebuilding.

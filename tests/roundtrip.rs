@@ -3599,6 +3599,34 @@ fn http_server_hardening_rejects_smuggling_oversized_and_malformed_requests() {
     let v_norm2: serde_json::Value = serde_json::from_str(body_of(&r_norm2)).unwrap();
     assert!(v_norm2["features"][0]["properties"].get("debug").is_none());
 
+    // 8. /status, /status/, /health, /metrics, and --version report the running Tachyon version (#78)
+    for path in ["/status", "/status/"] {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let r_status = send_raw(req.as_bytes());
+        assert!(r_status.starts_with("HTTP/1.1 200"), "expected 200 for {path}, got: {r_status}");
+        let v_status: serde_json::Value = serde_json::from_str(body_of(&r_status)).unwrap();
+        assert_eq!(v_status["status"], "Ok");
+        assert!(v_status["import_date"].is_string());
+        assert_eq!(v_status["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    let r_health = send_raw(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(r_health.starts_with("HTTP/1.1 200"));
+    let v_health: serde_json::Value = serde_json::from_str(body_of(&r_health)).unwrap();
+    assert_eq!(v_health["version"], env!("CARGO_PKG_VERSION"));
+
+    let r_metrics = send_raw(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert!(r_metrics.starts_with("HTTP/1.1 200"));
+    let expected_metric = format!("tachyon_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
+    assert!(body_of(&r_metrics).contains(&expected_metric), "missing build info metric in /metrics");
+
+    for flag in ["--version", "-V", "version"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_tachyon")).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} exited with {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), format!("tachyon {}", env!("CARGO_PKG_VERSION")));
+    }
+
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,8 +1,9 @@
 # Quick-start Tachyon with prebuilt weekly shards from GHCR (no local build required).
 #
 # Usage:
-#   docker compose up                            # Austria (at) by default
-#   TACHYON_SHARDS="at de ch" docker compose up  # country shards hold streets & house numbers; "world" holds cities/landmarks only
+#   docker compose up                                             # Austria (at) by default
+#   TACHYON_SHARDS="at de ch" docker compose up                   # country shards hold streets & house numbers; "world" holds cities/landmarks only
+#   TACHYON_SHARDS="at de ch" TACHYON_PROGRESS=1 docker compose up  # opt-in global + per-shard download progress bars with ETA
 #
 # Query:
 #   curl 'http://127.0.0.1:8789/api?q=stephansp&lat=48.21&lon=16.37&limit=1'
@@ -16,54 +17,265 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       TACHYON_SHARDS: "${TACHYON_SHARDS:-at}"
+      TACHYON_PROGRESS: "${TACHYON_PROGRESS:-0}"
     volumes:
       - tachyon-shards:/data
     entrypoint: ["/bin/sh", "-euf", "-c"]
     command:
       - |
         REPO="marselnenaj/tachyon/shards"
-        TOKEN=$$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "https://ghcr.io/token?service=ghcr.io&scope=repository:$${REPO}:pull" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-        [ -n "$$TOKEN" ]
+        PROGRESS=0
+        case "$$(printf '%s' "$${TACHYON_PROGRESS:-0}" | tr '[:upper:]' '[:lower:]')" in
+          1|true|yes) PROGRESS=1 ;;
+        esac
+
+        registryCurl() {
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$$@"
+        }
+
+        parseLayers() {
+          awk '
+            { buf = buf " " $$0 }
+            END {
+              if (!match(buf, /"layers"[[:space:]]*:[[:space:]]*\[/)) exit
+              s = substr(buf, RSTART + RLENGTH)
+              n = length(s)
+              in_str = 0; esc = 0; depth = 0; start = 0
+              for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (in_str) {
+                  if (esc) { esc = 0 }
+                  else if (c == "\\") { esc = 1 }
+                  else if (c == "\"") { in_str = 0 }
+                } else {
+                  if (c == "\"") { in_str = 1 }
+                  else if (c == "]" && depth == 0) { break }
+                  else if (c == "{") { depth++; if (depth == 1) start = i }
+                  else if (c == "}") {
+                    depth--
+                    if (depth == 0 && start > 0) {
+                      obj = substr(s, start, i - start + 1)
+                      start = 0
+                      d = ""; sz = ""; t = ""
+                      if (match(obj, /"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]+"/)) {
+                        d = substr(obj, RSTART, RLENGTH)
+                        sub(/^.*"sha256:/, "", d); sub(/"$$/, "", d)
+                      }
+                      if (match(obj, /"size"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                        sz = substr(obj, RSTART, RLENGTH)
+                        sub(/^.*"size"[[:space:]]*:[[:space:]]*/, "", sz)
+                      }
+                      if (match(obj, /"org\.opencontainers\.image\.title"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+                        t = substr(obj, RSTART, RLENGTH)
+                        sub(/^.*"org\.opencontainers\.image\.title"[[:space:]]*:[[:space:]]*"/, "", t)
+                        sub(/"$$/, "", t)
+                      }
+                      if (d != "" && sz != "" && t != "") print d, sz, t
+                    }
+                  }
+                }
+              }
+            }
+          '
+        }
+
+        planDir=$$(mktemp -d)
+        part=""
+        downloadPid=""
+        trap 'if [ -n "$${downloadPid:-}" ]; then kill "$$downloadPid" 2>/dev/null || true; fi; if [ -n "$${part:-}" ]; then rm -f "$$part"; fi; if [ -n "$${planDir:-}" ]; then rm -rf "$$planDir"; fi' EXIT INT TERM HUP
+        mkdir "$$planDir/digests"
+
+        countries=""
         for raw in $$TACHYON_SHARDS; do
           cc=$$(printf '%s' "$$raw" | tr '[:upper:]' '[:lower:]')
           case "$$cc" in
             world|index|[a-z][a-z]) ;;
             *) echo "Invalid shard: $$raw" >&2; exit 1 ;;
           esac
-          TAG="v4-$$cc"
-          if ! MANIFEST=$$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}" 2>/dev/null); then
-            TAG="v3-$$cc"
-            MANIFEST=$$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$${TAG}")
+          if [ -f "$$planDir/seen-$$cc" ]; then continue; fi
+          : > "$$planDir/seen-$$cc"
+          countries="$$countries $$cc"
+        done
+        [ -n "$$countries" ] || { echo "No shards specified in TACHYON_SHARDS" >&2; exit 1; }
+
+        TOKEN=$$(registryCurl "https://ghcr.io/token?service=ghcr.io&scope=repository:$${REPO}:pull" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        [ -n "$$TOKEN" ]
+
+        fetchManifest() {
+          registryCurl -H "Authorization: Bearer $${TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/$${REPO}/manifests/$$1"
+        }
+
+        validateLayer() {
+          d="$$1"; sz="$$2"; t="$$3"
+          case "$$d" in *[!0-9a-f]*) echo "Invalid digest: $$d" >&2; exit 1 ;; esac
+          [ "$${#d}" -eq 64 ] || { echo "Invalid digest length: $$d" >&2; exit 1; }
+          case "$$sz" in ""|*[!0-9]*) echo "Invalid layer size: $$sz" >&2; exit 1 ;; esac
+          case "$$t" in ""|*/*|*..*|.*|-*|*[!A-Za-z0-9._-]*) echo "Invalid filename: $$t" >&2; exit 1 ;; esac
+        }
+
+        downloadAndVerify() {
+          d="$$1"; t="$$2"; dest="/data/$$t"
+          part=$$(mktemp "$${dest}.part.XXXXXX")
+          registryCurl --retry 3 --retry-delay 5 -H "Authorization: Bearer $${TOKEN}" "https://ghcr.io/v2/$${REPO}/blobs/sha256:$${d}" -o "$$part"
+          if ! printf '%s  %s\n' "$$d" "$$part" | sha256sum -c >/dev/null; then
+            echo "Checksum verification failed for $$t" >&2
+            exit 1
           fi
-          LAYERS=$$(printf '%s' "$$MANIFEST" | tr -d '\n\r' | awk -F'"digest":"sha256:' '{
-            for (i = 2; i <= NF; i++) {
-              d = $$i; sub(/".*$$/, "", d)
-              t = $$i
-              if (index(t, "org.opencontainers.image.title")) {
-                sub(/^.*"org\.opencontainers\.image\.title"[[:space:]]*:[[:space:]]*"/, "", t)
-                sub(/".*$$/, "", t)
-                print d " " t
-              }
-            }
-          }')
+          chmod 644 "$$part"
+          mv -f "$$part" "$$dest"
+          part=""
+        }
+
+        if [ "$$PROGRESS" -eq 0 ]; then
+          for cc in $$countries; do
+            TAG="v4-$$cc"
+            if ! MANIFEST=$$(fetchManifest "$$TAG" 2>/dev/null); then
+              TAG="v3-$$cc"
+              MANIFEST=$$(fetchManifest "$$TAG")
+            fi
+            LAYERS=$$(printf '%s' "$$MANIFEST" | parseLayers)
+            [ -n "$$LAYERS" ] || { echo "No layers found for $$TAG" >&2; exit 1; }
+            printf '%s\n' "$$LAYERS" > "$$planDir/layers-$$cc"
+            while IFS=' ' read -r digest size title; do
+              validateLayer "$$digest" "$$size" "$$title"
+              digestFile="$$planDir/digests/$$title"
+              if [ -f "$$digestFile" ] && [ "$$(cat "$$digestFile")" = "$$digest" ]; then
+                continue
+              fi
+              dest="/data/$$title"
+              if [ -f "$$dest" ] && [ "$$(sha256sum "$$dest" | awk '{print $$1}')" = "$$digest" ]; then
+                echo "$$title: up to date"
+                printf '%s\n' "$$digest" > "$$digestFile"
+                continue
+              fi
+              echo "Downloading $$title ($$TAG)..."
+              downloadAndVerify "$$digest" "$$title"
+              printf '%s\n' "$$digest" > "$$digestFile"
+            done < "$$planDir/layers-$$cc"
+          done
+          exit 0
+        fi
+
+        plan="$$planDir/downloads"
+        : > "$$plan"
+        for cc in $$countries; do
+          TAG="v4-$$cc"
+          echo "Planning $$TAG..."
+          if ! MANIFEST=$$(fetchManifest "$$TAG" 2>/dev/null); then
+            TAG="v3-$$cc"
+            echo "Falling back to $$TAG..."
+            MANIFEST=$$(fetchManifest "$$TAG")
+          fi
+          LAYERS=$$(printf '%s' "$$MANIFEST" | parseLayers)
           [ -n "$$LAYERS" ] || { echo "No layers found for $$TAG" >&2; exit 1; }
-          printf '%s\n' "$$LAYERS" | while IFS=' ' read -r digest title; do
-            case "$$digest" in *[!0-9a-f]*) exit 1 ;; esac
-            [ "$${#digest}" -eq 64 ] || exit 1
-            case "$$title" in */*|*..*|.*|-*|*[!A-Za-z0-9._-]*) exit 1 ;; esac
+          printf '%s\n' "$$LAYERS" > "$$planDir/layers-$$cc"
+          while IFS=' ' read -r digest size title; do
+            validateLayer "$$digest" "$$size" "$$title"
+            digestFile="$$planDir/digests/$$title"
+            if [ -f "$$digestFile" ] && [ "$$(cat "$$digestFile")" = "$$digest" ]; then
+              continue
+            fi
             dest="/data/$$title"
             if [ -f "$$dest" ] && [ "$$(sha256sum "$$dest" | awk '{print $$1}')" = "$$digest" ]; then
               echo "$$title: up to date"
+              printf '%s\n' "$$digest" > "$$digestFile"
               continue
             fi
-            echo "Downloading $$title ($$TAG)..."
-            curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 5 -H "Authorization: Bearer $${TOKEN}" "https://ghcr.io/v2/$${REPO}/blobs/sha256:$${digest}" -o "$${dest}.part"
-            [ "$$(sha256sum "$${dest}.part" | awk '{print $$1}')" = "$$digest" ]
-            mv -f "$${dest}.part" "$$dest"
-          done
+            printf '%s %s %s %s\n' "$$cc" "$$digest" "$$size" "$$title" >> "$$plan"
+            printf '%s\n' "$$digest" > "$$digestFile"
+          done < "$$planDir/layers-$$cc"
         done
+
+        if [ ! -s "$$plan" ]; then
+          echo "All selected shards are up to date (0 bytes to download)."
+          exit 0
+        fi
+
+        totalBytes=$$(awk '{ total += $$3 } END { printf "%.0f", total }' "$$plan")
+        awk -v bytes="$$totalBytes" 'END {
+          if (bytes >= 1000000000) {
+            printf "Download plan: %.3f GB (%.0f bytes) across %d files.\n", bytes / 1000000000, bytes, NR
+          } else {
+            printf "Download plan: %.2f MB (%.0f bytes) across %d files.\n", bytes / 1000000, bytes, NR
+          }
+        }' "$$plan"
+        awk 'NR == FNR { totals[$$1] += $$3; next } {
+          printf "%s %.0f\n", $$0, totals[$$1]
+        }' "$$plan" "$$plan" > "$$planDir/withTotals"
+
+        showProgress() {
+          read -r now _ < /proc/uptime
+          awk -v total="$$totalBytes" -v base="$$completedBytes" -v cur="$$1" \
+            -v country="$$cc" -v countryTotal="$$countryBytes" -v countryBase="$$completedCountryBytes" \
+            -v file="$$title" -v started="$$started" -v now="$$now" '
+            function eta(remaining, rate,   seconds) {
+              if (remaining <= 0) return "00:00:00"
+              if (rate <= 0) return "--:--:--"
+              seconds = int(remaining / rate) + 1
+              return sprintf("%02d:%02d:%02d", int(seconds / 3600), int(seconds / 60) % 60, seconds % 60)
+            }
+            function bar(label, done, lim, rate,   percent, filled) {
+              if (done > lim) done = lim
+              percent = lim > 0 ? int(100 * done / lim) : 100
+              if (percent > 100) percent = 100
+              filled = int(percent / 5)
+              printf "%s [%s%s] %3d%% ETA %s", label, substr("####################", 1, filled),
+                substr("--------------------", 1, 20 - filled), percent, eta(lim - done, rate)
+            }
+            BEGIN {
+              done = base + cur
+              countryDone = countryBase + cur
+              elapsed = now - started
+              rate = elapsed > 0 ? done / elapsed : 0
+              bar("Total", done, total, rate)
+              printf " | "
+              bar(toupper(country), countryDone, countryTotal, rate)
+              printf "  %s\n", file
+            }'
+        }
+
+        completedBytes="0"
+        completedCountryBytes="0"
+        previousCountry=""
+        read -r started _ < /proc/uptime
+        while IFS=' ' read -r cc digest size title countryBytes; do
+          if [ "$$cc" != "$$previousCountry" ]; then
+            completedCountryBytes="0"
+            previousCountry="$$cc"
+          fi
+          dest="/data/$$title"
+          part=$$(mktemp "$${dest}.part.XXXXXX")
+          showProgress 0
+          registryCurl --retry 3 --retry-delay 5 -H "Authorization: Bearer $${TOKEN}" "https://ghcr.io/v2/$${REPO}/blobs/sha256:$${digest}" -o "$$part" &
+          downloadPid=$$!
+          ticks=0
+          while kill -0 "$$downloadPid" 2>/dev/null; do
+            sleep 1
+            ticks=$$((ticks + 1))
+            if [ "$$((ticks % 5))" -eq 0 ] && kill -0 "$$downloadPid" 2>/dev/null && [ -f "$$part" ]; then
+              received=$$(stat -c %s "$$part" 2>/dev/null || echo 0)
+              if awk -v r="$$received" -v s="$$size" 'BEGIN { exit !(r < s) }'; then
+                showProgress "$$received"
+              fi
+            fi
+          done
+          wait "$$downloadPid"
+          downloadPid=""
+          if ! printf '%s  %s\n' "$$digest" "$$part" | sha256sum -c >/dev/null; then
+            echo "Checksum verification failed for $$title" >&2
+            exit 1
+          fi
+          chmod 644 "$$part"
+          mv -f "$$part" "$$dest"
+          part=""
+          showProgress "$$size"
+          completedBytes=$$(awk -v a="$$completedBytes" -v b="$$size" 'BEGIN { printf "%.0f", a + b }')
+          completedCountryBytes=$$(awk -v a="$$completedCountryBytes" -v b="$$size" 'BEGIN { printf "%.0f", a + b }')
+        done < "$$planDir/withTotals"
 
   tachyon:
     image: ghcr.io/marselnenaj/tachyon:latest

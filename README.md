@@ -37,7 +37,7 @@ curl -fsSLO https://raw.githubusercontent.com/marselnenaj/tachyon/main/compose.y
 TACHYON_SHARDS="at de ch" docker compose up
 ```
 
-That pulls the requested prebuilt shards (verified by SHA-256), starts Tachyon on `http://127.0.0.1:8789`, and skips unchanged shards on restarts. Pass any space-separated 2-letter ISO country codes (add `world` for multi-country global city routing).
+That pulls the requested prebuilt shards (verified by SHA-256), starts Tachyon on `http://127.0.0.1:8789`, and skips unchanged shards on restarts. Pass any space-separated 2-letter ISO country codes (add `world` for multi-country global city routing), and set `TACHYON_PROGRESS=1` to opt into global and per-shard download progress bars with ETA.
 
 ### Option 2: Single binary + prebuilt shards (no Docker, no Rust)
 
@@ -49,7 +49,7 @@ brew install marselnenaj/tap/tachyon
 # or:
 curl -fsSL https://raw.githubusercontent.com/marselnenaj/tachyon/main/scripts/install.sh | sh
 
-# Pull one or more prebuilt shards (uses curl only, verifies OCI SHA-256)
+# Pull one or more prebuilt shards (uses curl only, verifies OCI SHA-256; add --progress for global ETA or --no-progress for CI/Ansible)
 curl -fsSL https://raw.githubusercontent.com/marselnenaj/tachyon/main/scripts/pull-shards.sh | sh -s -- at
 
 # Start the HTTP server (drop-in Photon API)
@@ -178,9 +178,9 @@ Point any existing Photon client at Tachyon without changing request or response
 | `GET /reverse` | `lon`, `lat`, `limit`, `radius` (km, default `1.0`, clamped `0.01`-`5.0`), `lang`, `accept-language`, `osm_tag`, `layer` (including `layer=address` for house numbers only, default `limit=50`, max `500`), `format=geojson\|jsonv2\|json`, `addressdetails=0\|1` | Nearest house, POI, street or place in Photon GeoJSON (default) or Nominatim JSONv2 (`format=jsonv2`). |
 | `GET /structured` | `street`, `housenumber`, `postcode`/`postalcode`, `city`, `district`, `county`, `state`, `countrycode`/`countrycodes`, `lat`, `lon`, `limit`, `lang`, `osm_tag`, `layer`, `interpolate=1`, `match=1`, `debug=1` | Structured address lookup in Photon GeoJSON. |
 | `POST /batch` | JSON array (up to 100 items, max 64 KB body) of `{q, lon, lat, zoom, limit, lang, bbox, layer, osm_tag, interpolate}` or `{reverse: true, lon, lat, radius, limit, lang}` | JSON array of Photon GeoJSON FeatureCollections in request order. |
-| `GET /status` | none | Service status and newest shard `import_date`. |
-| `GET /health` | none | `503` while hot sections warm, `200` once ready, with shard list and recent latency percentiles. |
-| `GET /metrics` | none | Prometheus counters and histograms (`tachyon_requests_total`, per-stage CPU seconds, shed counts, shard hits). Keep internal behind your reverse proxy. |
+| `GET /status` | none | Service status, newest shard `import_date`, and running Tachyon `version`. |
+| `GET /health` | none | `503` while hot sections warm, `200` once ready, with `version`, shard list, and recent latency percentiles. |
+| `GET /metrics` | none | Prometheus counters, build info (`tachyon_build_info`), and histograms (`tachyon_requests_total`, per-stage CPU seconds, shed counts, shard hits). Keep internal behind your reverse proxy. |
 
 ### Server flags (`tachyon serve`)
 
