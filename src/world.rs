@@ -2098,6 +2098,38 @@ fn push_str_json(out: &mut String, v: &str) {
     serde_json::to_writer(unsafe { out.as_mut_vec() }, v).expect("a string");
 }
 
+/// Validates `[west, south, east, north]`: finite, within geographic bounds, `west <= east`, and `south <= north`.
+pub fn validate_bbox(b: [f64; 4]) -> Result<[f64; 4], &'static str> {
+    if !b.iter().all(|v| v.is_finite()) {
+        return Err("bbox must be four numbers: west,south,east,north");
+    }
+    if !(-180.0..=180.0).contains(&b[0])
+        || !(-90.0..=90.0).contains(&b[1])
+        || !(-180.0..=180.0).contains(&b[2])
+        || !(-90.0..=90.0).contains(&b[3])
+    {
+        return Err("bbox coordinates out of range");
+    }
+    if b[0] > b[2] || b[1] > b[3] {
+        return Err("bbox must have west <= east and south <= north");
+    }
+    Ok(b)
+}
+
+/// Parses `"west,south,east,north"` into a validated bounding box.
+pub fn parse_bbox(raw: &str) -> Result<[f64; 4], &'static str> {
+    let mut parts = raw.split(',');
+    let mut b = [0.0f64; 4];
+    for slot in &mut b {
+        let tok = parts.next().ok_or("bbox must be four numbers: west,south,east,north")?;
+        *slot = tok.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("bbox must be four numbers: west,south,east,north")?;
+    }
+    if parts.next().is_some() {
+        return Err("bbox must be four numbers: west,south,east,north");
+    }
+    validate_bbox(b)
+}
+
 /// Photon's filters: `osm_tag` (`key`, `key:value`, `:value`, each with `!` to leave out) and `layer`, and the
 /// country of a structured search. An answer is kept when it has one of the tags asked for (if any), none of the
 /// tags left out, one of the layers asked for (if any), and the country.

@@ -49,7 +49,7 @@ int tachyon_reload(TachyonWorld *world);
  *
  * Pass NAN for unused lon/lat/zoom, 0 for default limit (10), and NULL or "" for unused
  * lang, bbox ("minlon,minlat,maxlon,maxlat"), layer (comma-separated), or osm_tag (comma-separated).
- * Invalid UTF-8 in filter/bbox strings or malformed bbox strings fail closed and return an
+ * Invalid UTF-8 in lang/filter/bbox strings or malformed bbox strings fail closed and return an
  * empty FeatureCollection.
  *
  * @return Newly allocated UTF-8 JSON string (free with tachyon_string_free()), or NULL if
@@ -72,7 +72,7 @@ char *tachyon_search(
  * Reverse geocoding around (lon, lat) returning a Photon-compatible GeoJSON string.
  *
  * Pass 0 for default limit (5), NAN or <= 0 for default radius_km (1.0), and NULL or ""
- * for unused lang, layer, or osm_tag. Invalid UTF-8 in filter strings fails closed and
+ * for unused lang, layer, or osm_tag. Invalid UTF-8 in lang/filter strings fails closed and
  * returns an empty FeatureCollection.
  *
  * @return Newly allocated UTF-8 JSON string (free with tachyon_string_free()), or NULL if

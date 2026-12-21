@@ -484,19 +484,8 @@ fn bad_geo_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static
         _ => {}
     }
     if let Some(b) = get("bbox") {
-        let vals: Vec<f64> = b.split(',').filter_map(|v| v.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect();
-        if vals.len() != 4 || b.split(',').count() != 4 {
-            return Some("bbox must be four numbers: west,south,east,north");
-        }
-        if !(-180.0..=180.0).contains(&vals[0])
-            || !(-90.0..=90.0).contains(&vals[1])
-            || !(-180.0..=180.0).contains(&vals[2])
-            || !(-90.0..=90.0).contains(&vals[3])
-        {
-            return Some("bbox coordinates out of range");
-        }
-        if vals[0] > vals[2] || vals[1] > vals[3] {
-            return Some("bbox must have west <= east and south <= north");
+        if let Err(m) = crate::world::parse_bbox(b) {
+            return Some(m);
         }
     }
     None
@@ -708,15 +697,7 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
             out.push_str(r#"{"features":[],"type":"FeatureCollection"}"#);
             continue;
         }
-        let bbox = item.bbox.filter(|b| {
-            b.iter().all(|v| v.is_finite())
-                && (-180.0..=180.0).contains(&b[0])
-                && (-90.0..=90.0).contains(&b[1])
-                && (-180.0..=180.0).contains(&b[2])
-                && (-90.0..=90.0).contains(&b[3])
-                && b[0] <= b[2]
-                && b[1] <= b[3]
-        });
+        let bbox = item.bbox.and_then(|b| crate::world::validate_bbox(b).ok());
         let zoom = item.zoom.filter(|z| z.is_finite()).map(|z| z.clamp(0.0, 22.0));
         let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
         let (lon_opt, lat_opt) = match (lon, lat) {
@@ -800,10 +781,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             let f = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
             let mut lon = f("lon");
             let mut lat = f("lat");
-            let mut bbox = get("bbox")
-                .map(|b| b.split(',').filter_map(|v| v.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Vec<_>>())
-                .filter(|v| v.len() == 4)
-                .map(|v| [v[0], v[1], v[2], v[3]]);
+            let mut bbox = get("bbox").and_then(|b| crate::world::parse_bbox(b).ok());
             if is_nominatim {
                 if let Some(vb_raw) = get("viewbox") {
                     match parse_viewbox(vb_raw) {
@@ -944,21 +922,16 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                 }
             };
             let addressdetails = !matches!(get("addressdetails"), Some("0" | "false"));
-            if rev_format == "photon" {
-                if let Some(m) = bad_params(&get) {
-                    st.bad.fetch_add(1, Relaxed);
-                    return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
-                }
+            let param_err = if rev_format == "jsonv2" { bad_geo_params(&get) } else { bad_params(&get) };
+            if let Some(m) = param_err {
+                st.bad.fetch_add(1, Relaxed);
+                return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
             }
-            let f = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let f = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
             let (Some(lon), Some(lat)) = (f("lon"), f("lat")) else {
                 st.bad.fetch_add(1, Relaxed);
                 return answer(400, "application/json", r#"{"message":"missing lon or lat"}"#.into());
             };
-            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-                st.bad.fetch_add(1, Relaxed);
-                return answer(400, "application/json", r#"{"message":"lat must be in [-90, 90] and lon in [-180, 180]"}"#.into());
-            }
             let radius = f("radius").unwrap_or(1.0).clamp(0.01, 5.0);
             let all = |k: &str| ps.iter().filter(|(x, _)| x == k).take(MAX_FILTER_ITEMS).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
             let mut filter = Filter::parse(&all("osm_tag"), &all("layer"));
@@ -2169,5 +2142,55 @@ mod tests {
         let ps = params("q=Berlin&lon=1e10&lat=50");
         let get = |k: &str| ps.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
         assert!(bad_geo_params(&get).is_some());
+    }
+
+    #[test]
+    fn reverse_jsonv2_validates_geo_params_and_trims_whitespace() {
+        let dir = std::env::temp_dir().join(format!("tachyon-serve-rev-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = crate::build::Builder::new("at", crate::text::DE);
+        b.add(&crate::build::Place {
+            kind: crate::build::Kind::Place,
+            key: "place".into(),
+            value: "city".into(),
+            names: vec!["Wien".into()],
+            cc: "at".into(),
+            lon: 16.3725,
+            lat: 48.2083,
+            importance: 0.85,
+            osm_type: b'R',
+            osm_id: 109166,
+            ..Default::default()
+        });
+        b.finish(&dir.join("at.idx"), "2026-12-12").unwrap();
+        let world = World::open_keeping(&dir, None).unwrap();
+        let sh = Shared {
+            current: RwLock::new(Arc::new(world)),
+            stats: Stats::default(),
+            started: Instant::now(),
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            workers: 0,
+            queue_ms: 100,
+            warm_done: std::sync::atomic::AtomicBool::new(true),
+            warming_active: AtomicUsize::new(0),
+            io_faults: std::sync::atomic::AtomicBool::new(false),
+            batch_active: AtomicUsize::new(0),
+            cors_origin: String::new(),
+        };
+
+        let bad = handle(&sh, "/reverse?format=jsonv2&lat=abc&lon=16.3");
+        assert_eq!(bad.status, 400);
+        assert!(bad.body.contains("lat and lon must be numbers"), "unexpected body: {}", bad.body);
+
+        let oob = handle(&sh, "/reverse?format=jsonv2&lat=91&lon=16.3");
+        assert_eq!(oob.status, 400);
+        assert!(oob.body.contains("lat must be in [-90, 90]"), "unexpected body: {}", oob.body);
+
+        let ok = handle(&sh, "/reverse?format=jsonv2&lat=48.2083%20&lon=%2016.3725");
+        assert_eq!(ok.status, 200, "unexpected error: {}", ok.body);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

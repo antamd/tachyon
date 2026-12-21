@@ -72,28 +72,7 @@ fn open_dir_or_empty(path: &Path, memo_mb: usize, old: Option<&World>) -> Result
 }
 
 fn parse_bbox(raw: Option<&str>) -> Result<Option<[f64; 4]>, ()> {
-    let Some(b) = raw else { return Ok(None) };
-    let mut parts = b.split(',');
-    let mut v = [0.0f64; 4];
-    for slot in &mut v {
-        let Some(tok) = parts.next() else { return Err(()) };
-        let Ok(n) = tok.trim().parse::<f64>() else { return Err(()) };
-        if !n.is_finite() {
-            return Err(());
-        }
-        *slot = n;
-    }
-    if parts.next().is_some()
-        || !(-180.0..=180.0).contains(&v[0])
-        || !(-90.0..=90.0).contains(&v[1])
-        || !(-180.0..=180.0).contains(&v[2])
-        || !(-90.0..=90.0).contains(&v[3])
-        || v[0] > v[2]
-        || v[1] > v[3]
-    {
-        return Err(());
-    }
-    Ok(Some(v))
+    raw.map(|b| crate::world::parse_bbox(b).map_err(|_| ())).transpose()
 }
 
 fn parse_filter(layer: Option<&str>, osm_tag: Option<&str>) -> Option<Arc<Filter>> {
@@ -198,8 +177,8 @@ pub unsafe extern "C" fn tachyon_search(
             return empty_geojson();
         }
         // SAFETY: Caller guarantees non-null string arguments are valid NUL-terminated C strings.
-        let (Ok(layer_opt), Ok(tag_opt), Ok(bbox_raw)) =
-            (unsafe { cstr_opt(layer) }, unsafe { cstr_opt(osm_tag) }, unsafe { cstr_opt(bbox) })
+        let (Ok(layer_opt), Ok(tag_opt), Ok(bbox_raw), Ok(lang_opt)) =
+            (unsafe { cstr_opt(layer) }, unsafe { cstr_opt(osm_tag) }, unsafe { cstr_opt(bbox) }, unsafe { cstr_opt(lang) })
         else {
             return empty_geojson();
         };
@@ -236,8 +215,7 @@ pub unsafe extern "C" fn tachyon_search(
             hits.retain(|h| w.keeps(flt, h));
             hits.truncate(lim);
         }
-        // SAFETY: Caller guarantees `lang` is NULL or a valid NUL-terminated C string.
-        let lang_str = unsafe { cstr_opt(lang) }.ok().flatten().unwrap_or("");
+        let lang_str = lang_opt.unwrap_or("");
         to_cstring(w.photon_json(&hits, lang_str))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -277,13 +255,14 @@ pub unsafe extern "C" fn tachyon_reverse(
         let lim = if limit == 0 { 5 } else { (limit as usize).clamp(1, 50) };
         let rad = if radius_km.is_finite() && radius_km > 0.0 { radius_km.clamp(0.001, 50.0) } else { 1.0 };
         // SAFETY: Caller guarantees non-null string arguments are valid NUL-terminated C strings.
-        let (Ok(layer_opt), Ok(tag_opt)) = (unsafe { cstr_opt(layer) }, unsafe { cstr_opt(osm_tag) }) else {
+        let (Ok(layer_opt), Ok(tag_opt), Ok(lang_opt)) =
+            (unsafe { cstr_opt(layer) }, unsafe { cstr_opt(osm_tag) }, unsafe { cstr_opt(lang) })
+        else {
             return empty_geojson();
         };
         let filter = parse_filter(layer_opt, tag_opt);
         let hits = w.reverse_filtered(lon, lat, lim, rad, filter.as_deref());
-        // SAFETY: Caller guarantees `lang` is NULL or a valid NUL-terminated C string.
-        let lang_str = unsafe { cstr_opt(lang) }.ok().flatten().unwrap_or("");
+        let lang_str = lang_opt.unwrap_or("");
         to_cstring(w.photon_json(&hits, lang_str))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -498,19 +477,24 @@ mod tests {
             take_string(unsafe { tachyon_reverse(w, 16.3726, 48.2086, 3, 0.5, lang_en.as_ptr(), std::ptr::null(), std::ptr::null()) });
         assert!(rev.contains("Stephansplatz"), "expected Stephansplatz in {rev}");
 
-        // Fail-closed on invalid UTF-8 filter/bbox and malformed bbox
+        // Fail-closed on invalid UTF-8 lang/filter/bbox and malformed bbox
         let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
         let bad_bbox = CString::new("1,garbage,2,3,4").unwrap();
-        for (bb, ly) in [
-            (bad_utf8.as_ptr() as *const c_char, std::ptr::null()),
-            (bad_bbox.as_ptr(), std::ptr::null()),
-            (std::ptr::null(), bad_utf8.as_ptr() as *const c_char),
+        for (lg, bb, ly) in [
+            (bad_utf8.as_ptr() as *const c_char, std::ptr::null(), std::ptr::null()),
+            (std::ptr::null(), bad_utf8.as_ptr() as *const c_char, std::ptr::null()),
+            (std::ptr::null(), bad_bbox.as_ptr(), std::ptr::null()),
+            (std::ptr::null(), std::ptr::null(), bad_utf8.as_ptr() as *const c_char),
         ] {
             let r = take_string(unsafe {
-                tachyon_search(w, q_hnr.as_ptr(), f64::NAN, f64::NAN, f64::NAN, 5, std::ptr::null(), bb, ly, std::ptr::null())
+                tachyon_search(w, q_hnr.as_ptr(), f64::NAN, f64::NAN, f64::NAN, 5, lg, bb, ly, std::ptr::null())
             });
             assert_eq!(r, r#"{"features":[],"type":"FeatureCollection"}"#);
         }
+        let r_rev = take_string(unsafe {
+            tachyon_reverse(w, 16.3726, 48.2086, 3, 0.5, bad_utf8.as_ptr() as *const c_char, std::ptr::null(), std::ptr::null())
+        });
+        assert_eq!(r_rev, r#"{"features":[],"type":"FeatureCollection"}"#);
 
         unsafe { tachyon_close(w) };
         let _ = std::fs::remove_dir_all(&dir);
