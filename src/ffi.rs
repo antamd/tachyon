@@ -486,9 +486,8 @@ mod tests {
             (std::ptr::null(), bad_bbox.as_ptr(), std::ptr::null()),
             (std::ptr::null(), std::ptr::null(), bad_utf8.as_ptr() as *const c_char),
         ] {
-            let r = take_string(unsafe {
-                tachyon_search(w, q_hnr.as_ptr(), f64::NAN, f64::NAN, f64::NAN, 5, lg, bb, ly, std::ptr::null())
-            });
+            let r =
+                take_string(unsafe { tachyon_search(w, q_hnr.as_ptr(), f64::NAN, f64::NAN, f64::NAN, 5, lg, bb, ly, std::ptr::null()) });
             assert_eq!(r, r#"{"features":[],"type":"FeatureCollection"}"#);
         }
         let r_rev = take_string(unsafe {
