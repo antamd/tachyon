@@ -421,7 +421,10 @@ for d in (items[0].get("distributions") or []) if items else []:
     echo "Error: invalid download URL for the Slovak register" >&2
     return 1
   fi
-  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 900 -- "$url" | gzip -1 > "$OUT/sk.csv.gz.tmp"
+  if ! curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 900 -- "$url" | gzip -1 > "$OUT/sk.csv.gz.tmp"; then
+    rm -f "$OUT/sk.csv.gz.tmp"
+    return 1
+  fi
   local header
   header=$(gzip -dc "$OUT/sk.csv.gz.tmp" 2>/dev/null | head -n 1 || true)
   if [[ "$header" != *"SUPISNE_CISLO;ORIENTACNE_CISLO_CELE"* ]]; then

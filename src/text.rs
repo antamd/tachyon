@@ -850,6 +850,10 @@ pub struct Parsed {
     pub nums: Vec<(String, usize)>,
     /// byte offset in `text` where the first `,` segment ended, when the query contained a comma
     pub comma_at: Option<usize>,
+    /// true when a two-token leading bare number + street-kind query (`"100 avenue"`, `"52 st"`) was kept in
+    /// `text` as a potential English numbered street, leaving it ambiguous with `<housenumber> <street_type>`
+    /// during live autocomplete (#80)
+    pub ambiguous_leading_num: bool,
 }
 
 const KANJI_DIGITS: &str = "〇一二三四五六七八九";
@@ -1757,6 +1761,9 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                             || prev_dir
                             || next.is_some_and(|n| n.eq_ignore_ascii_case("street")));
                     if (is_kind_next && preceded_by_hn) || street_first || is_grid_street {
+                        if idx == 0 && !preceded_by_hn && !prev_dir && next2.is_none() {
+                            out.ambiguous_leading_num = true;
+                        }
                         out.text.push_str(ntok);
                         out.text.push(' ');
                         seg_has_text = true;
@@ -2867,6 +2874,9 @@ pub fn space_after_ordinal(s: &str) -> String {
 }
 
 fn has_ordinal_without_space(s: &str) -> bool {
+    if !s.as_bytes().contains(&b'.') {
+        return false;
+    }
     let mut prev_digit = false;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

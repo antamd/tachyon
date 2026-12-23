@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.19 (2026-12-23)
+
+Fixes the live autocomplete drop on two-token `<housenumber> <street_type>` queries (`100 avenue`, `100 boulevard`, `100 place`, `#80`, thanks @heldchen), and switches Slovakia (`sk`) from Overture Maps to direct ingestion of the official Slovak Ministry of Interior address register (`Register adries`, CC0, `#81`, thanks @nodrock). 100% compatible with existing `v3` and `v4` shards; the `#80` autocomplete fix and date-street query spacing take effect immediately at query time without rebuilding.
+
+### Fixed
+- **Two-token leading `<housenumber> <street_type>` autocomplete (`#80`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** Marked bare two-token `<1..3 digits> <street_kind>` inputs (`100 avenue`, `100 av`, `100 boulevard`, `100 place`, `100 pl`, `52 st`) as `ambiguous_leading_num` in `parse_for`. Non-English shards (`ch`, `fr`, `de`, `at`, ...) now evaluate them directly as `<housenumber> <street_type>` with zero extra passes, while English shards (`us`, `gb`, `ca`, `au`) try the numbered street first (`52 st` -> `52nd Street`) and fall back to `<housenumber> <street_type>` when no matching numbered street exists. Kept `debug=1` (`explain_hit`) and `match=1` in sync.
+- **Unspaced ordinal date streets (`#81`, `src/text.rs`):** Added `space_after_ordinal` with a fast byte-check guard so typed date streets without a space (`1.mája 12`, `9.mája 1788/26`) parse identically to `1. mája 12` and `9. mája 1788/26` instead of consuming the day number as a house number.
+
+### Added
+- **Direct Slovak address register (`#81`, `src/register.rs`, `scripts/fetch-registers.sh`, `.github/workflows/shards.yml`, `docs/`):** Reads the Slovak Ministry of Interior's `Register adries` (`SUPISNE_CISLO` + `ADRBOD_X`, WGS84 with decimal comma, CC0) directly, preserving ~977k rural/village houses without a street via `CAST_OBCE`/`OBEC`, storing dual conscription/orientation numbers (`1788/26` and `26`), splitting `Bratislava-*`/`Košice-*` into city + district, spacing date-named streets (`9.mája` -> `9. mája`), and moving `sk` from Overture to direct national registers in the weekly `Prebuilt Shards` workflow (8 direct national registers + 31 Overture countries).
+
 ## 0.2.18 (2026-12-21)
 
 Exposes the running Tachyon version on `/status`, `/health`, `/metrics`, and the CLI (`#78`, thanks @Danferno), and adds opt-in upfront download planning with global and per-shard progress bars + ETA for shard pulls (`#79`, thanks @Danferno and @heldchen). 100% compatible with existing `v3` and `v4` shards; no rebuild required.

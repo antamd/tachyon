@@ -6923,3 +6923,111 @@ fn french_street_deletion_typos_and_connectors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn leading_housenumber_street_type_autocomplete_keeps_hits_and_preserves_us_numbered_streets() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-issue80-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Swiss shard (non-EN, DE|FR|IT): typing "100 avenu" -> "100 avenue" -> "100 avenue a" -> "100 avenue alpha"
+    //    must keep returning the house across every keystroke, including boulevard, place, av, pl, and chemin (#80).
+    let mut b_ch = Builder::new("ch", text::country_langs("ch"));
+    for (id, street, lat) in
+        [(1, "Avenue Alpha", 46.520), (2, "Boulevard Beta", 46.522), (3, "Place Gamma", 46.524), (4, "Chemin Delta", 46.526)]
+    {
+        b_ch.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: "100".into(),
+            city: "Lausanne".into(),
+            postcode: "1000".into(),
+            lon: 6.63,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "ch".into(),
+            ..Default::default()
+        });
+    }
+    let ch_path = dir.join("ch.idx");
+    b_ch.finish(&ch_path, "test").unwrap();
+    let w_ch = World::open(&ch_path).unwrap();
+
+    for (q, want_street) in [
+        ("100 avenu", "Avenue Alpha"),
+        ("100 avenue", "Avenue Alpha"),
+        ("100 av", "Avenue Alpha"),
+        ("100 avenue a", "Avenue Alpha"),
+        ("100 avenue alpha", "Avenue Alpha"),
+        ("avenue 100", "Avenue Alpha"),
+        ("100 boulevard", "Boulevard Beta"),
+        ("100 place", "Place Gamma"),
+        ("100 pl", "Place Gamma"),
+        ("100 chemin", "Chemin Delta"),
+    ] {
+        let qobj = Query { q: q.into(), limit: 5, typos: true, ..Default::default() };
+        let h = w_ch.search(&qobj);
+        let v: serde_json::Value = serde_json::from_str(&w_ch.photon_json_match(&h, "fr", &qobj, true)).unwrap();
+        let feats = v["features"].as_array().unwrap();
+        assert!(!feats.is_empty(), "empty results for query={q:?}");
+        let props = &feats[0]["properties"];
+        assert_eq!(props["street"].as_str(), Some(want_street), "query={q:?} resp={v}");
+        assert_eq!(props["housenumber"].as_str(), Some("100"), "query={q:?} resp={v}");
+        assert_eq!(props["match"]["level"].as_str(), Some("house"), "query={q:?} resp={v}");
+        assert_ne!(props["debug"]["match"].as_str(), Some("partial"), "query={q:?} resp={v}");
+    }
+
+    // 2. English shard (US): "52 st" still resolves to "52nd Street", while "100 avenue" falls back to
+    //    "100 Avenue Alpha" when no "100th Avenue" street exists.
+    let mut b_us = Builder::new("us", text::country_langs("us"));
+    b_us.add(&Place {
+        osm_type: b'W',
+        osm_id: 10,
+        kind: Kind::Street,
+        names: vec!["52nd Street".into()],
+        city: "Brooklyn".into(),
+        state: "New York".into(),
+        postcode: "11220".into(),
+        lon: -74.01,
+        lat: 40.64,
+        importance: 0.4,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+    b_us.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::House,
+        street: "Avenue Alpha".into(),
+        housenumber: "100".into(),
+        city: "Brooklyn".into(),
+        state: "New York".into(),
+        postcode: "11220".into(),
+        lon: -74.00,
+        lat: 40.65,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "us".into(),
+        ..Default::default()
+    });
+    let us_path = dir.join("us.idx");
+    b_us.finish(&us_path, "test").unwrap();
+    let w_us = World::open(&us_path).unwrap();
+
+    let h_52 = w_us.search(&Query { q: "52 st".into(), limit: 1, typos: true, ..Default::default() });
+    let v_52: serde_json::Value = serde_json::from_str(&w_us.photon_json(&h_52, "en")).unwrap();
+    assert_eq!(v_52["features"][0]["properties"]["name"].as_str(), Some("52nd Street"), "resp={v_52}");
+
+    let h_100 = w_us.search(&Query { q: "100 avenue".into(), limit: 1, typos: true, ..Default::default() });
+    let v_100: serde_json::Value = serde_json::from_str(&w_us.photon_json(&h_100, "en")).unwrap();
+    assert_eq!(v_100["features"][0]["properties"]["street"].as_str(), Some("Avenue Alpha"), "resp={v_100}");
+    assert_eq!(v_100["features"][0]["properties"]["housenumber"].as_str(), Some("100"), "resp={v_100}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

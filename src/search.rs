@@ -1139,6 +1139,16 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     if langs & text::DE != 0 && words.len() >= 3 {
         strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
     }
+    // Two-token `<1..3 digits> <street_kind>` ("100 avenue", "100 boulevard", "100 place", "52 st") is
+    // ambiguous between an English numbered street ("52nd St") and a live-typed `<housenumber> <street_type>`.
+    // On non-English shards (`ch`, `fr`, `de`, ...), always treat it as house number + street type directly;
+    // on English shards, try the numbered street first and fall back to house number + street type on miss (#80).
+    let ambiguous_hn_street = parsed.ambiguous_leading_num && nums.is_empty() && words.len() == 2;
+    if ambiguous_hn_street && langs & text::EN == 0 {
+        let num = words.remove(0);
+        nums.push((num.to_string(), num.len()));
+        after_comma_mask >>= 1;
+    }
     SCRATCH.with(|m| {
         let sc = &mut *m.borrow_mut();
         // Most queries are spelled right. From two words on, the words are first taken as typed; only when no
@@ -1224,6 +1234,14 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         }
         if hits.is_empty() && !nums.is_empty() && p.q.contains(',') {
             hits = without_comma_segments(s, shard, p, &nums, sc, memo);
+        }
+        if hits.is_empty() && ambiguous_hn_street && langs & text::EN != 0 {
+            let hn_nums = [(words[0].to_string(), words[0].len())];
+            let (hn_hits, hn_full, _) =
+                run(s, shard, p, &words[1..], &hn_nums, after_comma_mask >> 1, last_text, p.typos, false, None, sc, memo);
+            if !hn_hits.is_empty() {
+                return (hn_hits, hn_full, false);
+            }
         }
         (hits, full, full && !p.typos && words.len() >= 2)
     })
@@ -3362,6 +3380,10 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     }
     if langs & text::DE != 0 && words.len() >= 3 {
         strip_de_place_qualifiers(&mut words, &mut after_comma_mask);
+    }
+    if parsed.ambiguous_leading_num && nums.is_empty() && words.len() == 2 && (langs & text::EN == 0 || hit.is_street_house()) {
+        let num = words.remove(0);
+        nums.push((num.to_string(), num.len()));
     }
 
     let e = s.ent(hit.ent);

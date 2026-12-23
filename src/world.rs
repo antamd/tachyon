@@ -1913,13 +1913,14 @@ impl World {
             put_str(&mut out, &mut first, "type", atype_str);
             if let Some(mq) = match_q {
                 let parsed = crate::text::parse_for(&mq.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
-                let exact_hnr = e.hnr != NONE && !parsed.nums.is_empty() && {
+                let exact_hnr = e.hnr != NONE && {
                     let hnr = strs.get(e.hnr, &mut buf);
                     let orient = search::has_orientation_numbers(&s.meta.cc);
-                    parsed
-                        .nums
-                        .iter()
-                        .any(|(qn, d)| *d > 0 && (search::eq_norm_num(hnr, qn) || (orient && search::eq_orientation_num(hnr, qn))))
+                    let eq_hn = |qn: &str| search::eq_norm_num(hnr, qn) || (orient && search::eq_orientation_num(hnr, qn));
+                    parsed.nums.iter().any(|(qn, d)| *d > 0 && eq_hn(qn))
+                        || (parsed.ambiguous_leading_num
+                            && parsed.nums.is_empty()
+                            && parsed.text.split_whitespace().next().is_some_and(eq_hn))
                 };
                 let level = if h.interp != 0 {
                     "interpolated"
