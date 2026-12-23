@@ -8,7 +8,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|hr|lu|all|overture:all|overture:CC[,CC...]> [...]" >&2
+  echo "Usage: $0 <out-dir> <at|be|ch|cz|fr|hr|lu|sk|all|overture:all|overture:CC[,CC...]> [...]" >&2
   echo "See docs/registers.md for additional national portals and Overture Maps export instructions." >&2
   exit 2
 fi
@@ -383,10 +383,60 @@ sys.exit("No CSV resource found in Luxembourg BD-Adresses metadata")
   echo "Saved $OUT/lu.csv.gz"
 }
 
+fetch_sk() {
+  echo "Downloading Slovakia Register adries, Ministerstvo vnutra SR (CC0, WGS84)..."
+  rm -f "$OUT/sk.csv.gz.tmp"
+  # The national catalog lists the all-regions CSV of the dataset "Adresy podla krajov"; its download id
+  # changes with each quarterly release, so look it up and fall back to the last known id.
+  local meta url
+  meta=$(curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 30 \
+    -H 'Content-Type: application/json' \
+    -d '{"language":"sk","page":1,"pageSize":1,"filters":{"id":["b27f57f1-7e76-45e0-8968-631f9176b2e9"]},"requiredFacets":[]}' \
+    "https://data.slovensko.sk/datasets/search" || true)
+  url=$(printf '%s' "$meta" | python3 -c '
+import json, sys, urllib.parse
+try:
+    items = json.load(sys.stdin).get("items") or []
+except ValueError:
+    sys.exit(0)
+for d in (items[0].get("distributions") or []) if items else []:
+    title = (d.get("title") or "").lower()
+    u = str(d.get("downloadUrl") or "").strip()
+    if "kraje" not in title or not u:
+        continue
+    p = urllib.parse.urlparse(u)
+    if p.scheme != "https" or p.hostname != "data.slovensko.sk" or p.username or p.password:
+        sys.exit(f"Refusing unexpected download URL from data.slovensko.sk: {u}")
+    if any(ord(c) < 0x21 or ord(c) == 0x7f for c in u):
+        sys.exit("Refusing URL with whitespace or control characters")
+    print(u)
+    break
+')
+  if [ -z "$url" ]; then
+    echo "Warning: could not look up the current Slovak register file, using the last known one" >&2
+    url="https://data.slovensko.sk/download?id=94cdfcd9-0d1a-4525-9616-3d403235ba5c"
+  fi
+  local url_re='^https://data\.slovensko\.sk/download\?id=[0-9a-f-]+$'
+  if [[ "$url" == *$'\n'* ]] || ! [[ "$url" =~ $url_re ]]; then
+    echo "Error: invalid download URL for the Slovak register" >&2
+    return 1
+  fi
+  curl -fsSL "${CURL_TLS[@]}" -A "$UA" --retry 3 --retry-delay 10 --retry-all-errors --max-time 900 -- "$url" | gzip -1 > "$OUT/sk.csv.gz.tmp"
+  local header
+  header=$(gzip -dc "$OUT/sk.csv.gz.tmp" 2>/dev/null | head -n 1 || true)
+  if [[ "$header" != *"SUPISNE_CISLO;ORIENTACNE_CISLO_CELE"* ]]; then
+    echo "Error: the Slovak register file does not have the expected header" >&2
+    rm -f "$OUT/sk.csv.gz.tmp"
+    return 1
+  fi
+  mv "$OUT/sk.csv.gz.tmp" "$OUT/sk.csv.gz"
+  echo "Saved $OUT/sk.csv.gz"
+}
+
 fetch_overture() {
   local raw_ccs="$1"
   if [ "$(printf '%s' "$raw_ccs" | tr '[:upper:]' '[:lower:]')" = "all" ]; then
-    raw_ccs="AU,BR,CA,CL,CO,DE,DK,EE,ES,FI,HK,IS,IT,JP,LI,LT,LV,MX,NC,NL,NO,NZ,PF,PL,PT,RS,SG,SI,SK,TW,US,UY"
+    raw_ccs="AU,BR,CA,CL,CO,DE,DK,EE,ES,FI,HK,IS,IT,JP,LI,LT,LV,MX,NC,NL,NO,NZ,PF,PL,PT,RS,SG,SI,TW,US,UY"
   fi
   local ccs
   ccs=$(printf '%s' "$raw_ccs" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
@@ -517,6 +567,7 @@ for target in "$@"; do
     fr) fetch_fr ;;
     hr) fetch_hr ;;
     lu) fetch_lu ;;
+    sk) fetch_sk ;;
     overture:*) fetch_overture "${target#overture:}" ;;
     all)
       fetch_at
@@ -526,9 +577,10 @@ for target in "$@"; do
       fetch_fr
       fetch_hr
       fetch_lu
+      fetch_sk
       ;;
     *)
-      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, hr, lu, all, overture:all, overture:CC[,CC...]; see docs/registers.md)" >&2
+      echo "Unknown register target: $target (presets: at, be, ch, cz, fr, hr, lu, sk, all, overture:all, overture:CC[,CC...]; see docs/registers.md)" >&2
       exit 2
       ;;
   esac

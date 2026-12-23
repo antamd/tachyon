@@ -1000,6 +1000,9 @@ struct CsvSchema {
     status_col: Option<usize>,
     fixed_epsg: Option<u32>,
     swap_xy: bool,
+    /// Slovak register (Register adries): a house without a street takes its town part's, or else its
+    /// town's, name as the street (as OSM `addr:place`), and "Bratislava-Ružinov" splits into city and district
+    sk_town: Option<usize>,
 }
 
 fn find_any(headers: &[String], names: &[&str]) -> Option<usize> {
@@ -1058,6 +1061,8 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         ("NZ Street Addresses, Toitū Te Whenua LINZ (CC BY 4.0)", Some(4326), false)
     } else if has("number_first") && has("street_name") && has("locality_name") {
         ("Geocoded National Address File (G-NAF), Geoscape Australia (Open EULA)", Some(4326), false)
+    } else if has("supisne_cislo") && has("adrbod_x") {
+        ("Register adries, Ministerstvo vnútra SR (CC0)", Some(4326), false)
     } else if has("název ulice") || has("číslo domovní") || (has("ulice") && has("psč")) {
         let epsg = if has("lon") || has("longitude") { Some(4326) } else { Some(5514) };
         ("RÚIAN Address Register, ČÚZK (Open Data)", epsg, false)
@@ -1098,7 +1103,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         ],
     );
     let street_alts = find_all(&headers, &["streetname_nl", "streetname_fr", "streetname_de"]);
-    let street_fallback = find_any(&headers, &["název části obce"]);
+    let street_fallback = find_any(&headers, &["název části obce", "cast_obce"]);
     let street_pre_dir = find_any(&headers, &["st_predir", "street_pre_dir"]);
     let street_type = find_any(&headers, &["st_postyp", "st_typ", "street_type", "street_type_code", "road_name_type"]);
     let street_post_dir = find_any(&headers, &["st_posdir", "street_dir", "road_name_suffix"]);
@@ -1118,6 +1123,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "address_number",
             "number_first",
             "číslo domovní",
+            "supisne_cislo",
             "číslo orientační",
             "hausnummer",
             "hnr",
@@ -1126,7 +1132,13 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
             "number",
         ],
     );
-    let number_orient = if has("číslo domovní") { find_any(&headers, &["číslo orientační"]) } else { None };
+    let number_orient = if has("číslo domovní") {
+        find_any(&headers, &["číslo orientační"])
+    } else if has("supisne_cislo") {
+        find_any(&headers, &["orientacne_cislo_cele"])
+    } else {
+        None
+    };
     let number_suffix = find_any(
         &headers,
         &[
@@ -1181,11 +1193,12 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
     );
     let district =
         find_any(&headers, &["suburb_locality", "kommunenavn", "ortsteil", "název momc", "commune", "district", "suburb", "quartier"]);
-    let district_fallback = find_any(&headers, &["název části obce"]);
+    let district_fallback = find_any(&headers, &["název části obce", "cast_obce"]);
     let lon = find_any(
         &headers,
         &[
             "epsg:4326_lon",
+            "adrbod_x",
             "lon_wgs84",
             "lon",
             "lng",
@@ -1205,6 +1218,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         &headers,
         &[
             "epsg:4326_lat",
+            "adrbod_y",
             "lat_wgs84",
             "lat",
             "latitude",
@@ -1249,6 +1263,7 @@ fn detect_csv_schema(header_line: &str, cc: &str) -> CsvSchema {
         status_col,
         fixed_epsg,
         swap_xy,
+        sk_town: if has("supisne_cislo") && has("adrbod_x") { find_any(&headers, &["obec"]) } else { None },
     }
 }
 
@@ -1315,6 +1330,14 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
         if base_st.is_empty() {
             base_st = get(sc.street_fallback);
         }
+        // Slovak town districts are separate municipalities in the register ("Bratislava-Ružinov", "Košice-Sever")
+        let (sk_city, sk_district) = match get(sc.sk_town).split_once('-') {
+            Some((c @ ("Bratislava" | "Košice"), d)) => (c, d),
+            _ => (get(sc.sk_town), ""),
+        };
+        if base_st.is_empty() {
+            base_st = sk_city;
+        }
         if base_st.is_empty() {
             continue;
         }
@@ -1340,6 +1363,10 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
             parts.join(" ")
         };
 
+        // The Slovak register writes date-named streets without a space ("1.mája", "29.augusta"); OSM and
+        // street signs write "1. mája", and a query's leading "1." must not read as a house number.
+        let street = if sc.sk_town.is_some() { crate::text::space_after_ordinal(&street) } else { street };
+
         // Postcode & city (handle swisstopo `ZIP_LABEL` = "8001 Zürich" and multilingual BE fallbacks)
         let mut postcode = get(sc.postcode).to_string();
         let mut city = get(sc.city).to_string();
@@ -1363,9 +1390,15 @@ fn stream_delimited(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) ->
                 }
             }
         }
+        if sc.sk_town.is_some() {
+            city = sk_city.to_string();
+        }
         let mut district = get(sc.district);
         if district.is_empty() {
             district = get(sc.district_fallback);
+        }
+        if district.is_empty() {
+            district = sk_district;
         }
         if district.eq_ignore_ascii_case(&city) {
             district = "";
@@ -1480,6 +1513,44 @@ mod tests {
         assert_eq!(infer_cc_from_path(Path::new("nl.csv.gz")).as_deref(), Some("nl"));
         assert_eq!(infer_cc_from_path(Path::new("openaddress-bebru.csv.gz")).as_deref(), Some("be"));
         assert_eq!(infer_cc_from_path(Path::new("overture-addresses.ndjson.zst")), None);
+    }
+
+    #[test]
+    fn parses_sk_register_with_village_houses_and_town_districts() {
+        let dir = std::env::temp_dir().join(format!("tachyon-reg-sk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sk.csv");
+        std::fs::write(
+            &path,
+            concat!(
+                "IDENTIFIKATOR;KRAJ;OKRES;OBEC;CAST_OBCE;ULICA;SUPISNE_CISLO;ORIENTACNE_CISLO_CELE;PSC;ADRBOD_X;ADRBOD_Y\n",
+                "1;Banskobystrický;Banská Bystrica;Badín;;;149;;97632;19,1218925;48,6658685\n",
+                "2;Košický;Michalovce;Zalužice;Veľké Zalužice;;295;;07216;22,0;48,7\n",
+                "3;Bratislavský;Bratislava II;Bratislava-Ružinov;;Bajkalská;1234;5A;82101;17,14;48,15\n",
+                "4;Banskobystrický;Banská Bystrica;Banská Bystrica;;9.mája;1788;26;97404;19,15;48,73\n"
+            ),
+        )
+        .unwrap();
+        let mut streets = Vec::new();
+        let info = read(&path, "sk", |s| streets.push(s)).unwrap();
+        assert!(info.source_label.contains("Register adries"), "{}", info.source_label);
+        let find = |name: &str| streets.iter().find(|s| s.names[0] == name).unwrap_or_else(|| panic!("no street {name}"));
+        // a village house without a street is found by the village's name, as OSM addr:place
+        let badin = find("Badín");
+        assert_eq!((badin.city.as_str(), badin.numbers[0].0.as_str()), ("Badín", "149"));
+        assert!((badin.numbers[0].1 - 19.1218925).abs() < 1e-6 && (badin.numbers[0].2 - 48.6658685).abs() < 1e-6);
+        // by its town part's name when it has one
+        let part = find("Veľké Zalužice");
+        assert_eq!((part.city.as_str(), part.district.as_str()), ("Zalužice", "Veľké Zalužice"));
+        // Bratislava's and Košice's districts are towns of their own in the register
+        let bajkalska = find("Bajkalská");
+        assert_eq!((bajkalska.city.as_str(), bajkalska.district.as_str()), ("Bratislava", "Ružinov"));
+        let nums: Vec<_> = bajkalska.numbers.iter().map(|n| n.0.as_str()).collect();
+        assert_eq!(nums, vec!["1234/5A", "5A"]);
+        // date-named streets as signs and OSM write them
+        assert_eq!(find("9. mája").numbers.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

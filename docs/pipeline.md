@@ -8,7 +8,7 @@ Tachyon compiles one read-only `.idx` shard per country (plus an optional `world
 | --- | --- | --- | --- | --- |
 | **Photon JSON dump** (`--dump`) | Planet or country builds with Wikipedia importance | Planet: ~7 min on 32 threads (multi-frame input), ~31 GB RAM | Best (includes Nominatim address hierarchy + Wikipedia importance) | Weekly GraphHopper dump |
 | **Raw `.osm.pbf`** (`--pbf`) | Independent builds straight from OSM extracts | Country: seconds to minutes | Good (tag-based importance; no Wikipedia link counts) | Geofabrik or OSM planet `.pbf` |
-| **Address registers** (`--register`, `--register-dir`, `--register-at`) | Maximum house-number completeness (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, plus custom CSV/NDJSON/Overture) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open national portals (`scripts/fetch-registers.sh`) |
+| **Address registers** (`--register`, `--register-dir`, `--register-at`) | Maximum house-number completeness (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `sk`, plus custom CSV/NDJSON/Overture) | Adds seconds on top of OSM | Official house numbers merged with OSM streets | Open national portals (`scripts/fetch-registers.sh`) |
 | **CSV/TSV table** (`--txt`) | Your own place or address table, or any register already exported as delimited text | 1M rows: ~4 s, ~0.5 GB RAM (release) | As good as the table (importance from a column) | None |
 
 ## OpenStreetMap through a Photon dump
@@ -88,6 +88,7 @@ licence, Tachyon can read it and put its numbers first.
 | Czechia | [CUZK RUIAN](https://vdp.cuzk.cz) | Open Data | `--register cz:<path>` or `--register-dir <dir>` |
 | France | [IGN/Etalab BAN](https://adresse.data.gouv.fr) | Licence Ouverte 2.0 | `--register fr:<path>` or `--register-dir <dir>` |
 | Luxembourg | [ACT BD-Adresses (CACLR)](https://data.public.lu) | CC0 | `--register lu:<path>` or `--register-dir <dir>` |
+| Slovakia | [Ministerstvo vnutra SR Register adries](https://data.slovensko.sk/datasety/b27f57f1-7e76-45e0-8968-631f9176b2e9) | CC0 | `--register sk:<path>` or `--register-dir <dir>` |
 | Others | Open CSV/TSV/GeoJSON/Overture exports | Per-source open licence | `--register <cc>:<path>` (see [docs/registers.md](registers.md)) |
 
 A register street becomes an entry with all its house numbers. OpenStreetMap then adds the street's names as

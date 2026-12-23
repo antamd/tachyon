@@ -233,7 +233,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release-by-release benchmarks and fixes, an
 
 - Places, streets and objects: (c) [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, ODbL. A built shard is a derived database under the ODbL.
 - [GraphHopper](https://download1.graphhopper.com/public/) publishes the weekly exports Tachyon can build from, produced by [Photon](https://github.com/komoot/photon) and [Nominatim](https://nominatim.org). Tachyon implements Photon's response format; no Photon code is used.
-- Official open national address registers (`--register`, `--register-dir`, `--register-at`): Austria BEV (CC BY 4.0), Belgium BOSA BeST (Open Data / CC0), Switzerland swisstopo (Open Data), Czechia CUZK RUIAN (Open Data), France IGN/Etalab BAN (Licence Ouverte 2.0), and Luxembourg ACT BD-Adresses (CC0). See [docs/registers.md](docs/registers.md).
+- Official open national address registers (`--register`, `--register-dir`, `--register-at`): Austria BEV (CC BY 4.0), Belgium BOSA BeST (Open Data / CC0), Switzerland swisstopo (Open Data), Czechia CUZK RUIAN (Open Data), France IGN/Etalab BAN (Licence Ouverte 2.0), Luxembourg ACT BD-Adresses (CC0), and Slovakia Ministerstvo vnutra SR Register adries (CC0). See [docs/registers.md](docs/registers.md).
 - Letter masks, stamped word marks and rank-ordered entries are inspired by [flea](https://github.com/thisisgm/flea).
 
 Code licence: **MIT**. See [LICENSE](LICENSE).

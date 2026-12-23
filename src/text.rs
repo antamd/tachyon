@@ -1491,6 +1491,14 @@ fn is_block_suffix(t: &str) -> bool {
 }
 
 pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
+    // "1.mája 12" is the street "1. mája" and the house 12, not the house 1 (Slovak, Czech, German date names)
+    let spaced;
+    let q = if has_ordinal_without_space(q) {
+        spaced = space_after_ordinal(q);
+        spaced.as_str()
+    } else {
+        q
+    };
     let owned;
     let q = if q.is_ascii() {
         q
@@ -2843,6 +2851,33 @@ pub fn word_distance(a: &str, b: &str, max: usize) -> Option<usize> {
     osa(&x[..n], &y[..m], max)
 }
 
+/// "1.mája" → "1. mája": a space after a number's dot when a letter follows it directly.
+pub fn space_after_ordinal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    let mut chars = s.chars().peekable();
+    let mut prev_digit = false;
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '.' && prev_digit && chars.peek().is_some_and(|n| n.is_alphabetic()) {
+            out.push(' ');
+        }
+        prev_digit = c.is_ascii_digit();
+    }
+    out
+}
+
+fn has_ordinal_without_space(s: &str) -> bool {
+    let mut prev_digit = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '.' && prev_digit && chars.peek().is_some_and(|n| n.is_alphabetic()) {
+            return true;
+        }
+        prev_digit = c.is_ascii_digit();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2892,6 +2927,14 @@ mod tests {
         assert!(!is_street_kind("kohler", DE));
         assert!(!is_street_kind("gasse", EN));
         assert!(is_street_kind("laan", NL));
+    }
+
+    #[test]
+    fn a_date_street_without_a_space_is_not_a_house_number() {
+        let (a, b) = (parse("9.mája 1788/26, Banská Bystrica"), parse("9. mája 1788/26, Banská Bystrica"));
+        assert_eq!((a.text, a.nums, a.comma_at), (b.text, b.nums, b.comma_at));
+        assert_eq!(space_after_ordinal("1.mája"), "1. mája");
+        assert_eq!(space_after_ordinal("Nr.12 a 3.5"), "Nr.12 a 3.5");
     }
 
     #[test]

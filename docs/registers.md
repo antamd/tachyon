@@ -50,11 +50,11 @@ Tachyon converts national projected coordinates straight to WGS 84 in pure Rust:
 | **Overture Maps Addresses** | 475M+ addresses across 50+ countries (AT, AU, BE, BR, CA, CH, CZ, DE, DK, EE, ES, FI, FR, IT, NL, NO, NZ, PL, US, ...) | GeoJSONSeq / NDJSON (`.ndjson.zst` via `duckdb` or `overturemaps` CLI from public S3 GeoParquet) | Upstream per-country open licenses (`CC0`, `CC BY 4.0`, `OGL`, `Etalab 2.0`), preserved in `sources` | https://overturemaps.org |
 | **OpenAddresses** | 50+ countries (national + municipal open registers) | CSV / GeoJSON (`.csv.gz`, `.geojson.gz`) | Upstream per-source open licenses | https://batch.openaddresses.io |
 
-Exporting one or more countries (or all 32 open-licensed Overture countries not covered by direct presets) from Overture Maps public S3 into per-country Tachyon-ready `.ndjson.zst` files (automatically excluding proprietary, non-commercial, and revocable licenses):
+Exporting one or more countries (or all 31 open-licensed Overture countries not covered by direct presets) from Overture Maps public S3 into per-country Tachyon-ready `.ndjson.zst` files (automatically excluding proprietary, non-commercial, and revocable licenses):
 
 ```sh
 bash scripts/fetch-registers.sh registers overture:PT,IT,ES,FI
-# or all 32 open-licensed Overture countries at once:
+# or all 31 open-licensed Overture countries at once:
 bash scripts/fetch-registers.sh registers overture:all
 ```
 
@@ -79,8 +79,17 @@ Each requested country is written to `registers/<cc>.ndjson.zst` in a single Duc
 | **PL** | GUGiK PRG (Panstwowy Rejestr Granic) | 8.5M | CSV / GeoJSON, PUWG 1992 `EPSG:2180` / WGS84 | Open Data | https://www.geoportal.gov.pl |
 | **BE** | BeST Address (Flanders / Wallonia / Brussels) | 4.8M | Trilingual CSV (`streetname_nl/fr/de`, WGS84) | Open Data / CC0 | https://opendata.bosa.be |
 | **HR** | DGU Adrese INSPIRE (Registar prostornih jedinica) | 1.7M | GML 3.2.1 in an ATOM zip, ETRS89-LAEA `EPSG:3035` (converted to WGS84 CSV by `fetch-registers.sh hr`) | Otvorena dozvola RH | https://data.gov.hr/ckan/dataset/adrese-inspire |
+| **SK** | Ministerstvo vnutra SR Register adries (`Adresy podla krajov`) | 1.7M | CSV (`;`, decimal comma, WGS84 `ADRBOD_X`/`ADRBOD_Y`) | CC0 | https://data.slovensko.sk/datasety/b27f57f1-7e76-45e0-8968-631f9176b2e9 |
 | **LU** | ACT BD-Adresses (CACLR) | 0.2M | CSV (`;`, WGS84 `lon_wgs84`/`lat_wgs84`) | CC0 | https://data.public.lu |
 | **EE / LV / LT / FI / SE** | National Cadastral Address Registers (Maa-amet ADS, VZD, RC, MML, Lantmateriet) | 12M+ | CSV / GeoJSON via national portals or Overture Maps | CC0 / CC BY 4.0 | National Open Data Portals |
 | **ES / IT / BR / PT** | CartoCiudad (IGN), ANNCSU, IBGE CNEFE, DGT | 120M+ | CSV / GeoJSON via national portals or Overture Maps | CC BY 4.0 / Open Data | National Open Data Portals |
 
-See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `all`) and the DuckDB Overture helper (`overture:all` or `overture:NL,DK,NO`). The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches 39 countries (7 direct national registers: `at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu` plus 32 open-licensed Overture Maps countries: `au`, `br`, `ca`, `cl`, `co`, `de`, `dk`, `ee`, `es`, `fi`, `hk`, `is`, `it`, `jp`, `li`, `lt`, `lv`, `mx`, `nc`, `nl`, `no`, `nz`, `pf`, `pl`, `pt`, `rs`, `sg`, `si`, `sk`, `tw`, `us`, `uy`) alongside OpenStreetMap.
+The Slovak register (`fetch-registers.sh sk`) is read like the Czech one:
+
+- More than half of its houses have no street, only a conscription number (`Povina 423`). They take the town part (`CAST_OBCE`) as their street, or the town when it has no parts, so `Povina 423` is found like `Hlavna 12`.
+- A house with both numbers is stored as `1788/26` and as `26`, the orientation number people write.
+- Bratislava and Kosice come as `Bratislava-Ruzinov` or `Kosice-Sever`: the town is split from the borough, which becomes the district.
+- Date streets written without a space (`1.maja`, `9.maja`) get one (`1. maja`), and so does the typed query, so `9.maja 12` is not read as house number 9.
+- Rows without a position are skipped.
+
+See [scripts/fetch-registers.sh](../scripts/fetch-registers.sh) for direct download presets (`at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `sk`, `all`) and the DuckDB Overture helper (`overture:all` or `overture:NL,DK,NO`). The weekly [Prebuilt Shards](../.github/workflows/shards.yml) workflow automatically enriches 39 countries (8 direct national registers: `at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `sk` plus 31 open-licensed Overture Maps countries: `au`, `br`, `ca`, `cl`, `co`, `de`, `dk`, `ee`, `es`, `fi`, `hk`, `is`, `it`, `jp`, `li`, `lt`, `lv`, `mx`, `nc`, `nl`, `no`, `nz`, `pf`, `pl`, `pt`, `rs`, `sg`, `si`, `tw`, `us`, `uy`) alongside OpenStreetMap.
